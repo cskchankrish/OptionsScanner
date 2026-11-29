@@ -3782,7 +3782,8 @@ export function NiftyFlowView({ t, isDark }) {
 
                   <div style={{ fontSize: isMobile ? 12 : 13.5, lineHeight: 1.65, color: t.text, marginBottom: 12 }}>
                     <strong style={{ color: t.accentSub }}>Forecast &amp; Key Levels:</strong><br />
-                    {currentSession.forecast}
+                    {/* pre-line: the calibrated plan puts each half and the key levels on their own line */}
+                    <span style={{ whiteSpace: "pre-line" }}>{currentSession.forecast}</span>
                   </div>
 
                   <div style={{
