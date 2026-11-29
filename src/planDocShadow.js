@@ -129,11 +129,53 @@ export function parseHalfWindow(forecast, half) {
   return { startMins, endMins, fromForecast: true };
 }
 
+const V2_CALLS = new Set(["BULLISH", "BEARISH", "RANGE", "NO_CALL", "UNPARSED"]);
+const v2Call = (c) => (V2_CALLS.has(c) ? c : "UNPARSED");
+const v2Prob = (p) => (Number.isFinite(Number(p)) && p !== null ? Number(p) : null);
+const v2Band = (b) => (b && Number.isFinite(Number(b.low)) && Number.isFinite(Number(b.high)) && Number(b.high) > Number(b.low) ? { low: Number(b.low), high: Number(b.high) } : null);
+const v2Track = (t) => ({ call: v2Call(t?.call), prob: v2Prob(t?.prob), band: v2Band(t?.band) });
+
+/**
+ * Calls of a calibrated-format session (src/planDocV2.js): one per half, the FINAL call scored as
+ * the event, with the MARKET and ASTRO calls carried in `tracks` so each is scored on the same window.
+ */
+function parseCalibratedCalls(session) {
+  const calls = [];
+  for (const half of ["FIRST", "SECOND"]) {
+    const h = (session.halves || []).find((x) => x && x.half === half);
+    const def = PLAN_DOC_DEFAULT_WINDOWS[half];
+    const ws = Number(h?.window?.startMins);
+    const we = Number(h?.window?.endMins);
+    let startMins = def.startMins;
+    let endMins = def.endMins;
+    if (Number.isFinite(ws) && Number.isFinite(we) && clampMins(we) > clampMins(ws)) {
+      startMins = clampMins(ws);
+      endMins = clampMins(we);
+    }
+    const final = v2Track(h?.final);
+    const finalText = String(h?.final?.text || "");
+    calls.push({
+      half,
+      phrase: finalText.length > 200 ? `${finalText.slice(0, 199)}…` : finalText,
+      call: final.call,
+      reason: h ? String(h.final?.reason || "") + (h.note ? ` (${h.note})` : "") : "half row not found in the document",
+      startMins,
+      endMins,
+      prob: final.prob,
+      band: final.band,
+      tracks: { MARKET: v2Track(h?.market), ASTRO: v2Track(h?.astro) },
+    });
+  }
+  return { format: "CALIBRATED_V2", conviction: null, calls };
+}
+
 /**
  * Half-day calls of one plan-document session.
  * @returns {{ conviction, calls: [{ half, phrase, call, reason, startMins, endMins }] }}
+ *   Calibrated sessions also carry `format` and, per call, `prob`, `band` and `tracks`.
  */
 export function parsePlanCalls(session) {
+  if (session?.format === "CALIBRATED_V2" && Array.isArray(session.halves)) return parseCalibratedCalls(session);
   const stance = String(session?.stance || "");
   const conviction = parseConviction(stance);
   const head = stance.split(/\(\s*Conviction\s*:/i)[0];
@@ -227,6 +269,8 @@ export function buildPlanSnapshot({ isoDate, session, fetchedAtMs, source, late 
       sessionTitle: s.session ?? s.label ?? null,
       day: s.day ?? null,
       docDate: s.date ?? null,
+      // Calibrated format: the structured halves are the source of the calls (re-parseable from raw).
+      ...(s.format === "CALIBRATED_V2" ? { format: s.format, year: s.year ?? null, halves: s.halves ?? [] } : {}),
     },
     parsed: parsePlanCalls(s),
   };
@@ -237,20 +281,54 @@ export function buildPlanSnapshot({ isoDate, session, fetchedAtMs, source, late 
 // ─────────────────────────────────────────────────────────────────────────────
 const HIT_OUTCOME = { BULLISH: "UP", BEARISH: "DOWN", RANGE: "FLAT" };
 
+const isScoredCall = (c) => Object.prototype.hasOwnProperty.call(HIT_OUTCOME, c);
+
+/**
+ * Informational only (never the hit): for a RANGE call that stated a band in spot points, whether the
+ * spot at the window's last futures tick sat inside it. The hit stays the ±band FLAT rule on futures.
+ */
+function bandCheckOf(band, endSpot) {
+  if (!band || !(Number(band.high) > Number(band.low))) return null;
+  const s = Number(endSpot);
+  if (!(s > 0)) return { low: band.low, high: band.high, endSpot: null, inside: null };
+  return { low: band.low, high: band.high, endSpot: s, inside: s >= band.low && s <= band.high };
+}
+
+/**
+ * Calibrated format: the MARKET and ASTRO calls of the same half, scored on the same window and the
+ * same outcome as the FINAL call. A NO CALL / UNPARSED track is NOT_SCORED; when the window itself
+ * could not be measured every scored track is UNMEASURABLE with the same reason.
+ */
+function withTracks(result, call, outcome, problem, endSpot) {
+  if (!call || !call.tracks || typeof call.tracks !== "object") return result;
+  const tracks = {};
+  for (const k of ["MARKET", "ASTRO"]) {
+    const t = call.tracks[k] || {};
+    const base = { call: t.call || "UNPARSED", prob: t.prob ?? null };
+    if (!isScoredCall(t.call)) tracks[k] = { ...base, status: "NOT_SCORED", hit: null };
+    else if (!outcome) tracks[k] = { ...base, status: "UNMEASURABLE", reason: problem || "window not measured" };
+    else {
+      const bc = t.call === "RANGE" ? bandCheckOf(t.band, endSpot) : null;
+      tracks[k] = { ...base, status: "MEASURED", hit: outcome === HIT_OUTCOME[t.call], ...(bc ? { bandCheck: bc } : {}) };
+    }
+  }
+  return { ...result, tracks };
+}
+
 export function measurePlanCall(call, series, cfg = {}) {
   const bandPct = Number(cfg?.bandPct) > 0 ? Number(cfg.bandPct) : PLAN_DOC_BAND_PCT;
   const start = Number(call?.startMins);
   const end = Number(call?.endMins);
-  const scored = Object.prototype.hasOwnProperty.call(HIT_OUTCOME, call?.call);
+  const scored = isScoredCall(call?.call);
   const unscored = (extra) => ({ status: "NOT_SCORED", reason: `call ${call?.call || "missing"}: not scored`, hit: null, ...extra });
   if (!(Number.isFinite(start) && Number.isFinite(end) && end > start)) {
-    return scored ? { status: "UNMEASURABLE", reason: "invalid window" } : unscored({});
+    return withTracks(scored ? { status: "UNMEASURABLE", reason: "invalid window" } : unscored({}), call, null, "invalid window");
   }
   const ticks = [];
   const m = series?.m || [];
   for (let i = 0; i < m.length; i++) {
     const p = Number(series.f?.[i]);
-    if (p > 0 && Number.isFinite(Number(m[i]))) ticks.push({ minutes: Number(m[i]), price: p });
+    if (p > 0 && Number.isFinite(Number(m[i]))) ticks.push({ minutes: Number(m[i]), price: p, spot: Number(series.s?.[i]) || null });
   }
   ticks.sort((a, b) => a.minutes - b.minutes);
   const tol = PLAN_DOC_EDGE_TOLERANCE_MIN;
@@ -275,16 +353,18 @@ export function measurePlanCall(call, series, cfg = {}) {
   else if (!ref) problem = `no futures tick within ${tol} min after the window start ${hhmm(start)}`;
   else if (!fin) problem = `no futures tick within ${tol} min before the window end ${hhmm(end)}${ticks.length && ticks[ticks.length - 1].minutes < end - tol ? " (window not over yet, or a data gap)" : ""}`;
   else if (!(fin.minutes > ref.minutes)) problem = "window has no span between its first and last tick";
-  if (problem) return scored ? { status: "UNMEASURABLE", reason: problem } : unscored({});
+  if (problem) return withTracks(scored ? { status: "UNMEASURABLE", reason: problem } : unscored({}), call, null, problem);
   const movePct = Math.round(((fin.price - ref.price) / ref.price) * 100 * 10000) / 10000;
   const outcome = movePct >= bandPct ? "UP" : movePct <= -bandPct ? "DOWN" : "FLAT";
+  const bc = call?.call === "RANGE" ? bandCheckOf(call.band, fin.spot) : null;
   const base = {
     refPrice: ref.price, refAt: hhmm(ref.minutes), endPrice: fin.price, endAt: hhmm(fin.minutes),
     movePct, movePts: Math.round((fin.price - ref.price) * 100) / 100, outcome, bandPct,
     ...(shifted ? { refShifted: true, staleSkipped: live.skipped } : {}),
+    ...(bc ? { bandCheck: bc } : {}),
   };
-  if (!scored) return unscored(base);
-  return { status: "MEASURED", ...base, hit: outcome === HIT_OUTCOME[call.call] };
+  if (!scored) return withTracks(unscored(base), call, outcome, null, fin.spot);
+  return withTracks({ status: "MEASURED", ...base, hit: outcome === HIT_OUTCOME[call.call] }, call, outcome, null, fin.spot);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

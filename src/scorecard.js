@@ -88,7 +88,7 @@ export const HIT_RULES = {
   SIGNAL: "Futures-equivalent T1 is reached before the stop, within the same session (approved and vetoed alike).",
   CANDIDATE: "Same rule as SIGNAL: futures-equivalent T1 is reached before the stop, within the same session. Shadow candidate alerts judged against the real option chain — no orders, no Telegram.",
   TRADE: "The Algo-reported rupee result is above zero, counted only when the Algo says every account's exit price is known.",
-  PLAN_DOC: "Plan document (Gemini) half-day call vs the futures move over its window (first tick at/after the start → last tick at/before the end, ±0.15% band): BULLISH = UP, BEARISH = DOWN, RANGE = FLAT. UNPARSED calls are not scored. Compare with the outcome mix (base rate). Shadow — feeds nothing.",
+  PLAN_DOC: "Plan document (Gemini) half-day call vs the futures move over its window (first tick at/after the start → last tick at/before the end, ±0.15% band): BULLISH = UP, BEARISH = DOWN, RANGE = FLAT. UNPARSED and NO CALL are not scored. New-format documents (MARKET / ASTRO / FINAL per half) are scored on the FINAL call, with MARKET and ASTRO scored on the same window in byTrack. Compare with the outcome mix (base rate). Shadow — feeds nothing.",
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -374,6 +374,8 @@ export function buildPlanEvents(snapshot) {
       data: {
         half: c.half, call: c.call, phrase: c.phrase ?? null, reason: c.reason ?? null, conviction: snapshot.parsed?.conviction ?? null,
         startMins, endMins: Number(c.endMins), late, source: snapshot.source ?? null,
+        // Calibrated format: stated probability, RANGE band and the MARKET / ASTRO calls of this half.
+        ...(snapshot.parsed?.format ? { format: snapshot.parsed.format, prob: c.prob ?? null, band: c.band ?? null, tracks: c.tracks ?? null } : {}),
       },
       dq: { ok: true, text: late ? "late snapshot (dashboard cache read at the first live poll, not before the open)" : null },
     };
@@ -647,6 +649,27 @@ const SECTIONS = ["FUSION", "TURN", "RADAR", "TRAP_SHADOW", "EOD", "EOD_SLOT", "
 export const PLAN_DOC_HALVES = ["FIRST", "SECOND", "FULL"];
 export const PLAN_DOC_CALLS = ["BULLISH", "BEARISH", "RANGE"];
 export const PLAN_DOC_CONVICTIONS = ["HIGHEST", "HIGH", "MEDIUM", "LOW"];
+export const PLAN_DOC_TRACKS = ["FINAL", "MARKET", "ASTRO"];
+/** FINAL-call probability bands; the prompt asks for 50–80%, anything else is OTHER, none is NOT_STATED. */
+export const PLAN_DOC_PROB_BANDS = ["50-59", "60-69", "70-80", "OTHER", "NOT_STATED"];
+export function planProbBand(prob) {
+  if (prob === null || prob === undefined || prob === "") return "NOT_STATED";
+  const p = Number(prob);
+  if (!Number.isFinite(p)) return "NOT_STATED";
+  if (p >= 50 && p < 60) return "50-59";
+  if (p >= 60 && p < 70) return "60-69";
+  if (p >= 70 && p <= 80) return "70-80";
+  return "OTHER";
+}
+
+/** AGREE when MARKET and ASTRO made the same scored call, DISAGREE when both were scored and differ, else null. */
+export function planTracksAgreement(tracks) {
+  const a = tracks?.MARKET?.call;
+  const b = tracks?.ASTRO?.call;
+  const scoredCall = (c) => c === "BULLISH" || c === "BEARISH" || c === "RANGE";
+  if (!scoredCall(a) || !scoredCall(b)) return null;
+  return a === b ? "AGREE" : "DISAGREE";
+}
 
 /** UP / DOWN / FLAT counts over every measured plan window (scored or not): the base rate. */
 export function planOutcomeMix(rows) {
@@ -735,6 +758,13 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
       s.byCall = Object.fromEntries(PLAN_DOC_CALLS.map((c) => [c, statsFor(r.filter((x) => x.event.data?.call === c), { minSample })]));
       s.byConviction = Object.fromEntries(PLAN_DOC_CONVICTIONS.map((c) => [c, statsFor(r.filter((x) => x.event.data?.conviction === c), { minSample })]));
       s.outcomeMix = planOutcomeMix(r);
+      // Calibrated format only (MARKET / ASTRO / FINAL per half): same windows, scored per track.
+      const v2 = r.filter((x) => x.event.data?.tracks);
+      if (v2.length) {
+        s.byTrack = Object.fromEntries(PLAN_DOC_TRACKS.map((k) => [k, statsFor(k === "FINAL" ? v2 : v2.map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null })), { minSample })]));
+        s.byProbability = Object.fromEntries(PLAN_DOC_PROB_BANDS.map((b) => [b, statsFor(v2.filter((x) => planProbBand(x.event.data?.prob) === b), { minSample })]));
+        s.byAgreement = Object.fromEntries(["AGREE", "DISAGREE"].map((a) => [a, statsFor(v2.filter((x) => planTracksAgreement(x.event.data.tracks) === a), { minSample })]));
+      }
     }
   }
   return out;
@@ -878,6 +908,9 @@ export function aggregateToCsv(agg) {
     for (const [k, v] of Object.entries(s.byHalf || {})) out.push(line(sec, `half:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byCall || {})) out.push(line(sec, `call:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byConviction || {})) out.push(line(sec, `conviction:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byTrack || {})) out.push(line(sec, `track:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byProbability || {})) out.push(line(sec, `probability:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byAgreement || {})) out.push(line(sec, `agreement:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byIv || {})) out.push(line(sec, `iv:${k}`, v).map(csvEsc).join(","));
     // Base rate: windows (events column) whose futures move was UP / DOWN / FLAT.
     if (s.outcomeMix) for (const k of ["UP", "DOWN", "FLAT"]) out.push([sec, `outcome:${k}`, "", s.outcomeMix[k]].map(csvEsc).join(","));

@@ -1,0 +1,183 @@
+﻿Next Session Plan — Monday, Nov 30, 2026
+Calibrated Forecast (No Locked-In Calls) — Generated Sunday, Nov 29, 2026 at 10:45 IST
+Verified Market Data Snapshot (Source & Date Cited)
+* Nifty 50 Close (Fri, Nov 27, 2026): Open 25,839.25 | High 25,909.15 | Low 25,565.90 | Close 25,607.20 (-277.30 pts / -1.07% vs. Thu Nov 26 close 25,884.50 and below Thu low 25,779.15) — Google Finance (Nov 27, 2026).
+* Moving Averages (Nov 27–28, 2026): 20-DMA 24,972.20 | 50-DMA 23,697.53 | 100-DMA 23,912.36 | 200-DMA 23,999.37 — Equitypandit (Nov 28, 2026).
+* FII / DII Cash Flows (Nov 27, 2026): FII Cash +₹1,634.33 Cr (5-day: +₹27,938 Cr) | DII Cash -₹556.40 Cr (5-day: +₹1,473 Cr) — Quantsapp & 5paisa (Nov 27, 2026).
+* FII Derivatives Positioning (Nov 27, 2026): FII Index Futures -92,872 contracts net short (22.0% long; added -4,403 shorts on Nov 27); FII Index Options net short 1.64 L calls and net long 3.14 L puts (net options OI change -1,53,317) — Quantsapp Participant OI (Nov 28, 2026) & OptionX (Nov 27, 2026).
+* India VIX (Nov 27, 2026): 16.55 (-0.29 / -1.72%) — Trendlyne (Nov 27, 2026).
+* 1-Dec-2026 Expiry Option Chain (Nov 27, 2026, 21:15 IST): Fair Future 25,588.90 | ATM 25,600 Straddle 292.10 pts (±1.1% implied move by expiry: 25,297 to 25,881, ATM IV 13.7%) | Max Pain 25,700 (shifted -100 pts from 25,800) | PCR (OI) 0.59 (Quantsapp) / 0.64 (AOC) / 0.74 (Trendlyne) | Major Call Walls: 26,000 (1.78 Cr, +63.3%) and 27,000 (1.97 Cr) | Major Put Wall: 25,000 (93.3 L) — Quantsapp Option Chain & Quantsapp Max Pain (Nov 27, 2026).
+* Macro Pressures (Nov 27–28, 2026): Brent Crude $96.19/bbl (+4.4% weekly) | USD/INR 92.98 (-0.14% weekly; intraday low 93.01) — HDFC Sky (Nov 28, 2026).
+* Condition Checks: (A) Upside squeeze risk (>2L FII shorts + >₹3,000 Cr cash buying) = NOT MET (-92.9K shorts, +₹1,634 Cr cash). (B) Max-pain shift >=200 pts = NOT MET (-100 pts). (C) Spot up + VIX up intraday = NOT MET (Fri spot -1.07%, VIX -1.72%).
+Steps 1–3: Half-by-Half Calibrated Forecast — Monday, Nov 30, 2026
+Step 4: Nearest Key Levels Inside Monday's Straddle Range (25,297 – 25,881)
+* Nearest Support Levels:
+   * 1. 25,565.90 — Prior Day Low (Fri Nov 27, Google Finance)
+   * 2. 25,428.79 — Weekly Camarilla S3 (Pivot)
+   * 3. 25,303.17 — Weekly Standard S1 (Pivot, confluent with 25,297 Straddle Lower Band)
+* Nearest Resistance Levels:
+   * 1. 25,647.88 — Weekly Central Pivot (Pivot)
+   * 2. 25,700.00 — 1-Dec Max Pain & Daily Cam R3 at 25,701.59 (OI / Pivot, Quantsapp Nov 27)
+   * 3. 25,785.61 — Weekly Camarilla R3 (Pivot, inside 25,881 Straddle Upper Band)
+Step 5: Pre-Close Action for Tuesday, Dec 1 (14:45–15:25 IST)
+* NO (0% Stock CE T+1/T+2 hold) — CONDITIONAL 30% starter (Dec series only, stop below 25,645) only if Nifty reclaims and closes above 25,700 (1-Dec Max Pain) at 15:15 IST; otherwise stay 100% cash ahead of Tuesday&apos;s 1-Dec Weekly Expiry under Vaidhriti Yoga. Sectors to Lead: Pharma & Healthcare, FMCG, Utilities. Sectors to Avoid: Metals, High-Beta NBFCs, IT.
+________________
+
+
+Step 6: Running Mechanical Score Table (Fixed Halves ±0.15% Rule)
+Mechanical tracking begins with Monday, Nov 30, 2026 (first session under the split Market vs. Astro fixed-half format). Scoring rule: HIT if the move from half start to half end is beyond ±0.15% in the called direction, or inside the stated band for RANGE. NO CALL sessions are excluded from the denominator.
+Model Accuracy Tally
+Astro Factor Performance Tally (Minimum 10 Occurrences Required to Judge)
+Session-by-Session Mechanical Log
+
+
+Half Window (IST)
+	Step 1: MARKET_BIAS (No Astrology)
+	Step 2: ASTRO_BIAS (No Market Data)
+	Step 3: FINAL CALL and Agreement Note
+	1st Half (09:15–12:30 IST)
+	BEARISH (65%) — Reasons: (1) Friday closed at 25,607.20 below Thursday's low (25,779.15) with Brent crude up +4.4% to $96.19/bbl and USD/INR at 92.98; (2) FIIs added -4,403 index futures shorts to -92,872 net short, hold 1.64L net short calls / 3.14L net long puts, and 1-Dec PCR dropped to 0.59 with Max Pain down -100 pts to 25,700.
+	BEARISH (60%) — Factors: Active Vishti (Bhadra) Karana, Ashlesha Nakshatra into the opening bell (until 09:41 IST), Moon entering Leo at 09:42 IST conjunct Mars/Jupiter, and Yamaganda (10:42–12:08 IST). (DivyaPanchang Bengaluru Nov 30; Aaps Transits).
+	BEARISH (65%) — Market and Astro agree. Contradiction rule satisfied (Friday closed below Thursday's low).
+	2nd Half (12:30–15:30 IST)
+	NO CALL (55%) — Reasons: (1) 1-Dec Max Pain at 25,700 sits 111 pts above futures (25,588.90), creating afternoon mean-reversion pull that conflicts with bearish 0.59 PCR and -92.9K FII shorts; (2) ATM straddle implied move (±1.1% by expiry, ~0.55% per half) is above the 0.5% threshold for a RANGE call, leaving no clean edge.
+	BULLISH (55%) — Factors: Indra Yoga operates cleanly once Ashlesha (09:41 IST) and Yamaganda (12:08 IST) clear, immediately after Abhijit Muhurat (11:45–12:30 IST) with Moon settled in Leo under Magha. (DivyaPanchang Bengaluru Nov 30).
+	NO CALL (55%) — Market (NO CALL) and Astro (BULLISH) disagree. Following MARKET_BIAS (NO CALL) because all astro factors have 0 occurrences (under 10 — not yet judged) and bearish PCR/crude offsets Max Pain gravity.
+	
+
+Model Track
+	Hits
+	Calls Scored
+	Hit Rate (%)
+	Status
+	MARKET_BIAS
+	0
+	0
+	N/A
+	Tracking starts Mon Nov 30
+	ASTRO_BIAS
+	0
+	0
+	N/A
+	Tracking starts Mon Nov 30
+	FINAL
+	0
+	0
+	N/A
+	Tracking starts Mon Nov 30
+	
+
+Astro Factor
+	HIT Count
+	MISS Count
+	Total Occurrences
+	Judgment Status
+	Vishti (Bhadra) Karana
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Ashlesha Nakshatra
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Magha Nakshatra
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Indra Yoga
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Vaidhriti Yoga
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Vishkambha Yoga
+	0
+	0
+	0
+	Not yet judged (under 10)
+	Rahu Kaal / Yamaganda
+	0
+	0
+	0
+	Not yet judged (under 10)
+	
+
+Session and Half
+	Call (Market / Astro / Final)
+	Start Price
+	End Price
+	Move (%)
+	Result (Market / Astro / Final)
+	Mon Nov 30 — 1st Half (09:15–12:30)
+	BEARISH / BEARISH / BEARISH
+	Pending
+	Pending
+	Pending
+	Pending Mon 20:00 IST
+	Mon Nov 30 — 2nd Half (12:30–15:30)
+	NO CALL / BULLISH / NO CALL
+	Pending
+	Pending
+	Pending
+	Pending Mon 20:00 IST
+	________________
+
+
+Weekly Overview Appendix — Week 49 (Nov 30 – Dec 4, 2026)
+Weekly context only — daily plans are rewritten each evening by 20:00 IST.
+* Weekly Context: Week 48 closed at 25,607.20 (-0.75%, H: 25,992.60, L: 25,343.85). Tuesday, Dec 1 is the 1-Dec Weekly Expiry; next NSE holiday is Christmas (Friday, Dec 25, 2026) (NSE Holiday Calendar). Key weekly transits: Moon conjunct Mars/Jupiter in Leo (Mon Nov 30), Vaidhriti Yoga (Tue Dec 1), Sun–Mercury conjunction in Scorpio & Vishkambha Yoga (Wed Dec 2), and Rahu entering Capricorn (Sat Dec 5) (DivyaPanchang, Astroyogi).
+* Full Weekly Pivot Matrix (Base Week 48 H: 25,992.60 | L: 25,343.85 | C: 25,607.20 | Range: 648.75 pts):
+   * Weekly Central Pivot (P): 25,647.88
+   * Standard Classical: S1: 25,303.17 | S2: 24,999.13 | S3: 24,654.42 | R1: 25,951.92 | R2: 26,296.63 | R3: 26,600.67
+   * Fibonacci Pivots: Fib S1: 25,400.06 | Fib S2: 25,246.95 | Fib S3: 24,999.13 | Fib R1: 25,895.70 | Fib R2: 26,048.81 | Fib R3: 26,296.63
+   * Camarilla Pivots: S3: 25,428.79 | S4: 25,250.39 | R3: 25,785.61 | R4: 25,964.01
+* Fallback Range-Extension Ladder & Macro Floors:
+   * Upside Fallback (Above Cam R4 25,964.01 & 26,000 Call OI Wall): Cam R5: 26,142.42 | Std R2 / Fib R3: 26,296.63 | 52-Week High: 26,373.20 | Fib 1.382x: 26,544.45 | Std R3: 26,600.67 | Fib 1.618x: 26,697.56 | Major Call OI Wall: 27,000 (1.97 Cr, Quantsapp Nov 27).
+   * Downside Fallback (Below Cam S4 25,250.39): Cam S5: 25,071.98 | Std S2 & Major Put OI Wall: 24,999.13 – 25,000.00 (93.3 L, Quantsapp Nov 27) | 20-DMA: 24,972.20 | Fib 1.382x Down: 24,751.31 | Std S3: 24,654.42 | 200-DMA: 23,999.37 | 50-DMA: 23,697.53 (Equitypandit Nov 28).
+Completed Week 48 Archive & Correlation Log
+* Downside Fallback Activation (Below 25,250.39): A 15-minute or hourly close below 25,250.39 (Weekly Camarilla S4 and Fib S2 25,246.95) activates the Downside Fallback Ladder to 25,071.98 (Cam S5), 24,999.13–25,000.00 (Standard S2 / 25,000 Put Wall), and 24,751.31 (Fib 1.382x).
+Tab 2: Q4 Macro & Sector Map (Oct–Dec 2026)
+Archive
+Session and Timing
+	Stance and Conviction
+	Original Week 44 Nifty Forecast
+	Day-Before Stock CE Action (14:45–15:25 IST)
+	Sector Rotation
+	Monday, Oct 26 (Purnima / Ashwini)
+	STAY OUT · PRE-EXPIRY CHOP (Conviction: HIGH)
+	Weak open and range shakeout (22,450–22,680); test support near 22,410–22,480.
+	Mon Close for Tue: NO LONG STOCK CEs (0% Exposure) ahead of Monthly Expiry.
+	Shelter: Pharma, FMCG. Avoid: High-Beta Midcaps, Broking.
+	Tuesday, Oct 27 (Monthly F&O Expiry; Bharani)
+	EXPIRY PINNING (Conviction: HIGH)
+	Gamma squeeze to 22,700 Max Pain / 22,715.75 Weekly Pivot; pin between 22,550 and 22,700.
+	Tue Close for Wed: CONDITIONAL YES (50% Starter, Nov Series) if Nifty closes > 22,580.
+	Lead: Base Metals, Mining, IT. Avoid: Oct Expiry contracts.
+	Wednesday, Oct 28 (New Series; Krittika)
+	TACTICAL REBOUND LEG 1 (Conviction: MODERATE)
+	Post-expiry short covering lifts Nifty above 22,715.75 Pivot toward Cam R3 (22,820.89).
+	Wed Close for Thu: YES — HOLD / ADD T+1 Stock CEs (75% Size) for Thursday's Rohini surge.
+	Lead: Base Metals, Mining, Capital Goods. Avoid: NBFCs, Broking.
+	Thursday, Oct 29 (Rohini Exaltation)
+	PEAK MOMENTUM · BOOK 50–70% (Conviction: HIGH)
+	Morning surge to 22,820–22,950 under Rohini Exaltation and Variyan Yoga.
+	Thu Close for Fri: BOOK 50–70% PROFITS on Stock CEs; trail 30% runner to cost.
+	Lead: Consumer, Retail, FMCG, Private Banks.
+	Friday, Oct 30 (Mrigashira)
+	CONSOLIDATION · EXIT TO CASH (Conviction: HIGH)
+	Projected two-way consolidation (22,680–22,850) — actual was 1st-half trend to 23,118.10 then 2nd-half consolidation at 23,011–23,055.
+	Fri Close for Mon: EXIT 100% OF STOCK CEs TO CASH.
+	Shelter: Pharma, Cash.
+	Week 43 Initial Log (Oct 18)
+Week of Oct 19 – Oct 23, 2026
+(Generated Oct 18, 2026)
+1. Weekly Executive Prediction & Evidence Basis
+* Primary Weekly Verdict: Bullish Continuation Early-to-Mid Week (Targeting 23,380–23,430), Followed by Supply Rejection & Mean-Reversion on Thursday (23,428–23,549 Ceiling) and Base Consolidation on Friday.
+* Price Action & Structure: Nifty 50 staged an 837-point V-shaped weekly reversal from Monday's low of 22,308.80 to close right at Friday's weekly high of 23,146.15 (+2.37% weekly gain; Friday range: 22,913.80 to 23,149.85). Immediate overhead supply sits at Fibonacci R1 (23,189.55), Standard Weekly R1 (23,427.73), and the declining 50-DMA at 23,549.21 on Dhan Market Data (with the 200-DMA at 24,184.17).

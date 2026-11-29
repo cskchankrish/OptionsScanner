@@ -1,0 +1,268 @@
+/**
+ * Plan document, calibrated format (owner's revised Gemini prompt, first issue 29-Nov-2026).
+ *
+ * The document holds ONE next-session plan, rewritten every evening:
+ *   "Next Session Plan — Monday, Nov 30, 2026"
+ *   a table   Half Window | Step 1: MARKET_BIAS | Step 2: ASTRO_BIAS | Step 3: FINAL
+ *   rows      "1st Half (09:15–12:30 IST)" and "2nd Half (12:30–15:30 IST)"
+ *   cells     "BEARISH (65%) — Reasons: …", "NO CALL (55%) — …", "RANGE 25,800–25,950 (60%) — …"
+ *   Step 4 levels, Step 5 pre-close action with "Sectors to Lead: … Sectors to Avoid: …".
+ *
+ * parseCalibratedPlan(text) turns the Google Docs plain-text export into the session shape the
+ * dashboard already shows (session/day/date/label/stance/forecast/action/sectors) plus `format` and
+ * `halves` (the three calls of each half), which src/planDocShadow.js scores. It never guesses: a
+ * cell that does not start with BULLISH, BEARISH, RANGE or NO CALL is UNPARSED, and a half whose row
+ * is missing is UNPARSED too, so a format slip shows up in the scorecard instead of vanishing.
+ *
+ * Pure, no Node or browser APIs: imported by api/argon.js (server) and src/NiftyFlowView.jsx (client).
+ */
+export const PLAN_FORMAT_V2 = "CALIBRATED_V2";
+export const PLAN_V2_TRACKS = Object.freeze(["MARKET", "ASTRO", "FINAL"]);
+export const PLAN_V2_CALLS = Object.freeze(["BULLISH", "BEARISH", "RANGE", "NO_CALL"]);
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_RE = MONTHS.join("|");
+const WEEKDAY_RE = "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday";
+const DASH = "[–—\\-]";
+const TEXT_MAX = 600;
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+const clip = (s, n = TEXT_MAX) => { const t = squash(s); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+/** Undo markdown escapes some exports carry ("MARKET\_BIAS", "\~0.55%", "\&apos;"). */
+const unescape = (s) => String(s ?? "").replace(/\\+([_~*&<>#|\\.\-!()[\]])/g, "$1").replace(/&apos;/g, "'");
+const num = (s) => Number(String(s).replace(/,/g, ""));
+
+const HEADING_RE = new RegExp(`Next\\s+Session\\s+Plan\\s*${DASH}\\s*(${WEEKDAY_RE}),?\\s+(?:(${MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_RE})[a-z]*\\.?)(?:,?\\s+(\\d{4}))?`, "i");
+const STEPS_HEADING_RE = new RegExp(`Steps?\\s*1\\s*${DASH}\\s*3[^\\n]*?${DASH}\\s*(${WEEKDAY_RE}),?\\s+(?:(${MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_RE})[a-z]*\\.?)(?:,?\\s+(\\d{4}))?`, "i");
+/**
+ * End of the live plan: everything after belongs to the weekly appendix, Tab 2 or the archive.
+ * Headings only (start of a line), so a sentence that mentions "Tab 2:" never cuts the plan short.
+ */
+const ACTIVE_END_RES = [/^[ \t]*Weekly\s+Overview\s+Appendix/im, /^[ \t]*Tab\s*2\s*:/im, /^[ \t]*Completed\s+Week\s+\d+\s+Archive/im, /^[ \t]*Archive[ \t]*$/im];
+const HALF_ROW_RE = new RegExp(`^(1st|first|2nd|second)[\\s-]*half\\s*\\(\\s*(\\d{1,2}):(\\d{2})\\s*${DASH}\\s*(\\d{1,2}):(\\d{2})`, "i");
+const CALL_RE = /^\s*(BULLISH|BEARISH|RANGE|NO[\s_-]*CALL)\b/i;
+/**
+ * The probability straight after the call word (and band): "(65%)", "65%", "~65%", or "— (55%)".
+ * A span such as "(60–65%)" is not one number and gives none.
+ */
+const PROB_AFTER_CALL_RE = /^\s*(?:\(\s*~?\s*(\d{1,3}(?:\.\d+)?)\s*%\s*\)|~?\s*(\d{1,3}(?:\.\d+)?)\s*%|[—–-]\s*\(\s*~?\s*(\d{1,3}(?:\.\d+)?)\s*%\s*\))/;
+/** Leading / trailing markdown emphasis around a cell or label ("**BEARISH (65%)**"). */
+const stripEmphasis = (s) => String(s ?? "").replace(/\*\*|__/g, "").replace(/^[\s*_`]+/, "").replace(/[\s*_`]+$/, "");
+/** Header cells of the forecast table: "Step 1: MARKET_BIAS (…)", "ASTRO_BIAS", "Step 3: FINAL CALL …". */
+const HEADER_RE = /^(?:(?:Step\s*)?\d\s*[:.)\-–—]?\s*)?(MARKET[\s_]*BIAS|ASTRO[\s_]*BIAS|FINAL)\b/i;
+const BAND_RE = new RegExp(`^\\s*RANGE\\b[^0-9(]{0,12}\\(?\\s*(\\d{1,2},?\\d{3}(?:\\.\\d+)?)\\s*(?:${DASH}|to)\\s*(\\d{1,2},?\\d{3}(?:\\.\\d+)?)`, "i");
+
+/** True when the text carries the calibrated next-session heading. */
+export function isCalibratedPlanText(text) {
+  return HEADING_RE.test(unescape(text || ""));
+}
+
+/** The heading's weekday and date: { day: "Monday", date: "30 Nov", year: 2026|null, title }. */
+export function parsePlanHeading(text) {
+  const t = unescape(text || "");
+  const m = HEADING_RE.exec(t) || STEPS_HEADING_RE.exec(t);
+  if (!m) return null;
+  const mon = m[2] || m[5];
+  const dd = Number(m[3] || m[4]);
+  if (!mon || !(dd >= 1 && dd <= 31)) return null;
+  const year = m[6] ? Number(m[6]) : null;
+  const day = cap(m[1]);
+  const date = `${dd} ${cap(mon.slice(0, 3))}`;
+  return { day, date, year, title: `${day}, ${cap(mon.slice(0, 3))} ${dd}${year ? `, ${year}` : ""}` };
+}
+
+/**
+ * One table cell → { call, prob, band, text, reason }.
+ * call ∈ BULLISH | BEARISH | RANGE | NO_CALL | UNPARSED. prob is the stated % (50–80 asked) or null.
+ */
+export function parseCallCell(cell) {
+  const text = stripEmphasis(squash(unescape(cell)));
+  if (!text) return { call: "UNPARSED", prob: null, band: null, text: "", reason: "empty cell" };
+  const m = CALL_RE.exec(text);
+  if (!m) return { call: "UNPARSED", prob: null, band: null, text: clip(text), reason: "cell does not start with BULLISH, BEARISH, RANGE or NO CALL" };
+  const call = /^NO/i.test(m[1]) ? "NO_CALL" : m[1].toUpperCase();
+  // The probability (and a RANGE band) must sit right after the call word — "BEARISH (65%)",
+  // "BEARISH 65%", "NO CALL — (55%)", "RANGE 25,800–25,950 (60%)" — never inside the explanation,
+  // so "BEARISH — 70% of FIIs short" states no probability.
+  let rest = text.slice(m[0].length);
+  let band = null;
+  if (call === "RANGE") {
+    const b = BAND_RE.exec(text);
+    if (b) {
+      const lo = num(b[1]);
+      const hi = num(b[2]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) band = { low: lo, high: hi };
+      rest = text.slice(b[0].length).replace(/^\s*\)/, "");
+    }
+  }
+  const pm = PROB_AFTER_CALL_RE.exec(rest);
+  const p = pm ? Number(pm[1] ?? pm[2] ?? pm[3]) : null;
+  const prob = p !== null && p > 0 && p <= 100 ? p : null;
+  const noProb = prob === null && call !== "NO_CALL" ? " — no probability stated" : "";
+  return { call, prob, band, text: clip(text), reason: `stated ${call.replace("_", " ")}${prob !== null ? ` (${prob}%)` : ""}${noProb}` };
+}
+
+/**
+ * Column order of the forecast table, read ONCE from the header cells just before the first half row
+ * (never from result cells, which may mention "MARKET_BIAS" in their text); default MARKET, ASTRO, FINAL.
+ */
+function columnOrder(rawPieces, firstRowIdx) {
+  const order = [];
+  for (let j = Math.max(0, firstRowIdx - 8); j < firstRowIdx; j++) {
+    // A header cell's label may wrap over lines ("Step 1:\n\nMARKET_BIAS"): read the whole piece.
+    const m = HEADER_RE.exec(stripEmphasis(squash(rawPieces[j] || "").slice(0, 160)));
+    if (!m) continue;
+    const c = m[1].toUpperCase();
+    order.push(c.startsWith("MARKET") ? "MARKET" : c.startsWith("ASTRO") ? "ASTRO" : "FINAL");
+  }
+  const last3 = order.slice(-3);
+  return last3.length === 3 && new Set(last3).size === 3
+    ? { order: last3, recognised: true }
+    : { order: ["MARKET", "ASTRO", "FINAL"], recognised: false };
+}
+
+/** A table cell's own text: up to the first blank line (what follows a blank line is document text). */
+const cellText = (piece) => String(piece ?? "").split(/\r?\n[ \t]*\r?\n/)[0].trim();
+
+const UNPARSED_TRACK = (reason) => ({ call: "UNPARSED", prob: null, band: null, text: "", reason });
+
+/** Lines of the section that starts at a heading matching `startRe`, up to one matching `endRe`. */
+function sectionLines(lines, startRe, endRe) {
+  const i = lines.findIndex((l) => startRe.test(l));
+  if (i === -1) return [];
+  const out = [];
+  for (let j = i + 1; j < lines.length; j++) {
+    if (endRe.test(lines[j])) break;
+    out.push(lines[j]);
+  }
+  return out;
+}
+
+const hhmm = (mins) => `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+const fmtTrack = (t) => (t.call === "UNPARSED" ? "UNPARSED" : `${t.call.replace("_", " ")}${t.band ? ` ${t.band.low}–${t.band.high}` : ""}${t.prob !== null ? ` ${t.prob}%` : ""}`);
+
+/**
+ * Sessions from a calibrated plan document: [] when the text is not in that format, else exactly one
+ * session (the next session the document plans).
+ */
+export function parseCalibratedPlan(text) {
+  if (!text || typeof text !== "string") return [];
+  const clean = unescape(text.replace(/^﻿/, "")).replace(/\*\*/g, "");
+  const heading = parsePlanHeading(clean);
+  if (!heading || !HEADING_RE.test(clean)) return [];
+
+  let active = clean;
+  for (const re of ACTIVE_END_RES) {
+    const k = active.search(re);
+    if (k > 0) active = active.slice(0, k);
+  }
+
+  // Google Docs' text export puts every table cell on its own tab-led line. Empty cells are kept as
+  // positional placeholders so a blank cell never shifts the next cell into its column.
+  const rawPieces = active.split("\t");
+  const cells = rawPieces.map(cellText);
+  const labelOf = (c) => stripEmphasis(squash(String(c || "").split(/\r?\n/)[0]));
+  const rowIdx = [];
+  for (let i = 0; i < cells.length; i++) if (HALF_ROW_RE.test(labelOf(cells[i]))) rowIdx.push(i);
+  const cols = rowIdx.length ? columnOrder(rawPieces, rowIdx[0]) : { order: ["MARKET", "ASTRO", "FINAL"], recognised: false };
+  const order = cols.order;
+  const headerNote = cols.recognised ? null : "column headers not recognised: MARKET, ASTRO, FINAL order assumed";
+  const found = {};
+  for (const i of rowIdx) {
+    const first = labelOf(cells[i]);
+    const m = HALF_ROW_RE.exec(first);
+    const half = /^(1st|first)/i.test(m[1]) ? "FIRST" : "SECOND";
+    if (found[half]) { found[half].duplicate = true; continue; }
+    const a = Number(m[2]) * 60 + Number(m[3]);
+    const b = Number(m[4]) * 60 + Number(m[5]);
+    const okWindow = Number(m[3]) < 60 && Number(m[5]) < 60 && b > a;
+    const tracks = {};
+    let rowEnded = false;
+    order.forEach((track, k) => {
+      const idx = i + 1 + k;
+      // The next row label (or the end of the text) ends a short row: never read across rows.
+      if (idx >= cells.length || HALF_ROW_RE.test(labelOf(cells[idx]))) rowEnded = true;
+      tracks[track] = rowEnded ? UNPARSED_TRACK("cell missing") : parseCallCell(cells[idx]);
+    });
+    found[half] = { half, window: okWindow ? { startMins: a, endMins: b } : null, label: first, tracks };
+  }
+
+  const halves = ["FIRST", "SECOND"].map((half) => {
+    const f = found[half];
+    if (!f) return { half, window: null, label: null, market: UNPARSED_TRACK("half row not found"), astro: UNPARSED_TRACK("half row not found"), final: UNPARSED_TRACK("half row not found"), note: "half row not found in the document" };
+    const notes = [
+      f.duplicate ? "two rows for this half: the first one is used" : null,
+      f.window ? null : "window unreadable: the default window is used",
+      headerNote,
+    ].filter(Boolean);
+    const note = notes.length ? notes.join("; ") : null;
+    return { half, window: f.window, label: f.label, market: f.tracks.MARKET, astro: f.tracks.ASTRO, final: f.tracks.FINAL, note };
+  });
+  // A heading with no readable FINAL call (table not pasted yet, mid-edit, export changed) is not a
+  // plan: return nothing, so the endpoint keeps its last good cache and the pre-open snapshot retries
+  // instead of freezing an all-UNPARSED day.
+  if (!halves.some(hasFinalCall)) return [];
+
+  const lines = active.split(/\r?\n/).map((l) => squash(l.replace(/^[*•\-\s]+/, ""))).filter(Boolean);
+  const step4 = sectionLines(lines, /^Step\s*4\b/i, /^(Step\s*[5-9]\b|_{4,})/i);
+  const step5 = sectionLines(lines, /^Step\s*5\b/i, /^(Step\s*[6-9]\b|_{4,})/i);
+  const actionText = squash(step5.join(" "));
+  const sec = /Sectors?\s+to\s+Lead\s*:\s*(.*?)\s*(?:\.\s*)?Sectors?\s+to\s+Avoid\s*:\s*(.*?)\s*\.?\s*$/i.exec(actionText);
+  const sectors = sec ? `LEAD: ${sec[1].replace(/\.$/, "")} · AVOID: ${sec[2].replace(/\.$/, "")}` : "";
+  const action = sec ? squash(actionText.slice(0, sec.index)) : actionText;
+
+  const halfName = (h) => (h.half === "FIRST" ? "1st Half" : "2nd Half");
+  const windowText = (h) => (h.window ? `${hhmm(h.window.startMins)}–${hhmm(h.window.endMins)} IST` : "window ?");
+  const stance = halves.map((h) => `${h.half === "FIRST" ? "1ST-HALF" : "2ND-HALF"} ${fmtTrack(h.final)}`).join(" · ");
+  const forecast = [
+    ...halves.map((h) => `${halfName(h)} (${windowText(h)}): FINAL ${fmtTrack(h.final)} | MARKET ${fmtTrack(h.market)} | ASTRO ${fmtTrack(h.astro)}${h.final.text ? ` — ${clip(h.final.text, 240)}` : ""}`),
+    ...(step4.length ? [`Key levels: ${clip(step4.join(" "), 500)}`] : []),
+  ].join("\n");
+
+  return [{
+    format: PLAN_FORMAT_V2,
+    session: heading.title,
+    day: heading.day,
+    date: heading.date,
+    year: heading.year,
+    label: `${heading.day} · ${heading.date}`,
+    stance,
+    forecast,
+    action: clip(action, 800),
+    sectors,
+    halves,
+  }];
+}
+
+/**
+ * Where a calibrated plan sits relative to the IST date of `nowMs`: "TODAY", "NEXT" (a later date,
+ * e.g. Monday's plan read on Friday evening), "STALE" (an earlier date: not rewritten yet) or null.
+ */
+export function calibratedPlanTiming(session, nowMs = Date.now()) {
+  if (!session || session.format !== PLAN_FORMAT_V2) return null;
+  const m = /^\s*(\d{1,2})\s+([A-Za-z]{3})/.exec(String(session.date || ""));
+  if (!m) return null;
+  const mon = MONTHS.findIndex((x) => x.toLowerCase() === m[2].toLowerCase());
+  if (mon === -1) return null;
+  const today = new Date(Number(nowMs) + 330 * 60000).toISOString().slice(0, 10);
+  let year = Number(session.year) || Number(today.slice(0, 4));
+  // No year in the heading: a December plan read in January belongs to the year before, and a
+  // January plan read in December (written for the first session of the new year) to the year after.
+  if (!session.year && mon === 11 && today.slice(5, 7) === "01") year -= 1;
+  if (!session.year && mon === 0 && today.slice(5, 7) === "12") year += 1;
+  const iso = `${year}-${String(mon + 1).padStart(2, "0")}-${String(Number(m[1])).padStart(2, "0")}`;
+  return iso === today ? "TODAY" : iso > today ? "NEXT" : "STALE";
+}
+
+function hasFinalCall(h) {
+  return Boolean(h && h.final && PLAN_V2_CALLS.includes(h.final.call));
+}
+
+/**
+ * True for a parsed session list in the calibrated format (one session is a complete document) with at
+ * least one readable FINAL call — also guards plans posted back by a client.
+ */
+export function isCalibratedSessions(sessions) {
+  return Array.isArray(sessions) && sessions.length > 0 && sessions.every((s) => s && s.format === PLAN_FORMAT_V2 && Array.isArray(s.halves) && s.halves.some(hasFinalCall));
+}

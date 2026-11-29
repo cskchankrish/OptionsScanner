@@ -19,6 +19,7 @@ import {
   classifyFuturesQuadrant,
 } from "./smartMoneyFusion.js";
 import { isSpotFrozenAt } from "./flowCalc.js";
+import { parseCalibratedPlan, isCalibratedSessions, calibratedPlanTiming } from "./planDocV2.js";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
@@ -1764,8 +1765,9 @@ export function NiftyFlowView({ t, isDark }) {
       });
       if (directRes.ok) {
         const text = await directRes.text();
-        const sessions = parseArgonDocClient(text);
-        if (sessions && sessions.length >= 4) {
+        const calibrated = parseCalibratedPlan(text);
+        const sessions = calibrated.length ? calibrated : parseArgonDocClient(text);
+        if (sessions && (sessions.length >= 4 || isCalibratedSessions(sessions))) {
           const { dayName, dayNum } = getIstDayInfo();
           const targetDay = dayNum === 0 ? "Monday" : dayNum === 6 ? "Friday" : dayName;
           const todaySession = sessions.find(s => s.day?.toLowerCase() === targetDay.toLowerCase()) || sessions[0];
@@ -3687,11 +3689,14 @@ export function NiftyFlowView({ t, isDark }) {
                 {(argonData?.sessions || []).map((sess, idx) => {
                   const { day, date } = getSessionDayAndDate(sess);
                   const isSelected = selectedDayIdx === idx;
-                  const isToday = argonData?.todaySession
+                  // Calibrated plan (one dated session): the badge comes from its own date — TODAY,
+                  // NEXT, or STALE when the document has not been rewritten yet.
+                  const planTiming = calibratedPlanTiming(sess);
+                  const isToday = planTiming ? true : argonData?.todaySession
                     ? (argonData.todaySession.session === sess.session || (argonData.todaySession.day && argonData.todaySession.day === sess.day))
-                    : sess.session.toLowerCase().includes((argonData?.currentDay || getIstDayInfo().dayName).toLowerCase());
+                    : (sess.session || "").toLowerCase().includes((argonData?.currentDay || getIstDayInfo().dayName).toLowerCase());
                   const dayNum = getIstDayInfo().dayNum;
-                  const badgeText = (dayNum === 0 || dayNum === 6) ? "NEXT" : "TODAY";
+                  const badgeText = planTiming || ((dayNum === 0 || dayNum === 6) ? "NEXT" : "TODAY");
 
                   return (
                     <button key={sess.session || idx} onClick={() => setSelectedDayIdx(idx)} style={{
@@ -3729,11 +3734,11 @@ export function NiftyFlowView({ t, isDark }) {
                           fontSize: isMobile ? 8.5 : 9.5,
                           padding: "1px 5px",
                           borderRadius: 6,
-                          background: isSelected ? "rgba(255,255,255,0.3)" : (isDark ? "rgba(34, 197, 94, 0.25)" : "#dcfce7"),
-                          color: isSelected ? "#fff" : (isDark ? "#4ade80" : "#166534"),
+                          background: isSelected ? "rgba(255,255,255,0.3)" : planTiming === "STALE" ? (isDark ? "rgba(217, 119, 6, 0.25)" : "#fef3c7") : (isDark ? "rgba(34, 197, 94, 0.25)" : "#dcfce7"),
+                          color: isSelected ? "#fff" : planTiming === "STALE" ? (isDark ? "#fbbf24" : "#92400e") : (isDark ? "#4ade80" : "#166534"),
                           fontWeight: 800,
                           letterSpacing: 0.3
-                        }}>
+                        }} title={planTiming === "STALE" ? "The plan document still shows an earlier session: it has not been rewritten yet" : undefined}>
                           {badgeText}
                         </span>
                       )}

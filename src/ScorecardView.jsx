@@ -33,6 +33,16 @@ const SPLIT_LABEL = {
   "conviction:HIGH": "Conviction HIGH",
   "conviction:MEDIUM": "Conviction MEDIUM",
   "conviction:LOW": "Conviction LOW",
+  "track:FINAL": "New format — FINAL calls",
+  "track:MARKET": "New format — MARKET_BIAS calls (no astrology)",
+  "track:ASTRO": "New format — ASTRO_BIAS calls (no market data)",
+  "probability:50-59": "FINAL stated 50–59%",
+  "probability:60-69": "FINAL stated 60–69%",
+  "probability:70-80": "FINAL stated 70–80%",
+  "probability:OTHER": "FINAL stated outside 50–80%",
+  "probability:NOT_STATED": "FINAL with no probability stated (format slip)",
+  "agreement:AGREE": "FINAL when MARKET and ASTRO agree",
+  "agreement:DISAGREE": "FINAL when MARKET and ASTRO disagree",
 };
 /** IV-band sub-rows (SIGNAL / CANDIDATE), labelled with the window's cut-offs. Shadow measurement. */
 function ivSplitsOf(s, cuts) {
@@ -53,7 +63,7 @@ function splitsOf(s, cuts = null) {
 
 function baseSplitsOf(s) {
   if (s.byHalf || s.byCall || s.byConviction) {
-    return ["half", "call", "conviction"].flatMap((p) => Object.entries(s[`by${p[0].toUpperCase()}${p.slice(1)}`] || {}).map(([k, v]) => [`${p}:${k}`, SPLIT_LABEL[`${p}:${k}`] || k, v]));
+    return ["half", "call", "conviction", "track", "probability", "agreement"].flatMap((p) => Object.entries(s[`by${p[0].toUpperCase()}${p.slice(1)}`] || {}).map(([k, v]) => [`${p}:${k}`, SPLIT_LABEL[`${p}:${k}`] || k, v]));
   }
   if (s.byCategory || s.byGrade) {
     return [
@@ -218,7 +228,8 @@ export function ScorecardView({ t, isDark }) {
                   {e.type.replace(/_/g, " ")}{e.data?.category ? ` · ${e.data.category}` : ""}
                   {e.section === "PLAN_DOC" && (
                     <div style={{ fontSize: 10.5, color: t.textMuted }}>
-                      {e.data?.call} · {e.data?.phrase}{e.data?.conviction ? ` · ${e.data.conviction}` : ""}{e.data?.late ? " · late snapshot" : ""}
+                      {e.data?.call}{e.data?.prob != null ? ` ${e.data.prob}%` : ""} · {e.data?.phrase}{e.data?.conviction ? ` · ${e.data.conviction}` : ""}{e.data?.late ? " · late snapshot" : ""}
+                      {e.data?.tracks && ` · MARKET ${e.data.tracks.MARKET?.call || "?"}${o?.tracks?.MARKET?.status === "MEASURED" ? (o.tracks.MARKET.hit ? " ✓" : " ✗") : ""} · ASTRO ${e.data.tracks.ASTRO?.call || "?"}${o?.tracks?.ASTRO?.status === "MEASURED" ? (o.tracks.ASTRO.hit ? " ✓" : " ✗") : ""}`}
                       {o?.outcome ? ` · window ${o.refAt}–${o.endAt} ${o.movePct > 0 ? "+" : ""}${o.movePct}% (${o.outcome})` : ""}
                     </div>
                   )}

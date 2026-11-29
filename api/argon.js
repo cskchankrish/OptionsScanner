@@ -1,3 +1,5 @@
+import { parseCalibratedPlan, isCalibratedSessions } from "../src/planDocV2.js";
+
 const DOC_URL = "https://docs.google.com/document/d/1P21Ba9Jlf9Ebn2rTKW0rTyQtzR_oJCPCyqFq_5LRB_c/export?format=txt";
 
 let cache = {
@@ -75,10 +77,19 @@ async function fetchGoogleDocWithRetry(url, maxRetries = 2) {
   return null;
 }
 
+/** A usable parse: the old weekly table (at least 4 weekdays) or one calibrated next-session plan. */
+export function isUsableSessions(sessions) {
+  return Array.isArray(sessions) && (sessions.length >= 4 || isCalibratedSessions(sessions));
+}
+
 export function parseArgonDoc(text) {
   if (!text || typeof text !== "string") return [];
 
   try {
+    // 0. Calibrated format (one next-session plan, MARKET / ASTRO / FINAL per half; since 29-Nov-2026).
+    const calibrated = parseCalibratedPlan(text);
+    if (calibrated.length) return calibrated;
+
     // 1. Isolate Tab 1 (the live current week plan) before any Archive/Tab 2 sections
     let targetText = text;
     const tab2Idx = text.search(/Tab\s*2\s*:/i);
@@ -325,7 +336,7 @@ export default async function handler(req, res) {
     try {
       const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
       const incomingSessions = body?.sessions;
-      if (Array.isArray(incomingSessions) && incomingSessions.length >= 4) {
+      if (isUsableSessions(incomingSessions)) {
         const todaySession = findBestSession(incomingSessions, currentDayName, dayNum);
         const payload = {
           success: true,
@@ -362,7 +373,7 @@ export default async function handler(req, res) {
       sessions = parseArgonDoc(rawText);
     }
 
-    if (sessions && sessions.length >= 4) {
+    if (isUsableSessions(sessions)) {
       const todaySession = findBestSession(sessions, currentDayName, dayNum);
       const payload = {
         success: true,

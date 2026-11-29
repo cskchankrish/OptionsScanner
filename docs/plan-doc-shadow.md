@@ -81,6 +81,39 @@ The week of 16 Nov 2026 parses as:
 clamped to 09:15–15:30. Missing or unusable → defaults FIRST 09:15–12:00, SECOND 12:30–15:30.
 FULL is always 09:15–15:30.
 
+### Calibrated format (since 29-Nov-2026)
+
+The owner's revised prompt makes Gemini rewrite the document every evening with ONE next-session
+plan: a `Next Session Plan — Monday, Nov 30, 2026` heading and a table with one row per half
+(`1st Half (09:15–12:30 IST)`, `2nd Half (12:30–15:30 IST)`) and three cells — `MARKET_BIAS` (no
+astrology), `ASTRO_BIAS` (no market data) and `FINAL` — each starting with `BULLISH`, `BEARISH`,
+`RANGE [low–high]` or `NO CALL`, then the stated probability, e.g. `BEARISH (65%) — Reasons: …`.
+
+`src/planDocV2.js` (`parseCalibratedPlan`) reads it; `api/argon.js` tries it first and only falls
+back to the weekly-table parser above when the heading is absent. The endpoint accepts this single
+session (the old format still needs four weekdays). Only the text before `Weekly Overview Appendix`,
+`Tab 2:` or the archive is read, so archived weekly tables are never picked up. Column order is taken
+from the header cells; the window comes from the row label (clamped, else the defaults above).
+
+Nothing is guessed: a cell that does not start with one of the four call words is `UNPARSED`, and a
+half whose row is missing, short or duplicated is still emitted (`UNPARSED` or with a `note`), so a
+format slip shows up in the scorecard instead of vanishing. Column order is read once, from the
+header cells before the first row; blank cells keep their column; bold markers are ignored. A
+document whose heading is there but whose table gives no readable FINAL call (mid-edit, not pasted
+yet, export changed) is treated as no plan: the endpoint keeps its last good cache and the pre-open
+snapshot retries rather than freezing an all-UNPARSED day. A missing probability is flagged in the
+call's reason and counted under `byProbability.NOT_STATED`. The dashboard badges the plan from its
+own date: TODAY, NEXT (e.g. Monday's plan on Friday evening) or STALE (not rewritten yet).
+
+Scoring: the event is the FINAL call, measured with the hit rule below; `NO CALL` is `NOT_SCORED`.
+The MARKET and ASTRO calls of the same half ride in `data.tracks` and are scored on the same window
+and the same outcome (`outcome.tracks`) — ASTRO is scored even when FINAL is NO CALL. The aggregate
+adds, for new-format days only, `byTrack` (FINAL / MARKET / ASTRO), `byProbability` (FINAL stated
+50–59 / 60–69 / 70–80 / OTHER) and `byAgreement` (FINAL when MARKET and ASTRO agree or disagree).
+A RANGE call's stated band is informational (`bandCheck`: spot at the window's last tick inside it);
+the hit stays the ±0.15% FLAT rule so every document is judged the same way. Per-astro-factor tallies
+are not parsed (free text); Gemini keeps those in the document itself.
+
 ## Hit rule
 
 On NIFTY futures (the scorecard's compact series): reference = the first tick at/after the window start
