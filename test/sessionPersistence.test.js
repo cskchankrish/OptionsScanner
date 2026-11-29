@@ -26,9 +26,12 @@ test("getActiveExpiryDate returns active November weekly expiry and rejects expi
   const activeNow = getActiveExpiryDate();
   assert.ok(isUpcoming(activeNow));
 
-  // If a valid future expiry is passed, it preserves it
-  const validFuture = getActiveExpiryDate("26-Nov-2026");
-  assert.equal(validFuture, "26-Nov-2026");
+  // If a valid future expiry is passed, it preserves it. Built from today's date (was pinned to
+  // "26-Nov-2026", which turned into a past date on 28-Nov-2026 and failed CI).
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const ahead = new Date(Date.now() + 330 * 60000 + 14 * 86400000);
+  const futureStr = `${String(ahead.getUTCDate()).padStart(2, "0")}-${MON[ahead.getUTCMonth()]}-${ahead.getUTCFullYear()}`;
+  assert.equal(getActiveExpiryDate(futureStr), futureStr);
 });
 
 test("getMarketSessionInfo identifies Saturday weekend and schedules next open for Sunday Diwali Muhurat", () => {
