@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { bs, pickStrike, computeSetups, evaluateSetupOutcome, tallySetups, getSetupConfig } from "../src/outlookSetups.js";
-import { computeWeeklyOutlook, computeInvalidationLadder, sessionsBetween, chooseHorizon, getOutlookConfig } from "../src/weeklyOutlook.js";
+import { computeWeeklyOutlook, computeInvalidationLadder, sessionsBetween, chooseHorizon, getOutlookConfig, OUTLOOK_VERSION } from "../src/weeklyOutlook.js";
 import { chooseSetupExpiry, parseIndexQuote, reconcileSpotWithQuote, summariseChain, dteFromExpiry, futuresClose } from "../src/swingSummary.js";
 import { createSwingHandler } from "../api/swing.js";
 
@@ -426,12 +426,15 @@ test("GET /api/swing: a snapshot from an older outlook version is recomputed wit
   assert.equal(p.stored.headline, "old v1");
   assert.notEqual(p.headline, "old v1");
   assert.equal(p.reference.spotClose, 25800, "computed from days up to 20-Nov only");
-  // a current-version snapshot is used as stored
-  store.set("nifty:swing:outlook:2026-11-20", { v: 2, regime: "RANGE", confidence: "LOW", asOf: "2026-11-20", headline: "v2 stored", reference: { spotClose: 25800 } });
+  // a current-version snapshot is used as stored (v3 since 30-Nov-2026; a v2 one is now recomputed)
+  store.set("nifty:swing:outlook:2026-11-20", { v: OUTLOOK_VERSION, regime: "RANGE", confidence: "LOW", asOf: "2026-11-20", headline: "current stored", reference: { spotClose: 25800 } });
   await handler({ method: "GET", query: { days: "5" } }, res);
   const q = body.pastOutlooks.find((x) => x.date === "2026-11-20");
   assert.equal(q.recomputed, false);
-  assert.equal(q.headline, "v2 stored");
+  assert.equal(q.headline, "current stored");
+  store.set("nifty:swing:outlook:2026-11-20", { v: 2, regime: "RANGE", confidence: "LOW", asOf: "2026-11-20", headline: "v2 stored", reference: { spotClose: 25800 } });
+  await handler({ method: "GET", query: { days: "5" } }, res);
+  assert.equal(body.pastOutlooks.find((x) => x.date === "2026-11-20").recomputed, true, "v2 snapshots are recomputed under v3");
   assert.equal(body.days.find((x) => x.date === "2026-11-20").fut.expiry, null, "fut.expiry is exposed (null when not recorded)");
 });
 

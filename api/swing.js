@@ -9,7 +9,7 @@
  * dates are skipped. See docs/weekly-outlook.md.
  */
 import { getSwingConfig, loadSwingHistory, lastDates } from "../src/swingSummary.js";
-import { computeWeeklyOutlook, evaluateOutlookOutcome, getOutlookConfig, REGIMES, OUTLOOK_HIT_RULES, OUTLOOK_HORIZON_RULE, OUTLOOK_VERSION } from "../src/weeklyOutlook.js";
+import { computeWeeklyOutlook, computeOutlookSeries, evaluateOutlookOutcome, getOutlookConfig, REGIMES, OUTLOOK_HIT_RULES, OUTLOOK_HORIZON_RULE, OUTLOOK_VERSION } from "../src/weeklyOutlook.js";
 import { istOf, keys as scKeys } from "../src/scorecard.js";
 import { profileFromSeries } from "../src/volumeProfile.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
@@ -101,26 +101,32 @@ export function createSwingHandler(overrides = {}) {
           });
         } catch (e) { /* ladder works without volume levels */ }
       }
-      const outlook = computeWeeklyOutlook({ days, config: getOutlookConfig(env) });
+      // Each session's outlook chained to the one before it (hysteresis), over the whole pool so the
+      // first dates of the window inherit their state from the lead-in. Same lookback as the capture.
+      const cfgSeries = getOutlookConfig(env);
+      const series = computeOutlookSeries({ days: poolDays, config: cfgSeries, lookbackDays: swingCfg.lookbackDays });
+      const seriesByDate = new Map(series.map((x) => [x.date, x.outlook]));
+      const lastDate = days.length ? days[days.length - 1].date : null;
+      const prevIdx = series.findIndex((x) => x.date === lastDate) - 1;
+      const outlook = computeWeeklyOutlook({ days, config: cfgSeries, previous: prevIdx >= 0 ? series[prevIdx].outlook : null });
       const setupCfg = getSetupConfig(env);
       const outcomeOf = (o, date, k) => evaluateSetupOutcome({ setup: o.setups?.[k], asOf: o.asOf || date, laterDays: days, cfg: setupCfg });
       // Snapshots stored by an older outlook version are recomputed with the current rules from the
       // recorded days up to and including their own date only (no later data, so no hindsight).
       // Audit 21-Nov-2026: the v1 20-Nov snapshot (TREND_UP into a 1-session chain, tick lows)
       // contradicted the v2 outlook for the same date and would have been scored under v1 rules.
-      const cfgNow = getOutlookConfig(env);
       const current = outlooks.map(({ date, outlook: stored }) => {
         const sv = Number(stored?.v);
         if (!(Number.isFinite(sv) && sv < OUTLOOK_VERSION)) return { date, outlook: stored, recomputed: false };
-        const from = lastDates(date, swingCfg.lookbackDays).at(-1); // same lookback as the capture
-        const upTo = poolDays.filter((d) => d.date <= date && d.date >= from);
-        if (!upTo.length || upTo[upTo.length - 1].date !== date) return { date, outlook: stored, recomputed: false };
-        const o = computeWeeklyOutlook({ days: upTo, config: cfgNow });
+        // Same lookback as the capture, chained to the previous session (computeOutlookSeries).
+        const o = seriesByDate.get(date);
+        if (!o) return { date, outlook: stored, recomputed: false };
         return { date, outlook: o, recomputed: true, stored: { v: sv, regime: stored?.regime ?? null, confidence: stored?.confidence ?? null, headline: stored?.headline ?? null } };
       });
       const pastOutlooks = current.map(({ date, outlook: o, recomputed, stored }) => ({
         date,
         regime: o.regime,
+        hysteresis: o.hysteresis ?? null,
         confidence: o.confidence ?? null,
         headline: o.headline ?? null,
         reference: o.reference ?? null,

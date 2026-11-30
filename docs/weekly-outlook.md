@@ -110,6 +110,43 @@ partial.
   low without a wall); trend down / break risk down → a close above the call wall; range → a daily
   close outside the expected range.
 
+## Bad ticks and hysteresis (outlook v3, 30-Nov-2026)
+
+Post-mortem of 30-Nov-2026: the live stance changed on 6 of 9 sessions and every trend call matched
+that day's move; the day's stored bar carried a 25,030.35 spot tick low (futures never traded below
+25,795.5), which tripled the day's range and turned volatility to EXPANDING.
+
+**Bad spot ticks (capture, `src/swingSummary.js`).**
+- A spot tick whose basis (futures − spot at the same minute) is more than max(0.35% of spot,
+  6 × MAD) from the day's median basis is ignored for high/low (`spotSpikeMinutes`). Only live
+  futures ticks are used, and the official close printed after 15:30 is never judged.
+- The NSE index quote is compared with the ticks *before* the closing session (`spot.preClose`): the
+  quote's "last" is frozen at the pre-auction price, while the tick close is the official close.
+  When it agrees, high/low come from the quote, widened to include the official close.
+- The raw quote is stored in the day summary (`indexQuote`).
+
+**Stored days (read, `repairSpotBar` in `src/weeklyOutlook.js`, never written back).** A stored spot
+high/low more than 1% of the close beyond that day's futures range is replaced by the NSE quote recorded
+at capture (the `indexQuote` field, or the "disagrees" note older summaries carry) when the quote is
+itself consistent with futures; otherwise it is clamped to the futures range ± 1%. The note says so.
+
+**Hysteresis (`applyHysteresis`).** A trend is still entered at |score| ≥ 3 with no group against it.
+Once in a trend, it is held while the score stays ≥ +1 (≤ −1), at most one group is against it and the
+close has not broken the previous outlook's invalidation level (shown as "still favoured … held from",
+confidence LOW). A trend in the opposite direction straight after a trend is shown as RANGE until a
+close breaks the previous invalidation; the gate is carried from session to session (`gatedSince`)
+and ends when that close comes or the opposite evidence fades. A trend with no invalidation level
+cannot gate. Spot ticks are only judged against LIVE futures: a minute whose futures price and
+cumulative volume repeat the previous tick (the cached snapshot the poller records during a futures
+outage), or that is flagged stale, is skipped. `SWING_TREND_HOLD_SCORE` (1) and `SWING_HYSTERESIS` (true)
+tune or disable it. Each session's outlook is chained to the previous session's by
+`computeOutlookSeries`, in both the 15:20 capture and `GET /api/swing`. v2 snapshots are recomputed
+under v3 on read (the stored v2 stance is kept under `stored`).
+
+Replay of the recorded 11–30 Nov sessions: stance changes 10 → 8 of 12; 30-Nov volatility NORMAL
+(was EXPANDING). The remaining changes are closes through the previous invalidation level, which are
+real reversals. Whether this improves hit rates is untested: 10 captures are too few.
+
 ## Corrections of 21-Nov-2026 (outlook v2)
 
 Found by checking the 20-Nov-2026 card against TradingView and India VIX:

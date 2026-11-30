@@ -15,7 +15,7 @@ import { profileFromTicks, profileFromSeries } from "./volumeProfile.js";
 
 const hhmmOf = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 import { keys as scKeys, isSessionDayDoc } from "./scorecard.js";
-import { computeWeeklyOutlook, getOutlookConfig, expiryToIso } from "./weeklyOutlook.js";
+import { computeWeeklyOutlook, computeOutlookSeries, getOutlookConfig, expiryToIso } from "./weeklyOutlook.js";
 import { getSetupConfig } from "./outlookSetups.js";
 
 export const SWING_SUMMARY_VERSION = 1;
@@ -211,26 +211,46 @@ export function parseIndexQuote(json) {
   }
 }
 
+/** The stored spot bar without the reconciliation-only fields ohlcFromTicks adds. */
+function stripTickInternals(spot) {
+  if (!spot || typeof spot !== "object") return spot;
+  const { preClose, spikesIgnored, ...bar } = spot;
+  return bar;
+}
+
 /**
  * Applies the official index open/high/low to the tick-derived spot bar when it agrees with the
  * ticks: high ≥ tick high − 1, low ≤ tick low + 1, open and last inside the quote's own range, and
  * last within 0.5% of the tick close. Otherwise keeps the ticks and says why. Pure.
+ *
+ * The comparison uses the ticks BEFORE NSE's closing session (spot.preClose, from ohlcFromTicks):
+ * a quote taken during the 15:20–15:40 capture shows the frozen pre-auction "last", while the tick
+ * close is the official close printed after 15:30, which can sit well away from it (30-Nov-2026: quote
+ * last 25,971.55 vs official close 26,150.55, so the whole quote was rejected and a bad 25,030 tick
+ * low was kept). The official close is then kept inside the bar: high = max(quote high, close),
+ * low = min(quote low, close). Without preClose (older callers) the full tick bar is used.
  */
 export function reconcileSpotWithQuote(spot, quote, notes) {
   if (!spot) return spot;
-  if (!quote) return spot;
+  if (!quote) return stripTickInternals(spot);
+  const pre = spot.preClose && finite(spot.preClose.high) && finite(spot.preClose.low) && finite(spot.preClose.last)
+    ? spot.preClose
+    : { high: spot.high, low: spot.low, last: spot.close };
   // No cap on the range vs the tick range: on a sparse-tick day (cold start, poller gaps) the real
   // range is much wider than the ticks', which is the case the quote exists for (review 21-Nov).
   const inside = (v) => !v || (v >= quote.low - 1 && v <= quote.high + 1);
-  const ok = quote.high >= spot.high - 1 && quote.low <= spot.low + 1
+  const ok = quote.high >= pre.high - 1 && quote.low <= pre.low + 1
     && inside(quote.open) && inside(quote.last)
-    && (!quote.last || Math.abs(quote.last - spot.close) / spot.close <= 0.005);
+    && (!quote.last || Math.abs(quote.last - pre.last) / pre.last <= 0.005);
+  const bar = stripTickInternals(spot);
   if (!ok) {
-    notes.push(`NSE index quote (H ${quote.high} L ${quote.low} last ${quote.last}) disagrees with the ticks (H ${spot.high} L ${spot.low} C ${spot.close}); ticks kept`);
-    return spot;
+    notes.push(`NSE index quote (H ${quote.high} L ${quote.low} last ${quote.last}) disagrees with the ticks (H ${pre.high} L ${pre.low} last ${pre.last} before the close; C ${spot.close}); ticks kept`);
+    return bar;
   }
-  const out = { open: quote.open ? r2(quote.open) : spot.open, high: r2(quote.high), low: r2(quote.low), close: spot.close, source: "nse-index-quote", ticks: { open: spot.open, high: spot.high, low: spot.low } };
-  if (out.high !== spot.high || out.low !== spot.low) notes.push(`spot high/low from the NSE index quote (${out.high}/${out.low}; ticks ${spot.high}/${spot.low})`);
+  const high = r2(Math.max(quote.high, spot.close));
+  const low = r2(Math.min(quote.low, spot.close));
+  const out = { open: quote.open ? r2(quote.open) : spot.open, high, low, close: spot.close, source: "nse-index-quote", ticks: { open: spot.open, high: spot.high, low: spot.low } };
+  if (out.high !== spot.high || out.low !== spot.low) notes.push(`spot high/low from the NSE index quote (${out.high}/${out.low}; ticks ${spot.high}/${spot.low})${high > quote.high || low < quote.low ? "; widened to include the official close" : ""}`);
   return out;
 }
 
@@ -270,23 +290,90 @@ export function futuresClose(futTicks) {
   return { close: last, last, closeBasis: "last-tick" };
 }
 
+/** A spot tick whose basis (futures − spot) is this far from the day's median basis is a bad print. */
+export const SPOT_SPIKE_MIN_PCT = 0.35; // of spot (~90 pts at 25,000)
+export const SPOT_SPIKE_MAD_MULT = 6;
+const median = (a) => { const s = [...a].sort((x, y) => x - y); const k = Math.floor(s.length / 2); return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
+
+/**
+ * Minutes whose spot print disagrees with futures at the same minute (audit 30-Nov-2026: a 12:29 spot
+ * tick of 25,030.35 while futures traded ~26,000 became the day's low, tripled the day's range and
+ * flipped the outlook's volatility to EXPANDING). Spot and futures move together, so a spot tick whose
+ * basis is more than max(0.35% of spot, 6 × MAD) away from the day's median basis is a bad print.
+ * Only live futures ticks are used (opening carry-over quotes would make every opening spot tick look
+ * bad), and the post-15:30 official close is never judged. Returns a Set of minutes. Pure.
+ */
+export function spotSpikeMinutes(ticks, futLiveFromMins = null) {
+  // Futures must be LIVE at that minute (review 30-Nov-2026): when the futures fetch fails the poller
+  // records the cached snapshot (frozen price and volume) while spot keeps moving, and judging real
+  // spot ticks against that frozen price discarded a genuine 340-pt dip. A futures tick is stale when
+  // it says so (isStale / futStale), when price AND cumulative volume repeat the previous tick, or —
+  // without volume — when the price repeats for 3 ticks in a row.
+  const futRows = ticks.filter((p) => Number(p.futPrice) > 0);
+  const stale = new Set();
+  for (let i = 0; i < futRows.length; i++) {
+    const p = futRows[i];
+    const q = futRows[i - 1];
+    const r = futRows[i - 2];
+    const samePrice = (a, b) => a && b && Number(a.futPrice) === Number(b.futPrice);
+    const vol = (a) => (Number(a?.futVolume) > 0 ? Number(a.futVolume) : null);
+    if (p.isStale === true || p.futStale === true) stale.add(Number(p.minutes));
+    else if (samePrice(p, q) && vol(p) !== null && vol(p) === vol(q)) stale.add(Number(p.minutes));
+    else if (vol(p) === null && samePrice(p, q) && samePrice(q, r)) stale.add(Number(p.minutes));
+  }
+  const rows = ticks.filter((p) => Number(p.spot) > 0 && Number(p.futPrice) > 0 && Number(p.minutes) < SPOT_FREEZE_CLOSE_MINS
+    && !stale.has(Number(p.minutes))
+    && (futLiveFromMins === null || Number(p.minutes) >= futLiveFromMins));
+  const out = new Set();
+  if (rows.length < 10) return out;
+  const basis = rows.map((p) => Number(p.futPrice) - Number(p.spot));
+  const med = median(basis);
+  const mad = median(basis.map((b) => Math.abs(b - med)));
+  rows.forEach((p, i) => {
+    const tol = Math.max((SPOT_SPIKE_MIN_PCT / 100) * Number(p.spot), SPOT_SPIKE_MAD_MULT * mad);
+    if (Math.abs(basis[i] - med) > tol) out.add(Number(p.minutes));
+  });
+  return out;
+}
+const SPOT_FREEZE_CLOSE_MINS = 930; // 15:30 IST: the official close prints after this
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
 /** OHLC + OI from ticks. Pure. */
 function ohlcFromTicks(ticks, notes) {
   const spotTicks = ticks.filter((p) => Number(p.spot) > 0);
+  const futAll = ticks.filter((p) => Number(p.futPrice) > 0);
+  // First live futures minute (opening carry-over quotes skipped), shared by the spike filter below.
+  const futLive = futAll.length ? firstLiveIndex({
+    m: futAll.map((p) => Number(p.minutes)),
+    f: futAll.map((p) => Number(p.futPrice)),
+    o: futAll.map((p) => Number(p.futCombinedOI) || null),
+    v: futAll.map((p) => Number(p.futVolume) || null),
+  }) : null;
+  const futLiveFrom = futLive && futAll.length ? Number(futAll[futLive.index > 0 ? futLive.index : 0].minutes) : null;
   let spot = null;
   if (spotTicks.length) {
-    const hl = spotTicks.filter((p) => p.spotFrozen !== true);
+    const spikes = spotSpikeMinutes(ticks, futLiveFrom);
+    if (spikes.size) {
+      const bad = spotTicks.filter((p) => spikes.has(Number(p.minutes)));
+      notes.push(`${plural(bad.length, "spot tick")} ignored for high/low: spot disagrees with futures at ${bad.slice(0, 4).map((p) => `${hhmmOf(Number(p.minutes))} (${p.spot})`).join(", ")}${bad.length > 4 ? ", …" : ""}`);
+    }
+    const hl = spotTicks.filter((p) => p.spotFrozen !== true && !spikes.has(Number(p.minutes)));
     const hlSrc = hl.length ? hl : spotTicks;
+    // The last print before NSE's closing session (spot is frozen 15:15–15:30 and the official close
+    // prints after 15:30): what an index quote taken during the capture shows as "last".
+    const pre = hlSrc.filter((p) => Number(p.minutes) < SPOT_FREEZE_CLOSE_MINS);
+    const preSrc = pre.length ? pre : hlSrc;
     spot = {
       open: r2(Number(spotTicks[0].spot)),
       high: r2(Math.max(...hlSrc.map((p) => Number(p.spot)))),
       low: r2(Math.min(...hlSrc.map((p) => Number(p.spot)))),
       close: r2(Number(spotTicks[spotTicks.length - 1].spot)),
+      preClose: { high: r2(Math.max(...preSrc.map((p) => Number(p.spot)))), low: r2(Math.min(...preSrc.map((p) => Number(p.spot)))), last: r2(Number(preSrc[preSrc.length - 1].spot)) },
+      ...(spikes.size ? { spikesIgnored: spikes.size } : {}),
     };
   } else {
     notes.push("no spot ticks");
   }
-  const futAll = ticks.filter((p) => Number(p.futPrice) > 0);
   let fut = null;
   if (futAll.length) {
     // Same first-live-tick rule as the scorecard and the EOD anchor (src/sessionOpen.js): skip the
@@ -377,6 +464,8 @@ export function buildDailySummary({ date, timeline = [], futuresMetrics = null, 
       liveOnly: useLive,
       spot,
       fut,
+      // The raw NSE index quote taken at capture (kept so a later read can audit or repair the bar).
+      indexQuote: indexQuote || null,
       chains: { near: near || null, nextWeekly: nextWeekly || null, monthly: monthly || null, setup: setup || null },
       nearIntraday: nearIntradayOut,
       volProfile: profileFromTicks(ohlcTicks), // volume at price (src/volumeProfile.js)
@@ -410,7 +499,9 @@ export function summaryFromScorecardDoc(doc) {
     }));
     const notes = [];
     const ticks = validTicks(timeline);
-    const { spot, fut } = ohlcFromTicks(ticks, notes);
+    const raw = ohlcFromTicks(ticks, notes);
+    const spot = stripTickInternals(raw.spot);
+    const fut = raw.fut;
     if (!spot && !fut) return null;
     const last = ticks[ticks.length - 1] || {};
     notes.push("derived from the scorecard series (no option-chain data); spot high/low skip 15:15–15:30");
@@ -629,7 +720,11 @@ export async function runSwingCapture({ cfg, ctx, deps, fetchExtras = true, env 
     ]);
     let wroteOutlook = false;
     try {
-      const outlook = computeWeeklyOutlook({ days: [...hist.days, summary], config: getOutlookConfig(env) });
+      // Chained to the previous sessions' outlooks (hysteresis), with the same rules GET /api/swing uses.
+      const series = computeOutlookSeries({ days: [...hist.days, summary], config: getOutlookConfig(env), lookbackDays: cfg.lookbackDays });
+      const outlook = series.length && series[series.length - 1].date === summary.date
+        ? series[series.length - 1].outlook
+        : computeWeeklyOutlook({ days: [...hist.days, summary], config: getOutlookConfig(env) });
       outlook.capturedAt = summary.capturedAt;
       wroteOutlook = (await deps.set(swingKeys.outlook(ctx.date), outlook, ttl)) !== false;
     } catch (e) {

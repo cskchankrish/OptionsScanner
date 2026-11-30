@@ -16,7 +16,9 @@ import { computeSetups, getSetupConfig } from "./outlookSetups.js";
 
 // v2 (2026-11-21): days to expiry counted in trading sessions, volatility compares like with like,
 // ladder steps always ordered, volume reference kept, shadow option setups.
-export const OUTLOOK_VERSION = 2;
+// v3 (2026-11-30): stored spot bars repaired on read when a high/low is impossible against futures,
+// and hysteresis on the trend stance (entry ±3, hold ±1; opposite trend needs the invalidation broken).
+export const OUTLOOK_VERSION = 3;
 export const REGIMES = ["TREND_UP", "TREND_DOWN", "RANGE", "BREAK_RISK_UP", "BREAK_RISK_DOWN", "INSUFFICIENT_DATA"];
 
 export const OUTLOOK_HIT_RULES = {
@@ -52,6 +54,11 @@ export function getOutlookConfig(env = process.env) {
     volLookbackDays: Math.round(num(e.SWING_VOL_LOOKBACK_DAYS, 5)),
     volRatio: num(e.SWING_VOL_RATIO, 1.3),
     trendScore: num(e.SWING_TREND_SCORE, 3),
+    // Hysteresis (30-Nov-2026: the live stance changed on 6 of 9 sessions and every trend call just
+    // restated that day's move). A trend is entered at |score| ≥ trendScore but held down to
+    // |score| ≥ trendHoldScore; see applyHysteresis. SWING_HYSTERESIS=false restores v2 behaviour.
+    trendHoldScore: num(e.SWING_TREND_HOLD_SCORE, 1),
+    hysteresis: String(e.SWING_HYSTERESIS ?? "true").trim().toLowerCase() !== "false",
     highConfidenceScore: num(e.SWING_HIGH_CONFIDENCE_SCORE, 5),
     breakProximityStraddleFrac: num(e.SWING_BREAK_PROXIMITY_FRAC, 0.25),
     minNearDte: num(e.SWING_MIN_NEAR_DTE, 3), // used only when trading sessions cannot be counted
@@ -138,10 +145,56 @@ function sessionsLeft(asOf, expiry) {
 const hasSpotBar = (d) => d?.spot && isFin(d.spot.close) && isFin(d.spot.high) && isFin(d.spot.low) && Number(d.spot.close) > 0;
 const hasFutBar = (d) => d?.fut && Number(d.fut.close) > 0 && Number(d.fut.oiClose) > 0;
 
+/** A stored spot high/low further than this beyond the same day's futures range is a bad print. */
+export const SPOT_VS_FUT_TOLERANCE_PCT = 1.0;
+const QUOTE_NOTE_RE = /NSE index quote \(H ([\d.]+) L ([\d.]+) last ([\d.]+)\) disagrees/;
+
+/**
+ * Read-time repair of a stored day's spot high/low (never written back). Spot and futures move
+ * together (basis ~0.2–0.6%), so a spot extreme more than 1% of the close beyond the day's futures
+ * range is a bad print (30-Nov-2026 was stored with a 25,030.35 tick low while futures never traded
+ * below 25,795.5). The repair takes the NSE index quote recorded at capture (the summary's indexQuote,
+ * or the "disagrees" note older summaries carry) when it is itself consistent with futures, kept wide
+ * enough to include the official close; otherwise the bad extreme is clamped to the futures bound.
+ * Returns the day unchanged when nothing is wrong. Pure.
+ */
+export function repairSpotBar(d) {
+  try {
+    const s = d?.spot;
+    const f = d?.fut;
+    if (!s || !f || !(Number(s.close) > 0) || !(Number(f.high) > 0) || !(Number(f.low) > 0)) return d;
+    const close = Number(s.close);
+    const tol = (SPOT_VS_FUT_TOLERANCE_PCT / 100) * close;
+    const lowBound = Number(f.low) - tol;
+    const highBound = Number(f.high) + tol;
+    // 0.01 slack: a value clamped and rounded to the bound on an earlier pass is not "bad" again.
+    const badLow = Number(s.low) < lowBound - 0.01;
+    const badHigh = Number(s.high) > highBound + 0.01;
+    if (!badLow && !badHigh) return d;
+    let q = d.indexQuote && Number(d.indexQuote.high) > 0 && Number(d.indexQuote.low) > 0 ? { high: Number(d.indexQuote.high), low: Number(d.indexQuote.low) } : null;
+    if (!q) {
+      const m = (Array.isArray(d.notes) ? d.notes : []).map((n) => QUOTE_NOTE_RE.exec(String(n))).find(Boolean);
+      if (m) q = { high: Number(m[1]), low: Number(m[2]) };
+    }
+    const qOk = q && q.high >= q.low && q.low >= lowBound && q.high <= highBound;
+    const low = badLow ? (qOk ? Math.min(q.low, close) : Math.min(lowBound, close)) : Number(s.low);
+    const high = badHigh ? (qOk ? Math.max(q.high, close) : Math.max(highBound, close)) : Number(s.high);
+    const how = qOk ? "the NSE index quote recorded at capture" : `the futures range ± ${SPOT_VS_FUT_TOLERANCE_PCT}%`;
+    const what = [badLow ? `low ${s.low} → ${r2(low)}` : null, badHigh ? `high ${s.high} → ${r2(high)}` : null].filter(Boolean).join(", ");
+    return {
+      ...d,
+      spot: { ...s, high: r2(high), low: r2(low), repaired: { from: { high: s.high, low: s.low }, basis: qOk ? "index-quote" : "futures-range" } },
+      notes: [...(Array.isArray(d.notes) ? d.notes : []), `spot ${what}: the stored value is impossible against futures ${f.low}–${f.high}; replaced from ${how} (on read)`],
+    };
+  } catch (e) {
+    return d;
+  }
+}
+
 function cleanDays(days) {
   const byDate = new Map();
   for (const d of Array.isArray(days) ? days : []) {
-    if (d && typeof d === "object" && /^\d{4}-\d{2}-\d{2}$/.test(String(d.date || ""))) byDate.set(d.date, d);
+    if (d && typeof d === "object" && /^\d{4}-\d{2}-\d{2}$/.test(String(d.date || ""))) byDate.set(d.date, repairSpotBar(d));
   }
   return [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
@@ -583,7 +636,84 @@ function emptyGroup(needs) {
 /**
  * The Weekly Outlook from ascending daily summaries. Never throws; well-formed for 0..n days.
  */
-export function computeWeeklyOutlook({ days = [], config = null } = {}) {
+/**
+ * Hysteresis on the trend stance. `previous` is the outlook of the immediately preceding recorded
+ * session (computeOutlookSeries chains them); anything else is ignored.
+ *   • A held trend: the previous session was TREND_UP (TREND_DOWN) and today's raw regime is not, but
+ *     the score is still ≥ +trendHoldScore (≤ −trendHoldScore), at most one group is against it, and
+ *     the close has not broken the previous outlook's invalidation level → the trend is kept (held).
+ *   • An opposite trend straight after a trend needs the previous invalidation broken by the close;
+ *     until then the regime steps down to RANGE.
+ * Entering a trend from RANGE / BREAK_RISK is unchanged (|score| ≥ trendScore with no group against).
+ * Returns { regime, info } where info is null when nothing applied. Pure.
+ */
+export function applyHysteresis({ raw, score, directional = [], previous = null, ds = [], last = null, reference = {}, cfg }) {
+  const none = { regime: raw, info: null };
+  try {
+    if (!cfg?.hysteresis || !previous || !last) return none;
+    // Only the immediately preceding recorded session counts (a gap breaks the chain).
+    const prevDay = ds.length >= 2 ? ds[ds.length - 2] : null;
+    if (!prevDay || previous.asOf !== prevDay.date) return none;
+    if (raw === "INSUFFICIENT_DATA") return none;
+    const close = Number(reference?.spotClose);
+    // A stepped-down RANGE carries its gate forward (review 30-Nov-2026: the gate held one session
+    // only, then the opposite trend returned without the invalidation breaking). The gate protects
+    // the earlier trend until a close breaks its invalidation or the opposite evidence fades.
+    const ph = previous.hysteresis;
+    if (previous.regime === "RANGE" && ph && ph.action === "STEPPED_DOWN" && (ph.previousRegime === "TREND_UP" || ph.previousRegime === "TREND_DOWN") && isFin(ph.invalidation)) {
+      const gdir = ph.previousRegime === "TREND_UP" ? 1 : -1;
+      const gInv = Number(ph.invalidation);
+      const gOpposite = gdir > 0 ? "TREND_DOWN" : "TREND_UP";
+      if (raw !== gOpposite) return none; // the opposite evidence faded: the gate expires
+      const gBroken = isFin(close) && (gdir > 0 ? close < gInv : close > gInv);
+      const gBase = { previousRegime: ph.previousRegime, previousAsOf: ph.previousAsOf, gatedSince: ph.gatedSince || previous.asOf, rawRegime: raw, score, holdScore: cfg.trendHoldScore, entryScore: cfg.trendScore, invalidation: gInv, invalidationSide: ph.invalidationSide ?? null, invalidated: gBroken };
+      if (gBroken) return { regime: raw, info: { ...gBase, action: "RELEASED", reason: `The close broke ${gInv}, the invalidation of the ${ph.previousRegime} outlook of ${ph.previousAsOf}; ${raw} allowed.` } };
+      return { regime: "RANGE", info: { ...gBase, action: "STEPPED_DOWN", reason: `${raw === "TREND_DOWN" ? "Downtrend" : "Uptrend"} evidence (score ${score > 0 ? "+" : ""}${score}) still gated since ${gBase.gatedSince}: shown as RANGE until a close breaks ${gInv}, the invalidation of the ${ph.previousRegime} outlook of ${ph.previousAsOf}.` } };
+    }
+    const prevRegime = previous.regime;
+    if (prevRegime !== "TREND_UP" && prevRegime !== "TREND_DOWN") return none;
+    if (raw === prevRegime) return none;
+    const dir = prevRegime === "TREND_UP" ? 1 : -1;
+    const inv = previous.levels?.invalidation;
+    const invValue = inv && isFin(inv.value) ? Number(inv.value) : null;
+    const broken = invValue !== null && isFin(close) && (dir > 0 ? close < invValue : close > invValue);
+    const against = directional.filter((g) => g.score * dir < 0).length;
+    const base = { previousRegime: prevRegime, previousAsOf: previous.asOf, rawRegime: raw, score, holdScore: cfg.trendHoldScore, entryScore: cfg.trendScore, invalidation: invValue, invalidationSide: inv?.side ?? null, invalidated: broken };
+    if (!broken && score * dir >= cfg.trendHoldScore && against <= 1) {
+      return { regime: prevRegime, info: { ...base, action: "HELD", reason: `${prevRegime === "TREND_UP" ? "Uptrend" : "Downtrend"} held from ${previous.asOf}: score ${score > 0 ? "+" : ""}${score} is below the ±${cfg.trendScore} entry but beyond the ±${cfg.trendHoldScore} exit, ${against ? "one group is against it" : "no group is against it"}, and the close has not broken ${invValue !== null ? invValue : "the previous invalidation"}.` } };
+    }
+    const opposite = dir > 0 ? "TREND_DOWN" : "TREND_UP";
+    // Without an invalidation level there is nothing to gate on: the opposite trend is allowed.
+    if (raw === opposite && !broken && invValue !== null) {
+      return { regime: "RANGE", info: { ...base, gatedSince: last.date, action: "STEPPED_DOWN", reason: `${opposite === "TREND_DOWN" ? "Downtrend" : "Uptrend"} evidence (score ${score > 0 ? "+" : ""}${score}) straight after a ${prevRegime === "TREND_UP" ? "TREND_UP" : "TREND_DOWN"} outlook: shown as RANGE until a close breaks the previous invalidation ${invValue !== null ? invValue : "level"}.` } };
+    }
+    return { regime: raw, info: { ...base, action: "RELEASED", reason: broken ? `The close broke the previous invalidation ${invValue}; ${prevRegime} released.` : `Score ${score > 0 ? "+" : ""}${score} is inside the ±${cfg.trendHoldScore} exit${against > 1 ? " or two groups are against it" : ""}; ${prevRegime} released.` } };
+  } catch (e) {
+    return none;
+  }
+}
+
+/**
+ * Outlooks for every recorded session in `days`, oldest first, each computed from the sessions inside
+ * its own lookback window (lookbackDays calendar days, the capture's window) and chained to the
+ * previous session's outlook for hysteresis. Returns [{ date, outlook }]. Pure; never throws.
+ */
+export function computeOutlookSeries({ days = [], config = null, lookbackDays = 21 } = {}) {
+  const cfg = config || getOutlookConfig({});
+  const ds = cleanDays(days);
+  const out = [];
+  let previous = null;
+  for (const d of ds) {
+    const from = shift(d.date, -(Math.max(1, Number(lookbackDays) || 21) - 1));
+    const upTo = ds.filter((x) => x.date <= d.date && x.date >= from);
+    const o = computeWeeklyOutlook({ days: upTo, config: cfg, previous });
+    out.push({ date: d.date, outlook: o });
+    previous = o;
+  }
+  return out;
+}
+
+export function computeWeeklyOutlook({ days = [], config = null, previous = null } = {}) {
   const cfg = config || getOutlookConfig({});
   try {
     const ds = cleanDays(days);
@@ -636,6 +766,11 @@ export function computeWeeklyOutlook({ days = [], config = null } = {}) {
         if (regime === "INSUFFICIENT_DATA") regime = "RANGE";
       }
     }
+    const hyst = applyHysteresis({ raw: regime, score, directional, previous, ds, last, reference, cfg });
+    if (hyst.regime !== regime) {
+      regime = hyst.regime;
+      breakInfo = null;
+    }
 
     let confidence = "LOW";
     if (regime === "TREND_UP" || regime === "TREND_DOWN") confidence = Math.abs(score) >= cfg.highConfidenceScore ? "HIGH" : "MEDIUM";
@@ -644,6 +779,8 @@ export function computeWeeklyOutlook({ days = [], config = null } = {}) {
     const rank = { LOW: 0, MEDIUM: 1, HIGH: 2 };
     const cap = directional.length >= 3 ? "HIGH" : directional.length === 2 ? "MEDIUM" : "LOW";
     if (rank[confidence] > rank[cap]) confidence = cap;
+    // A held trend is weaker evidence than a fresh one, and a stepped-down RANGE is a pause, not a range call.
+    if (hyst.info && (hyst.info.action === "HELD" || hyst.info.action === "STEPPED_DOWN")) confidence = "LOW";
     if (last?.partial) {
       confidence = "LOW";
       notes.push(`The last session (${last.date}) is partial${last.source === "scorecard-series" ? " (derived from the scorecard series, no option chain)" : ""}; confidence is LOW.`);
@@ -695,6 +832,9 @@ export function computeWeeklyOutlook({ days = [], config = null } = {}) {
     else if (regime === "BREAK_RISK_UP") headline = `Upside break risk: close ${f0(reference.spotClose)} is pressing the call wall ${callWall} with ${breakInfo?.expanding ? "expanding realised moves" : "the call wall moving up"}.`;
     else if (regime === "BREAK_RISK_DOWN") headline = `Downside break risk: close ${f0(reference.spotClose)} is pressing the put wall ${putWall} with ${breakInfo?.expanding ? "expanding realised moves" : "the put wall moving down"}.`;
     else headline = rangeTxt ? `Range favoured into ${exp} between ${rangeTxt} (score ${sc}).` : `Range favoured (score ${sc}); no expected range recorded.`;
+    if (hyst.info?.action === "HELD") headline = `${regime === "TREND_UP" ? "Uptrend" : "Downtrend"} still favoured into ${exp} (held from ${hyst.info.previousAsOf}: score ${sc} is below the ±${cfg.trendScore} entry but beyond the ±${cfg.trendHoldScore} exit); invalidated by ${invalidation.basis}.`;
+    else if (hyst.info?.action === "STEPPED_DOWN") headline = `No trend favoured into ${exp}: ${hyst.info.rawRegime === "TREND_DOWN" ? "downtrend" : "uptrend"} evidence (score ${sc}) right after a ${hyst.info.previousRegime} outlook; it needs a close beyond ${hyst.info.invalidation ?? "the previous invalidation"} first${rangeTxt ? ` (options price ${rangeTxt})` : ""}.`;
+    if (hyst.info) notes.push(hyst.info.reason);
 
     const detail = [];
     for (const [name, g] of [["Price", price], ["Futures", futures], ["Options", options], ["Volatility", volatility]]) {
@@ -720,6 +860,8 @@ export function computeWeeklyOutlook({ days = [], config = null } = {}) {
       score,
       directionalGroupsAvailable: directional.length,
       regime,
+      rawRegime: hyst.info ? hyst.info.rawRegime : regime,
+      hysteresis: hyst.info,
       breakInfo,
       confidence,
       headline,
