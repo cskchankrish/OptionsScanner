@@ -206,6 +206,7 @@ export function parseCalibratedPlan(text) {
 
   const lines = active.split(/\r?\n/).map((l) => squash(l.replace(/^[*•\-\s]+/, ""))).filter(Boolean);
   const step4 = sectionLines(lines, /^Step\s*4\b/i, /^(Step\s*[5-9]\b|_{4,})/i);
+  const levels = parseLevels(step4);
   const step5 = sectionLines(lines, /^Step\s*5\b/i, /^(Step\s*[6-9]\b|_{4,})/i);
   const actionText = squash(step5.join(" "));
   const sec = /Sectors?\s+to\s+Lead\s*:\s*(.*?)\s*(?:\.\s*)?Sectors?\s+to\s+Avoid\s*:\s*(.*?)\s*\.?\s*$/i.exec(actionText);
@@ -232,7 +233,36 @@ export function parseCalibratedPlan(text) {
     action: clip(action, 800),
     sectors,
     halves,
+    levels,
   }];
+}
+
+/** "BULLISH (60%) — Reasons: (1) …" → "Reasons: (1) …" (the call is shown separately). */
+export function explanationOf(text) {
+  const t = String(text || "").trim();
+  // call word, optional band (any dash, "to"), optional probability, then the separating dash.
+  const m = /^(BULLISH|BEARISH|RANGE|NO[\s_-]*CALL)\b\s*(?:\(?\s*\d{1,2},?\d{3}(?:\.\d+)?\s*(?:[–—-]|to)\s*\d{1,2},?\d{3}(?:\.\d+)?\s*\)?)?\s*(?:\(?\s*~?\s*\d{1,3}(?:\.\d+)?\s*%\s*\)?)?\s*[—–-]\s*/i.exec(t);
+  return m ? t.slice(m[0].length).trim() : t;
+}
+
+const LEVEL_ITEM_RE = /^(?:\d+\s*[.)]\s*)?(\d{1,2},?\d{3}(?:\.\d+)?(?:\s*[–—-]\s*\d{1,2},?\d{3}(?:\.\d+)?)?)\s*[—–:-]\s*(.+)$/;
+
+/**
+ * Step 4's level lists → { supports: [{ value, label }], resistances: [...] } in document order.
+ * A line mentioning "Support" or "Resistance" (and ending with ":") opens a list; numbered lines
+ * "1. 26,048.81 — Week 49 Fibonacci R2 (…)" are its items. Empty lists when the section is absent.
+ */
+export function parseLevels(step4Lines) {
+  const out = { supports: [], resistances: [] };
+  let current = null;
+  for (const raw of Array.isArray(step4Lines) ? step4Lines : []) {
+    const line = squash(stripEmphasis(raw));
+    if (/support/i.test(line) && /:\s*$/.test(line)) { current = out.supports; continue; }
+    if (/resistance/i.test(line) && /:\s*$/.test(line)) { current = out.resistances; continue; }
+    const m = LEVEL_ITEM_RE.exec(line);
+    if (current && m) current.push({ value: m[1].replace(/\s+/g, " "), label: clip(m[2], 220) });
+  }
+  return out;
 }
 
 /**

@@ -20,6 +20,7 @@ import {
 } from "./smartMoneyFusion.js";
 import { isSpotFrozenAt } from "./flowCalc.js";
 import { parseCalibratedPlan, isCalibratedSessions, calibratedPlanTiming } from "./planDocV2.js";
+import { PlanDocHalves, isStructuredPlan } from "./PlanDocHalves.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
@@ -3780,11 +3781,15 @@ export function NiftyFlowView({ t, isDark }) {
                     </div>
                   </div>
 
-                  <div style={{ fontSize: isMobile ? 12 : 13.5, lineHeight: 1.65, color: t.text, marginBottom: 12 }}>
-                    <strong style={{ color: t.accentSub }}>Forecast &amp; Key Levels:</strong><br />
-                    {/* pre-line: the calibrated plan puts each half and the key levels on their own line */}
-                    <span style={{ whiteSpace: "pre-line" }}>{currentSession.forecast}</span>
-                  </div>
+                  {isStructuredPlan(currentSession) ? (
+                    <PlanDocHalves session={currentSession} t={t} isDark={isDark} isMobile={isMobile} />
+                  ) : (
+                    <div style={{ fontSize: isMobile ? 12 : 13.5, lineHeight: 1.65, color: t.text, marginBottom: 12 }}>
+                      <strong style={{ color: t.accentSub }}>Forecast &amp; Key Levels:</strong><br />
+                      {/* pre-line: the calibrated plan puts each half and the key levels on their own line */}
+                      <span style={{ whiteSpace: "pre-line" }}>{currentSession.forecast}</span>
+                    </div>
+                  )}
 
                   <div style={{
                     background: isDark ? "rgba(220, 38, 38, 0.08)" : "#fef2f2",

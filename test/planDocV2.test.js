@@ -105,6 +105,26 @@ test("parseCallCell: call words, probabilities and RANGE bands; anything else is
   }
 });
 
+test("dashboard helpers: key levels parsed into support / resistance lists; explanation without the call prefix", () => {
+  const s = v2.parseCalibratedPlan(DOC)[0];
+  assert.deepEqual(s.levels.supports.map((x) => x.value), ["25,565.90", "25,428.79", "25,303.17"]);
+  assert.deepEqual(s.levels.resistances.map((x) => x.value), ["25,647.88", "25,700.00", "25,785.61"]);
+  assert.match(s.levels.supports[0].label, /^Prior Day Low/);
+  assert.deepEqual(v2.parseLevels([]), { supports: [], resistances: [] });
+  assert.deepEqual(v2.parseLevels(["Nearest Support Levels:", "1. 26,142.42 – 26,150.55 — Cam R5 & prior close", "Nearest Resistance Levels (Above 26,051.75):", "2) 26,200 — Call wall", "not a level"]), {
+    supports: [{ value: "26,142.42 – 26,150.55", label: "Cam R5 & prior close" }],
+    resistances: [{ value: "26,200", label: "Call wall" }],
+  });
+  const e = v2.explanationOf;
+  assert.equal(e("BULLISH (60%) — Reasons: (1) x"), "Reasons: (1) x");
+  assert.equal(e("NO CALL — Market and Astro disagree"), "Market and Astro disagree");
+  assert.equal(e("RANGE 25,800 — 25,950 (60%) — Reasons: band"), "Reasons: band");
+  assert.equal(e("RANGE 25,800–25,950 (60%) — straddle"), "straddle");
+  assert.equal(e("BEARISH 65% — x"), "x");
+  assert.equal(e("free text — no call word"), "free text — no call word");
+  assert.equal(e(null), "");
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Format slips
 // ─────────────────────────────────────────────────────────────────────────────
