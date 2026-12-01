@@ -49,6 +49,15 @@ export const TURN_OI_NOISE_PCT = 0.10;
 export const TURN_OPTIONS_MIN_NET = 20000;
 // Confirmation (Part 4 alert condition).
 export const TURN_CONFIRM = { minMovePct: 0.35, minOiPct: 0.5, minElapsedMin: 20 };
+// Stop (owner 1-Dec-2026, from the study of all 18 LIKELY_TURN signals 13-Nov → 1-Dec): a turn is
+// measured from the session's swing extreme, so a futures print beyond that extreme invalidates it.
+// Stop = extreme ∓ bufferPts. On that history a stop at the extreme (+10 pts) never stopped a
+// scorecard winner before +0.20% (0 of 12); the 6 breaks of the extreme mostly kept going 70–162 pts
+// (4 of 6), and the one that recovered was followed by a fresh LIKELY_TURN from the new extreme;
+// wider buffers (0.10%) or nearer stops (fixed 40–100 pts, 15/30-min swing) did no better. A stop
+// further than widePts from the price is flagged "wide" (not capped): the Algo rejects flow entries
+// whose stop is further than 120 pts (max_r_pts). n = 18 signals (~14 independent): small.
+export const TURN_STOP = { bufferPts: 10, widePts: 120 };
 export const INFO_ONLY = "information only — not a trade signal and not sent to the Algo";
 export const STAGES = ["NO_TURN", "EARLY", "LIKELY_TURN", "CONFIRMED"];
 export const STAGE_LABEL = { NO_TURN: "NO TURN", EARLY: "EARLY", LIKELY_TURN: "LIKELY TURN", CONFIRMED: "CONFIRMED" };
@@ -57,15 +66,54 @@ const pos = (v, d) => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : d;
 };
+const nonNeg = (v, d) => {
+  if (v === undefined || v === null || v === "") return d;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : d;
+};
 
-export function getTurnConfig(env = process.env) {
+export function getTurnConfig(env = typeof process !== "undefined" ? process.env : {}) {
+  const e = env || {};
   return {
-    noisePct: pos(env.TURN_NOISE_PCT, TURN_NOISE_PCT),
-    oiNoisePct: pos(env.TURN_OI_NOISE_PCT, TURN_OI_NOISE_PCT),
-    optionsMinNet: pos(env.TURN_OPTIONS_MIN_NET, TURN_OPTIONS_MIN_NET),
-    minMovePct: pos(env.REVERSAL_MIN_MOVE_PCT, TURN_CONFIRM.minMovePct),
-    minOiPct: pos(env.REVERSAL_MIN_OI_PCT, TURN_CONFIRM.minOiPct),
-    minElapsedMin: pos(env.REVERSAL_MIN_ELAPSED_MIN, TURN_CONFIRM.minElapsedMin),
+    noisePct: pos(e.TURN_NOISE_PCT, TURN_NOISE_PCT),
+    oiNoisePct: pos(e.TURN_OI_NOISE_PCT, TURN_OI_NOISE_PCT),
+    optionsMinNet: pos(e.TURN_OPTIONS_MIN_NET, TURN_OPTIONS_MIN_NET),
+    minMovePct: pos(e.REVERSAL_MIN_MOVE_PCT, TURN_CONFIRM.minMovePct),
+    minOiPct: pos(e.REVERSAL_MIN_OI_PCT, TURN_CONFIRM.minOiPct),
+    minElapsedMin: pos(e.REVERSAL_MIN_ELAPSED_MIN, TURN_CONFIRM.minElapsedMin),
+    stopBufferPts: nonNeg(e.TURN_STOP_BUFFER_PTS, TURN_STOP.bufferPts),
+    stopWidePts: pos(e.TURN_STOP_WIDE_PTS, TURN_STOP.widePts),
+  };
+}
+
+/** Stages that carry a stop: the turn is claimed (both legs turned). */
+export const STOP_STAGES = ["LIKELY_TURN", "CONFIRMED"];
+
+/**
+ * The turn's stop (invalidation level) for a reading: just beyond the swing extreme the turn is
+ * measured from. BULLISH (from the low): extreme − buffer; BEARISH (from the high): extreme + buffer.
+ * distancePts is measured from `price` (the futures price of the reading), wide when it exceeds
+ * cfg.stopWidePts. Futures prices throughout. null when inputs are unusable. Pure.
+ */
+export function turnStopFor({ side, extremePrice, extremeTime = null, price, cfg = getTurnConfig({}) }) {
+  const ext = Number(extremePrice);
+  const p = Number(price);
+  if (!(ext > 0) || !(p > 0) || (side !== "BULLISH" && side !== "BEARISH")) return null;
+  const buf = Number.isFinite(Number(cfg?.stopBufferPts)) ? Number(cfg.stopBufferPts) : TURN_STOP.bufferPts;
+  const widePts = Number(cfg?.stopWidePts) > 0 ? Number(cfg.stopWidePts) : TURN_STOP.widePts;
+  const bull = side === "BULLISH";
+  const level = Math.round((bull ? ext - buf : ext + buf) * 100) / 100;
+  const distancePts = Math.round((bull ? p - level : level - p) * 100) / 100;
+  if (!(distancePts > 0)) return null; // price already beyond the stop: the turn is not standing
+  const kind = bull ? "low" : "high";
+  return {
+    level,
+    bufferPts: buf,
+    distancePts,
+    distancePct: Math.round((distancePts / p) * 100000) / 1000,
+    wide: distancePts > widePts,
+    widePts,
+    basis: `${buf ? `${buf} pts ${bull ? "below" : "above"}` : "at"} the ${extremeTime ? `${extremeTime} ` : ""}${kind} ${ext}`,
   };
 }
 
@@ -214,6 +262,9 @@ export function computeTurnTracker({ timeline = [], nowMins = null, config = get
       message: `⚠️ Turn Tracker: not enough data since ${chosen.reference.time} — ${chosen.coverage.text}. No stage shown.`,
     };
   }
+  const stop = STOP_STAGES.includes(chosen.stage)
+    ? turnStopFor({ side: chosen.side, extremePrice: chosen.reference.price, extremeTime: chosen.reference.time, price: chosen.current.price, cfg: config })
+    : null;
   return {
     ...base,
     status: "OK",
@@ -227,11 +278,18 @@ export function computeTurnTracker({ timeline = [], nowMins = null, config = get
     futuresLeg: chosen.futuresLeg,
     optionsLeg: chosen.optionsLeg,
     coverage: chosen.coverage,
+    stop,
     sides,
     message: chosen.stage === "NO_TURN"
       ? `● Turn Tracker: NO TURN — ${chosen.reason}.`
-      : `${lineFor(chosen)} ${INFO_ONLY[0].toUpperCase()}${INFO_ONLY.slice(1)}.`,
+      : `${lineFor(chosen)}${stop ? ` ${stopLine(stop)}.` : ""} ${INFO_ONLY[0].toUpperCase()}${INFO_ONLY.slice(1)}.`,
   };
+}
+
+/** "Stop 25145.4 (10 pts below the 09:16 low 25155.4; 55 pts / 0.22% away)" + wide note. */
+export function stopLine(stop) {
+  if (!stop) return "";
+  return `Stop ${stop.level} (${stop.basis}; ${stop.distancePts} pts / ${stop.distancePct}% away${stop.wide ? `; ⚠️ wide: more than ${stop.widePts} pts` : ""})`;
 }
 
 /**
@@ -264,6 +322,10 @@ export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnC
       `• *Futures leg:* \`${sgn(f.movePts, 1)} pts (${sgn(f.movePct, 2)}%)\` · OI \`${sgn(f.oiPct, 2)}%\` (${f.oiFrom} → ${f.oiTo}) · ${f.quadrant.replace(/_/g, " ")}`,
       `• *Options leg:* call writing ${fmtLots(o.callLegDelta)} (${absLots(o.callFrom)}→${absLots(o.callTo)}), put writing ${fmtLots(o.putLegDelta)} (${absLots(o.putFrom)}→${absLots(o.putTo)}) · ${o.driver}${o.dominantLeg ? ` (${o.dominantLeg})` : ""} · ΔPCR ${o.deltaPcrAtExtreme}→${o.deltaPcrNow}${lv(o.floor, "floor")}${lv(o.roof, "roof")}`,
       `• *Why:* ${tracker.reason}`,
+      ...(tracker.stop ? [
+        `• *Stop (turn invalidated):* \`${tracker.stop.level}\` — ${tracker.stop.basis} · ${tracker.stop.distancePts} pts (${tracker.stop.distancePct}%) from \`${tracker.current.price}\``
+        + (tracker.stop.wide ? `\n  ⚠️ *Wide stop:* more than ${tracker.stop.widePts} pts — the turn fired far from its extreme` : ""),
+      ] : []),
       `• ℹ️ *${INFO_ONLY[0].toUpperCase()}${INFO_ONLY.slice(1)}.*`,
     ].join("\n");
     let ok = false;

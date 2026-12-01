@@ -183,6 +183,13 @@ export function ScorecardView({ t, isDark }) {
               <tr key={sec}>
                 <td style={cell}>
                   <strong>{SECTION_LABEL[sec] || sec}</strong><div style={{ fontSize: 10.5, color: t.textMuted }}>{s.rule}</div>
+                  {s.stopSummary && Object.entries(s.stopSummary).filter(([, v]) => v.events > 0).map(([k, v]) => (
+                    <div key={k} style={{ fontSize: 11, color: t.textSub, marginTop: 2 }}>
+                      {k === "LIKELY_TURN" ? "LIKELY TURN" : k} with stop: {v.measured} measured · stopped {v.stopped} · 2R before stop {v.twoRBeforeStop} · 1R before stop {v.oneRBeforeStop}
+                      {v.meanExitR !== null ? ` · avg ${v.meanExitR > 0 ? "+" : ""}${v.meanExitR}R (${v.meanExitPts > 0 ? "+" : ""}${v.meanExitPts} pts; avg risk ${v.meanRiskPts} pts)` : ""}
+                      {v.wide ? ` · ${v.wide} wide` : ""}{v.open ? ` · ${v.open} open` : ""}{v.tooFewToJudge ? " · too few to judge" : ""}
+                    </div>
+                  ))}
                   {s.outcomeMix && (
                     <div style={{ fontSize: 11, color: t.textSub, marginTop: 2 }}>
                       Windows went up {s.outcomeMix.UP} · down {s.outcomeMix.DOWN} · flat {s.outcomeMix.FLAT}
@@ -247,6 +254,12 @@ export function ScorecardView({ t, isDark }) {
                       {e.data?.call}{e.data?.prob != null ? ` ${e.data.prob}%` : ""} · {e.data?.phrase}{e.data?.conviction ? ` · ${e.data.conviction}` : ""}{e.data?.late ? " · late snapshot" : ""}
                       {e.data?.tracks && ` · MARKET ${e.data.tracks.MARKET?.call || "?"}${o?.tracks?.MARKET?.status === "MEASURED" ? (o.tracks.MARKET.hit ? " ✓" : " ✗") : ""} · ASTRO ${e.data.tracks.ASTRO?.call || "?"}${o?.tracks?.ASTRO?.status === "MEASURED" ? (o.tracks.ASTRO.hit ? " ✓" : " ✗") : o?.tracks?.ASTRO?.status === "UNLOCKED" ? ` (${(o.tracks.ASTRO.lock || "unlocked").toLowerCase().replace(/_/g, " ")}, not counted)` : ""}${e.data?.astroLock?.status === "LOCKED" ? " 🔒" : ""}`}
                       {o?.outcome ? ` · window ${o.refAt}–${o.endAt} ${o.movePct > 0 ? "+" : ""}${o.movePct}% (${o.outcome})` : ""}
+                    </div>
+                  )}
+                  {e.section === "TURN" && e.data?.stop && (
+                    <div style={{ fontSize: 10.5, color: t.textMuted }}>
+                      stop {e.data.stop.level} ({e.data.stop.distancePts} pts{e.data.stop.wide ? ", wide" : ""})
+                      {o?.stop?.status === "OK" ? ` · ${o.stop.stopped ? `stopped ${o.stop.exitAt}` : `held to ${o.stop.exitAt}`} ${o.stop.exitR > 0 ? "+" : ""}${o.stop.exitR}R (${o.stop.exitPts > 0 ? "+" : ""}${o.stop.exitPts} pts) · 2R first: ${o.stop.firstTouch2R.toLowerCase()}` : o?.stop?.status ? ` · ${o.stop.status.toLowerCase()}` : ""}
                     </div>
                   )}
                 </td>

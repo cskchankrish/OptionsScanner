@@ -91,6 +91,31 @@ These are fusion, Turn Tracker, radar and EOD slot events. For each one the scor
 - which side of a symmetric band (default ±0.20%, `SCORECARD_BAND_PCT`) was reached first within
   60 minutes.
 
+### Turn stops (since 2-Dec-2026)
+
+LIKELY TURN and CONFIRMED readings carry a stop: just beyond the swing extreme the turn is measured
+from (`src/turnTracker.js` `turnStopFor`): the low − 10 pts for a bullish turn, the high + 10 pts for
+a bearish one (`TURN_STOP_BUFFER_PTS`, 0 allowed). A stop more than 120 pts from the price
+(`TURN_STOP_WIDE_PTS`, the Algo's `max_r_pts`) is flagged **wide**, not capped. The Telegram alert,
+the Turn Tracker panel and the event's `data.stop` show the stop as it was at that reading.
+
+Why this rule (study of all 18 LIKELY TURN signals, 13-Nov → 1-Dec-2026, futures minute paths,
+independently re-derived): a stop at the extreme never stopped a scorecard winner before +0.20%
+(0 of 12); of the 6 signals whose extreme broke, 4 kept going 70–162 pts through it, and the one
+that recovered (19-Nov 09:21) was followed by a fresh LIKELY TURN from the new low that ran +4.45R.
+Wider buffers (0.10%), fixed distances (40–100 pts) and the 15/30-minute swing did no better; caps
+cut R risk but cost points. With stop or 15:25 exit the 18 signals averaged +1.05R (+93 pts), 2R
+before the stop 8, stop first 5, neither 5, median risk ~74 pts. n = 18 (~14 independent): a
+description of this sample, not a proven edge.
+
+`measureTurnStop` (src/scorecard.js) measures it on the futures series: entry = the event's futures
+price, R = |entry − stop|; every tick after the entry minute up to 15:25; the stop is hit at/beyond
+the level (filled at that tick, so a gap costs the gap), else closed at 15:25. It records
+`stopped`, `exitAt`, `exitPts`, `exitR`, `mfeR` and whether +1R / +2R came before the stop
+(`firstTouch1R` / `firstTouch2R`); `OPEN` until 15:25, `UNMEASURABLE` on a data gap. It sits in the
+outcome as `stop` and never changes the directional hit. The TURN section's `stopSummary` gives, per
+stage, measured / stopped / 2R and 1R before the stop / wide / mean exit R, points and risk.
+
 ### EOD final
 
 The scorecard records the next session's opening futures price and the 09:20 price, both compared

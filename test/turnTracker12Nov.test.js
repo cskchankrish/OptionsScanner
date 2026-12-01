@@ -178,10 +178,13 @@ test("floor/roof migration since the extreme is reported when ticks carry levels
 });
 
 test("thresholds are named and env-overridable", () => {
-  assert.deepEqual(tt.getTurnConfig({}), { noisePct: 0.15, oiNoisePct: 0.1, optionsMinNet: 20000, minMovePct: 0.35, minOiPct: 0.5, minElapsedMin: 20 });
-  const c = tt.getTurnConfig({ TURN_NOISE_PCT: "0.2", REVERSAL_MIN_MOVE_PCT: "0.5" });
+  assert.deepEqual(tt.getTurnConfig({}), { noisePct: 0.15, oiNoisePct: 0.1, optionsMinNet: 20000, minMovePct: 0.35, minOiPct: 0.5, minElapsedMin: 20, stopBufferPts: 10, stopWidePts: 120 });
+  const c = tt.getTurnConfig({ TURN_NOISE_PCT: "0.2", REVERSAL_MIN_MOVE_PCT: "0.5", TURN_STOP_BUFFER_PTS: "0", TURN_STOP_WIDE_PTS: "100" });
   assert.equal(c.noisePct, 0.2);
   assert.equal(c.minMovePct, 0.5);
+  assert.equal(c.stopBufferPts, 0, "a zero buffer (stop exactly at the extreme) is allowed");
+  assert.equal(c.stopWidePts, 100);
+  assert.equal(tt.getTurnConfig({ TURN_STOP_BUFFER_PTS: "-5" }).stopBufferPts, 10, "negative falls back to the default");
 });
 
 // ── alerts ──

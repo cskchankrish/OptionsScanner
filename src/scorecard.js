@@ -198,6 +198,8 @@ export function captureEvents(prev, reading, opts = {}) {
         futures: { movePts: f.movePts, movePct: f.movePct, oiChange: f.oiChange, oiPct: f.oiPct, quadrant: f.quadrant },
         options: { putLegDelta: o.putLegDelta, callLegDelta: o.callLegDelta, netDelta: o.netDelta, driver: o.driver, dominantLeg: o.dominantLeg, deltaPcrAtExtreme: o.deltaPcrAtExtreme, deltaPcrNow: o.deltaPcrNow },
         elapsedMin: tt.elapsedMin,
+        // The turn's stop (src/turnTracker.js turnStopFor) as shown at this reading; measured by measureTurnStop.
+        ...(tt.stop && Number(tt.stop.level) > 0 ? { stop: { level: tt.stop.level, bufferPts: tt.stop.bufferPts, distancePts: tt.stop.distancePts, wide: Boolean(tt.stop.wide) } } : {}),
       }, { ok: Boolean(tt.coverage?.ok), coveragePct: tt.coverage?.coveragePct ?? null, text: tt.coverage?.text || null }, k));
     }
   }
@@ -449,6 +451,80 @@ const lastAtOrBefore = (ticks, m) => {
  * Directional outcome on futures: forward moves at +15/+30/+60 and the close, MFE/MAE within 60
  * minutes and to the close, and which side of a symmetric band came first within 60 minutes.
  */
+/** Turn stops are walked to 15:25 (futures; before the closing auction), as in the 1-Dec-2026 study. */
+export const TURN_STOP_EXIT_MINS = 925;
+
+/**
+ * The stop of a Turn Tracker event (data.stop, src/turnTracker.js turnStopFor), measured on the
+ * futures series: entry = the event's futures price, R = |entry − stop|. Walks every tick after the
+ * entry minute up to 15:25: the stop is hit when a tick is at/beyond it (filled at that tick, so a gap
+ * costs the gap); otherwise the position is closed at the last tick ≤ 15:25. Also records whether +1R
+ * and +2R were reached before the stop. Results in futures points and in R. Measurement only. Pure.
+ * @returns {{ status: "OK"|"OPEN"|"UNMEASURABLE"|"NO_STOP", … }}
+ */
+export function measureTurnStop(event, series) {
+  const stop = Number(event?.data?.stop?.level);
+  const dir = event?.direction === "BULLISH" ? 1 : event?.direction === "BEARISH" ? -1 : 0;
+  const p0 = Number(event?.futPrice);
+  const m0 = Number(event?.minutes);
+  if (!(stop > 0) || !dir) return { status: "NO_STOP" };
+  if (!(p0 > 0) || !Number.isFinite(m0)) return { status: "UNMEASURABLE", reason: "no futures price at the event" };
+  const risk = dir * (p0 - stop);
+  if (!(risk > 0)) return { status: "UNMEASURABLE", reason: "stop is not on the losing side of the entry" };
+  if (m0 >= TURN_STOP_EXIT_MINS) return { status: "UNMEASURABLE", reason: "event at or after 15:25" };
+  const r2 = (v) => Math.round(v * 100) / 100;
+  // Exact R for every comparison; rounded only for display (review 2-Dec-2026: 0.996R rounded to
+  // 1.00 and counted as "1R before the stop").
+  const rawR = (p) => (dir * (p - p0)) / risk;
+  const rOf = (p) => r2(rawR(p));
+  const all = futTicks(series);
+  const ticks = all.filter((t) => t.minutes > m0 && t.minutes <= TURN_STOP_EXIT_MINS);
+  let mfe = 0;
+  let firstTouch1R = null;
+  let firstTouch2R = null;
+  let exit = null;
+  for (const t of ticks) {
+    if (dir * (t.futPrice - stop) <= 0) {
+      exit = { at: t.minutes, price: t.futPrice, how: "STOP" };
+      if (!firstTouch1R) firstTouch1R = "STOP";
+      if (!firstTouch2R) firstTouch2R = "STOP";
+      break;
+    }
+    const r = rawR(t.futPrice);
+    mfe = Math.max(mfe, r);
+    if (!firstTouch1R && r >= 1) firstTouch1R = "TARGET";
+    if (!firstTouch2R && r >= 2) firstTouch2R = "TARGET";
+  }
+  const mfeR = r2(mfe);
+  const last = ticks[ticks.length - 1];
+  if (!exit) {
+    // Closed at 15:25 only once the session has reached it: a live (provisional) day whose series
+    // ends at 15:21 is still OPEN (review 2-Dec-2026: it was shown as "held to 15:21").
+    const reached = all.some((t) => t.minutes >= TURN_STOP_EXIT_MINS);
+    if (!last || !reached) {
+      return { status: "OPEN", reason: "the session has not reached 15:25 yet (or a data gap)", stopLevel: stop, riskPts: r2(risk), mfeR, firstTouch1R, firstTouch2R };
+    }
+    exit = { at: last.minutes, price: last.futPrice, how: "TIME" };
+  }
+  const cov = windowCoverage(futTicks(series), m0, exit.at, { label: `stop window ${hhmm(m0)}–${hhmm(exit.at)}` });
+  if (!cov.ok) return { status: "UNMEASURABLE", reason: cov.text, stopLevel: stop, riskPts: r2(risk) };
+  return {
+    status: "OK",
+    stopLevel: stop,
+    riskPts: r2(risk),
+    stopped: exit.how === "STOP",
+    exitHow: exit.how,
+    exitAt: hhmm(exit.at),
+    exitPrice: exit.price,
+    exitPts: r2(dir * (exit.price - p0)),
+    exitR: rOf(exit.price),
+    mfeR,
+    firstTouch1R: firstTouch1R || "NEITHER",
+    firstTouch2R: firstTouch2R || "NEITHER",
+    wide: Boolean(event?.data?.stop?.wide),
+  };
+}
+
 export function measureDirectional(event, series, { bandPct = 0.2 } = {}) {
   const dir = event.direction === "BULLISH" ? 1 : event.direction === "BEARISH" ? -1 : 0;
   if (!dir) return { status: "NOT_DIRECTIONAL" };
@@ -597,7 +673,10 @@ export function measureEvent(event, series, cfg = getScorecardConfig()) {
   if (event.section === "EOD") return { status: "PENDING", reason: "waiting for the next session's 09:20 futures price" };
   // Plan document: own window rule (start → end of the half), independent of event.minutes.
   if (event.section === "PLAN_DOC") return measurePlanCall(event.data || {}, series, { bandPct: cfg?.planBandPct ?? getPlanDocConfig().bandPct });
-  return measureDirectional(event, series, { bandPct: cfg.bandPct });
+  const out = measureDirectional(event, series, { bandPct: cfg.bandPct });
+  // Turn stops (since 1-Dec-2026): measured alongside, never changing the directional hit.
+  if (event.section === "TURN" && event.data?.stop && out && typeof out === "object") return { ...out, stop: measureTurnStop(event, series) };
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -674,6 +753,30 @@ export function planTracksAgreement(tracks) {
   return a === b ? "AGREE" : "DISAGREE";
 }
 
+/**
+ * Turn-stop results of a set of TURN rows (outcome.stop from measureTurnStop): how many carried a
+ * stop, were measured, were stopped, reached +2R / +1R before the stop, and the mean result in R and
+ * points when closed at the stop or 15:25. Wide stops (> the wide threshold) are counted separately.
+ */
+export function turnStopSummary(rows) {
+  const withStop = rows.filter((x) => x.event?.data?.stop);
+  const ok = withStop.map((x) => x.outcome?.stop).filter((s) => s && s.status === "OK");
+  const mean = (a) => (a.length ? Math.round((a.reduce((p, q) => p + q, 0) / a.length) * 100) / 100 : null);
+  return {
+    events: withStop.length,
+    measured: ok.length,
+    open: withStop.filter((x) => x.outcome?.stop?.status === "OPEN").length,
+    stopped: ok.filter((s) => s.stopped).length,
+    twoRBeforeStop: ok.filter((s) => s.firstTouch2R === "TARGET").length,
+    oneRBeforeStop: ok.filter((s) => s.firstTouch1R === "TARGET").length,
+    wide: ok.filter((s) => s.wide).length,
+    meanExitR: mean(ok.map((s) => s.exitR)),
+    meanExitPts: mean(ok.map((s) => s.exitPts)),
+    meanRiskPts: mean(ok.map((s) => s.riskPts)),
+    tooFewToJudge: ok.length < SC_MIN_SAMPLE,
+  };
+}
+
 /** UP / DOWN / FLAT counts over every measured plan window (scored or not): the base rate. */
 export function planOutcomeMix(rows) {
   const mix = { UP: 0, DOWN: 0, FLAT: 0, windows: 0 };
@@ -745,7 +848,10 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
     if (sec === "TRADE" && !includeTrades) continue;
     const r = rows.filter((x) => x.event.section === sec);
     out.sections[sec] = { rule: HIT_RULES[sec], ...statsFor(r, { minSample }) };
-    if (sec === "TURN") out.sections[sec].byStage = Object.fromEntries(["EARLY", "LIKELY_TURN", "CONFIRMED"].map((st) => [st, statsFor(r.filter((x) => x.event.type === st), { minSample })]));
+    if (sec === "TURN") {
+      out.sections[sec].byStage = Object.fromEntries(["EARLY", "LIKELY_TURN", "CONFIRMED"].map((st) => [st, statsFor(r.filter((x) => x.event.type === st), { minSample })]));
+      out.sections[sec].stopSummary = Object.fromEntries(["LIKELY_TURN", "CONFIRMED"].map((st) => [st, turnStopSummary(r.filter((x) => x.event.type === st))]));
+    }
     if (sec === "TRAP_SHADOW") out.sections[sec].byVariant = Object.fromEntries(TRAP_SHADOW_VARIANTS.map(([v]) => [v, statsFor(r.filter((x) => x.event.type === v), { minSample })]));
     if (sec === "SIGNAL") out.sections[sec].byDecision = Object.fromEntries(["APPROVED", "VETOED", "NOT_EXECUTED", "BLOCKED", "DOWNGRADED"].map((c) => [c, statsFor(r.filter((x) => x.event.data?.category === c), { minSample })]));
     if (sec === "CANDIDATE") {
@@ -932,6 +1038,19 @@ export function aggregateToCsv(agg) {
     for (const [k, v] of Object.entries(s.byIv || {})) out.push(line(sec, `iv:${k}`, v).map(csvEsc).join(","));
     // Base rate: windows (events column) whose futures move was UP / DOWN / FLAT.
     if (s.outcomeMix) for (const k of ["UP", "DOWN", "FLAT"]) out.push([sec, `outcome:${k}`, "", s.outcomeMix[k]].map(csvEsc).join(","));
+  }
+  // Turn stops: their own block with their own header (review 2-Dec-2026: sharing the stats header
+  // put the mean R under "hitRate"), written only when a stop has been recorded.
+  const stopRows = [];
+  for (const [sec, s] of Object.entries(agg.sections)) {
+    for (const [k, v] of Object.entries(s.stopSummary || {})) {
+      if (v.events > 0) stopRows.push([sec, k, v.events, v.measured, v.open, v.stopped, v.twoRBeforeStop, v.oneRBeforeStop, v.wide, v.meanExitR, v.meanExitPts, v.meanRiskPts, v.tooFewToJudge].map(csvEsc).join(","));
+    }
+  }
+  if (stopRows.length) {
+    out.push("");
+    out.push(["section", "stage_with_stop", "events", "measured", "open", "stopped", "twoR_before_stop", "oneR_before_stop", "wide", "mean_exit_R", "mean_exit_pts", "mean_risk_pts", "tooFewToJudge"].join(","));
+    out.push(...stopRows);
   }
   return out.join("\n");
 }

@@ -67,6 +67,23 @@ export function TurnTrackerPanel({ tracker, t, isDark, isMobile }) {
         </span>
       </div>
       <div style={{ fontSize: isMobile ? 11 : 12, color: t.textSub, margin: "3px 0 8px" }}>{tracker.reason}</div>
+      {tracker.stop && (
+        <div data-testid="turn-stop" style={{
+          display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", margin: "0 0 8px", padding: isMobile ? "6px 9px" : "7px 11px", borderRadius: 8,
+          border: `1px solid ${tracker.stop.wide ? "#d9770688" : `${color}55`}`, background: isDark ? "#0d1b2e" : "#ffffff",
+        }}>
+          <span style={{ fontSize: isMobile ? 10 : 11, fontWeight: 800, color: t.textMuted, textTransform: "uppercase" }}>Stop · turn invalidated</span>
+          <strong style={{ fontSize: isMobile ? 14 : 16, color, fontFamily: "monospace" }}>{tracker.stop.level}</strong>
+          <span style={{ fontSize: isMobile ? 11 : 12, color: t.textSub }}>
+            {tracker.stop.basis} · {tracker.stop.distancePts} pts ({tracker.stop.distancePct}%) from {tracker.current?.price}
+          </span>
+          {tracker.stop.wide && (
+            <span style={{ fontSize: isMobile ? 11 : 12, fontWeight: 800, color: isDark ? "#fbbf24" : "#b45309" }}>
+              ⚠️ wide: more than {tracker.stop.widePts} pts (the turn fired far from its extreme)
+            </span>
+          )}
+        </div>
+      )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <Leg title="Futures leg" turned={f.turned} t={t} isDark={isDark} isMobile={isMobile} rows={[
           ["Price", `${sg(f.movePts, 1)} pts (${sg(f.movePct, 2)}%)`],
