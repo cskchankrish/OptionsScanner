@@ -43,6 +43,22 @@ const SPLIT_LABEL = {
   "probability:NOT_STATED": "FINAL with no probability stated (format slip)",
   "agreement:AGREE": "FINAL when MARKET and ASTRO agree",
   "agreement:DISAGREE": "FINAL when MARKET and ASTRO disagree",
+  "trackProbability:MARKET 50-59": "MARKET stated 50–59%",
+  "trackProbability:MARKET 60-69": "MARKET stated 60–69%",
+  "trackProbability:MARKET 70-80": "MARKET stated 70–80%",
+  "trackProbability:MARKET OTHER": "MARKET stated outside 50–80%",
+  "trackProbability:MARKET NOT_STATED": "MARKET with no probability stated",
+  "trackProbability:ASTRO 50-59": "ASTRO stated 50–59%",
+  "trackProbability:ASTRO 60-69": "ASTRO stated 60–69%",
+  "trackProbability:ASTRO 70-80": "ASTRO stated 70–80%",
+  "trackProbability:ASTRO OTHER": "ASTRO stated outside 50–80%",
+  "trackProbability:ASTRO NOT_STATED": "ASTRO with no probability stated",
+  "astroLock:LOCKED": "ASTRO calls matching the locked weekly grid (the blind test)",
+  "astroLock:LATE_ROW": "ASTRO calls whose grid row first appeared on its own day (not counted)",
+  "astroLock:CHANGED": "ASTRO calls that differ from the locked grid (not counted)",
+  "astroLock:NOT_IN_GRID": "ASTRO calls on a day missing from the grid (not counted)",
+  "astroLock:NO_GRID": "ASTRO calls without a grid (counted only before 2-Dec-2026)",
+  "astroLock:UNKNOWN": "ASTRO calls whose lock could not be checked (not counted)",
 };
 /** IV-band sub-rows (SIGNAL / CANDIDATE), labelled with the window's cut-offs. Shadow measurement. */
 function ivSplitsOf(s, cuts) {
@@ -63,7 +79,7 @@ function splitsOf(s, cuts = null) {
 
 function baseSplitsOf(s) {
   if (s.byHalf || s.byCall || s.byConviction) {
-    return ["half", "call", "conviction", "track", "probability", "agreement"].flatMap((p) => Object.entries(s[`by${p[0].toUpperCase()}${p.slice(1)}`] || {}).map(([k, v]) => [`${p}:${k}`, SPLIT_LABEL[`${p}:${k}`] || k, v]));
+    return ["half", "call", "conviction", "track", "probability", "agreement", "trackProbability", "astroLock"].flatMap((p) => Object.entries(s[`by${p[0].toUpperCase()}${p.slice(1)}`] || {}).map(([k, v]) => [`${p}:${k}`, SPLIT_LABEL[`${p}:${k}`] || k, v]));
   }
   if (s.byCategory || s.byGrade) {
     return [
@@ -229,7 +245,7 @@ export function ScorecardView({ t, isDark }) {
                   {e.section === "PLAN_DOC" && (
                     <div style={{ fontSize: 10.5, color: t.textMuted }}>
                       {e.data?.call}{e.data?.prob != null ? ` ${e.data.prob}%` : ""} · {e.data?.phrase}{e.data?.conviction ? ` · ${e.data.conviction}` : ""}{e.data?.late ? " · late snapshot" : ""}
-                      {e.data?.tracks && ` · MARKET ${e.data.tracks.MARKET?.call || "?"}${o?.tracks?.MARKET?.status === "MEASURED" ? (o.tracks.MARKET.hit ? " ✓" : " ✗") : ""} · ASTRO ${e.data.tracks.ASTRO?.call || "?"}${o?.tracks?.ASTRO?.status === "MEASURED" ? (o.tracks.ASTRO.hit ? " ✓" : " ✗") : ""}`}
+                      {e.data?.tracks && ` · MARKET ${e.data.tracks.MARKET?.call || "?"}${o?.tracks?.MARKET?.status === "MEASURED" ? (o.tracks.MARKET.hit ? " ✓" : " ✗") : ""} · ASTRO ${e.data.tracks.ASTRO?.call || "?"}${o?.tracks?.ASTRO?.status === "MEASURED" ? (o.tracks.ASTRO.hit ? " ✓" : " ✗") : o?.tracks?.ASTRO?.status === "UNLOCKED" ? ` (${(o.tracks.ASTRO.lock || "unlocked").toLowerCase().replace(/_/g, " ")}, not counted)` : ""}${e.data?.astroLock?.status === "LOCKED" ? " 🔒" : ""}`}
                       {o?.outcome ? ` · window ${o.refAt}–${o.endAt} ${o.movePct > 0 ? "+" : ""}${o.movePct}% (${o.outcome})` : ""}
                     </div>
                   )}

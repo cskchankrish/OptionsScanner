@@ -376,6 +376,8 @@ export function buildPlanEvents(snapshot) {
         startMins, endMins: Number(c.endMins), late, source: snapshot.source ?? null,
         // Calibrated format: stated probability, RANGE band and the MARKET / ASTRO calls of this half.
         ...(snapshot.parsed?.format ? { format: snapshot.parsed.format, prob: c.prob ?? null, band: c.band ?? null, tracks: c.tracks ?? null } : {}),
+        // Weekly Astro Lock status of this half's ASTRO call (src/planDocShadow.js recordAstroLocks).
+        ...(snapshot.parsed?.format && snapshot.astroLock ? { astroLock: snapshot.astroLock[c.half] ?? null } : {}),
       },
       dq: { ok: true, text: late ? "late snapshot (dashboard cache read at the first live poll, not before the open)" : null },
     };
@@ -650,6 +652,7 @@ export const PLAN_DOC_HALVES = ["FIRST", "SECOND", "FULL"];
 export const PLAN_DOC_CALLS = ["BULLISH", "BEARISH", "RANGE"];
 export const PLAN_DOC_CONVICTIONS = ["HIGHEST", "HIGH", "MEDIUM", "LOW"];
 export const PLAN_DOC_TRACKS = ["FINAL", "MARKET", "ASTRO"];
+export const PLAN_DOC_ASTRO_LOCK = ["LOCKED", "LATE_ROW", "CHANGED", "NOT_IN_GRID", "NO_GRID", "UNKNOWN"];
 /** FINAL-call probability bands; the prompt asks for 50–80%, anything else is OTHER, none is NOT_STATED. */
 export const PLAN_DOC_PROB_BANDS = ["50-59", "60-69", "70-80", "OTHER", "NOT_STATED"];
 export function planProbBand(prob) {
@@ -764,6 +767,19 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
         s.byTrack = Object.fromEntries(PLAN_DOC_TRACKS.map((k) => [k, statsFor(k === "FINAL" ? v2 : v2.map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null })), { minSample })]));
         s.byProbability = Object.fromEntries(PLAN_DOC_PROB_BANDS.map((b) => [b, statsFor(v2.filter((x) => planProbBand(x.event.data?.prob) === b), { minSample })]));
         s.byAgreement = Object.fromEntries(["AGREE", "DISAGREE"].map((a) => [a, statsFor(v2.filter((x) => planTracksAgreement(x.event.data.tracks) === a), { minSample })]));
+        // Calibration of the MARKET and ASTRO tracks (their own stated probability vs their own hit),
+        // scored calls only (BULLISH / BEARISH / RANGE).
+        const trackRows = (k) => v2
+          .filter((x) => ["BULLISH", "BEARISH", "RANGE"].includes(x.event.data.tracks?.[k]?.call))
+          .map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null }));
+        s.byTrackProbability = {};
+        for (const k of ["MARKET", "ASTRO"]) {
+          const rowsK = trackRows(k);
+          for (const b of PLAN_DOC_PROB_BANDS) s.byTrackProbability[`${k} ${b}`] = statsFor(rowsK.filter((x) => planProbBand(x.event.data.tracks[k].prob) === b), { minSample });
+        }
+        // ASTRO calls by Weekly Astro Lock status: LOCKED is the clean blind test; CHANGED is never counted.
+        const astroRows = trackRows("ASTRO");
+        s.byAstroLock = Object.fromEntries(PLAN_DOC_ASTRO_LOCK.map((st) => [st, statsFor(astroRows.filter((x) => (x.event.data.astroLock?.status || "NO_GRID") === st), { minSample })]));
       }
     }
   }
@@ -911,6 +927,8 @@ export function aggregateToCsv(agg) {
     for (const [k, v] of Object.entries(s.byTrack || {})) out.push(line(sec, `track:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byProbability || {})) out.push(line(sec, `probability:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byAgreement || {})) out.push(line(sec, `agreement:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byTrackProbability || {})) out.push(line(sec, `trackProbability:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byAstroLock || {})) out.push(line(sec, `astroLock:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byIv || {})) out.push(line(sec, `iv:${k}`, v).map(csvEsc).join(","));
     // Base rate: windows (events column) whose futures move was UP / DOWN / FLAT.
     if (s.outcomeMix) for (const k of ["UP", "DOWN", "FLAT"]) out.push([sec, `outcome:${k}`, "", s.outcomeMix[k]].map(csvEsc).join(","));

@@ -221,8 +221,21 @@ export function parseCalibratedPlan(text) {
     ...(step4.length ? [`Key levels: ${clip(step4.join(" "), 500)}`] : []),
   ].join("\n");
 
+  // Weekly Astro Lock: the grid as written in the document, and whether each half's ASTRO cell repeats
+  // its row (display only; the scanner's binding check compares with the FIRST-SEEN grid, see
+  // recordAstroLocks in src/planDocShadow.js).
+  const mi = MONTHS.findIndex((x) => x.toLowerCase() === heading.date.slice(-3).toLowerCase());
+  const isoDate = heading.year && mi >= 0 ? `${heading.year}-${String(mi + 1).padStart(2, "0")}-${String(Number(heading.date.split(" ")[0])).padStart(2, "0")}` : null;
+  const grid = parseAstroGrid(clean, heading.year, isoDate);
+  for (const h of halves) {
+    const e = isoDate ? grid.entries.find((x) => x.date === isoDate && x.half === h.half) : null;
+    h.astroLock = e ? { status: astroLockStatus(h.astro, e), call: e.call, prob: e.prob, writtenOn: e.writtenOn } : null;
+  }
+
   return [{
     format: PLAN_FORMAT_V2,
+    isoDate,
+    astroGrid: grid.entries.length || grid.conflicts.length ? { entries: grid.entries.map(({ text, ...rest }) => rest), conflicts: grid.conflicts, writtenOn: grid.grids.map((g) => g.writtenOn).filter(Boolean) } : null,
     session: heading.title,
     day: heading.day,
     date: heading.date,
@@ -263,6 +276,104 @@ export function parseLevels(step4Lines) {
     if (current && m) current.push({ value: m[1].replace(/\s+/g, " "), label: clip(m[2], 220) });
   }
   return out;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Locked astro grid (Weekly Astro Lock, since 1-Dec-2026)
+// ─────────────────────────────────────────────────────────────────────────────
+// A heading only at the start of a line (review 1-Dec-2026: a prose mention such as "copy from the
+// Locked Astro Grid" turned the mechanical log's dated rows into grid rows).
+const GRID_HEADING_RE = /^[ \t]*Locked\s+Astro\s+Grid[^\n]*/gim;
+// The grid ends at the next section that cannot be inside it; tables that may follow it (mechanical log,
+// model tally, a Step heading) end it only AFTER its first row, so a note such as "Step 2 cells are
+// copied verbatim" above the rows never cuts the grid short (review 1-Dec-2026).
+const GRID_END_RE = /^[ \t]*(?:Completed\s+Week|Tab\s*2\s*:|Archive[ \t]*$|Locked\s+Astro\s+Grid)/im;
+const GRID_AFTER_ROWS_END_RE = /^[ \t]*(?:Session[\s-]+(?:and|by)[\s-]+(?:Half|Session)|Model\s+Track|Astro\s+Factor|Step\s*\d)/im;
+const GRID_ROW_RE = new RegExp(`^(?:${WEEKDAY_RE}|Mon|Tue|Wed|Thu|Fri)[a-z]*\\.?,?\\s+(?:(${MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_RE})[a-z]*\\.?)(?:,?\\s+(\\d{4}))?\\s*${DASH}\\s*(1st|first|2nd|second)[\\s-]*half`, "i");
+const WRITTEN_RE = new RegExp(`written\\s+(?:on\\s+)?(?:(?:${WEEKDAY_RE}),?\\s+)?(?:(${MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_RE})[a-z]*\\.?),?\\s+(\\d{4})`, "i");
+/** A grid row label at the start of a line (tab-led in the export). */
+const GRID_ROW_LINE_RE = new RegExp(`^[ \\t]*${GRID_ROW_RE.source.slice(1)}`, "im");
+/** A mechanical-log cell ("BULLISH (60%) / BEARISH (55%) / BULLISH (60%)") is never a grid call. */
+const LOG_CELL_RE = /\s\/\s*(?:BULLISH|BEARISH|RANGE|NO[\s_-]*CALL)\b/i;
+/** Year for a year-less row: the reference year, moved across the Dec/Jan boundary when needed. */
+function rowYear(monthIdx, ref) {
+  if (!ref) return null;
+  const ry = Number(ref.slice(0, 4));
+  const rm = Number(ref.slice(5, 7)) - 1;
+  if (monthIdx - rm > 6) return ry - 1;
+  if (rm - monthIdx > 6) return ry + 1;
+  return ry;
+}
+const firstLine = (c) => stripEmphasis(squash(String(c ?? "").split(/\r?\n/)[0]));
+
+/**
+ * The "Locked Astro Grid" tables of the Weekly Overview Appendix (Sunday run: one row per trading day
+ * and half, copied verbatim into the nightly Step 2). Returns { grids: [{ heading, writtenOn }],
+ * entries: [{ date (ISO), half, call, prob, band, text, writtenOn }], conflicts: [...] }. A date+half
+ * written twice with different calls is a conflict; the first one (document order) is kept. Pure.
+ */
+export function parseAstroGrid(text, fallbackYear = null, refIso = null) {
+  const out = { grids: [], entries: [], conflicts: [] };
+  try {
+    const clean = unescape(String(text || "").replace(/^﻿/, "")).replace(/\*\*/g, "");
+    const starts = [];
+    let m;
+    GRID_HEADING_RE.lastIndex = 0;
+    while ((m = GRID_HEADING_RE.exec(clean))) starts.push({ index: m.index, heading: m[0] });
+    const seen = new Map();
+    for (const s of starts) {
+      const after = clean.slice(s.index + s.heading.length);
+      const endAt = after.search(GRID_END_RE);
+      let body = endAt >= 0 ? after.slice(0, endAt) : after;
+      const firstRowAt = body.search(GRID_ROW_LINE_RE);
+      if (firstRowAt >= 0) {
+        const tail = body.slice(firstRowAt);
+        const secondEnd = tail.search(GRID_AFTER_ROWS_END_RE);
+        if (secondEnd > 0) body = body.slice(0, firstRowAt + secondEnd);
+      }
+      const w = WRITTEN_RE.exec(s.heading);
+      const wMon = w ? MONTHS.findIndex((x) => x.toLowerCase() === (w[1] || w[4]).slice(0, 3).toLowerCase()) : -1;
+      const writtenOn = w && wMon >= 0 ? `${w[5]}-${String(wMon + 1).padStart(2, "0")}-${String(Number(w[2] || w[3])).padStart(2, "0")}` : null;
+      out.grids.push({ heading: clip(s.heading, 160), writtenOn });
+      const cells = body.split("\t").map(cellText);
+      for (let i = 0; i < cells.length; i++) {
+        const r = GRID_ROW_RE.exec(firstLine(cells[i]));
+        if (!r) continue;
+        const mon = MONTHS.findIndex((x) => x.toLowerCase() === (r[1] || r[4]).slice(0, 3).toLowerCase());
+        const dd = Number(r[2] || r[3]);
+        if (mon < 0 || !(dd >= 1 && dd <= 31)) continue;
+        // Year: stated, else from the written date, else from the plan's own date (refIso), else the
+        // fallback year — always moved across the Dec/Jan boundary relative to its reference.
+        const ref = writtenOn || refIso || (Number(fallbackYear) ? `${Number(fallbackYear)}-${String(mon + 1).padStart(2, "0")}-01` : null);
+        const year = r[5] ? Number(r[5]) : rowYear(mon, ref);
+        if (!year) continue;
+        const date = `${year}-${String(mon + 1).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+        const half = /^(1st|first)/i.test(r[6]) ? "FIRST" : "SECOND";
+        const next = cells[i + 1];
+        if (next !== undefined && LOG_CELL_RE.test(String(next))) continue; // a mechanical-log row
+        const c = next !== undefined && !GRID_ROW_RE.test(firstLine(next)) ? parseCallCell(next) : UNPARSED_TRACK("cell missing");
+        const entry = { date, half, call: c.call, prob: c.prob, band: c.band, text: clip(c.text, 300), writtenOn };
+        const key = `${date}:${half}`;
+        if (seen.has(key)) {
+          const prev = seen.get(key);
+          if (prev.call !== entry.call || prev.prob !== entry.prob) out.conflicts.push({ date, half, kept: { call: prev.call, prob: prev.prob }, ignored: { call: entry.call, prob: entry.prob } });
+          continue;
+        }
+        seen.set(key, entry);
+        out.entries.push(entry);
+      }
+    }
+  } catch (e) {
+    /* a malformed grid never breaks the plan */
+  }
+  return out;
+}
+
+/** "LOCKED" when an astro cell repeats a lock entry's call and probability, "CHANGED" when not, null without an entry. */
+export function astroLockStatus(cell, entry) {
+  if (!entry) return null;
+  const same = Boolean(cell) && cell.call === entry.call && (cell.prob ?? null) === (entry.prob ?? null);
+  return same ? "LOCKED" : "CHANGED";
 }
 
 /**

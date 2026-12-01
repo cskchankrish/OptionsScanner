@@ -65,6 +65,12 @@ function HalfBlock({ h, t, isDark, isMobile }) {
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
         <Badge track={h.market} isDark={isDark} prefix="MARKET" />
         <Badge track={h.astro} isDark={isDark} prefix="ASTRO" />
+        {h.astroLock?.status === "LOCKED" && (
+          <span title={`Matches the Locked Astro Grid${h.astroLock.writtenOn ? ` written ${h.astroLock.writtenOn}` : ""}`} style={{ fontSize: 11, fontWeight: 700, color: sub }}>🔒 locked{h.astroLock.writtenOn ? ` ${h.astroLock.writtenOn.slice(8, 10)}-${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(h.astroLock.writtenOn.slice(5, 7)) - 1]}` : ""}</span>
+        )}
+        {h.astroLock?.status === "CHANGED" && (
+          <span style={{ fontSize: 11, fontWeight: 700, color: "#ef4444" }}>⚠ differs from locked grid ({callText(h.astroLock)})</span>
+        )}
         {h.market?.call && h.astro?.call && (
           <span style={{ fontSize: 11, fontWeight: 700, color: agree ? "#16a34a" : "#d97706" }}>{agree ? "✓ agree" : "⚠ disagree"}</span>
         )}

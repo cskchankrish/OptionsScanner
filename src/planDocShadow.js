@@ -14,6 +14,7 @@
 import { hhmm } from "./dataQuality.js";
 import { istParts, getSessionKindForDate, dowOfIsoDate } from "./marketCalendar.js";
 import { firstLiveIndex } from "./sessionOpen.js";
+import { astroLockStatus } from "./planDocV2.js";
 
 export const PLAN_DOC_BAND_PCT = 0.15;
 export const PLAN_DOC_OPEN_MINS = 555; // 09:15
@@ -33,6 +34,8 @@ export const PLAN_DOC_FETCH_TIMEOUT_MS = 8000;
 export const PLAN_DOC_ENV_KEYS = ["PLAN_DOC_SHADOW_ENABLED", "PLAN_DOC_BAND_PCT", "PLAN_DOC_SNAPSHOT_START"];
 
 export const planKeys = {
+  // First-seen Locked Astro Grid row for a date and half (never overwritten; see recordAstroLocks).
+  astroLock: (d, half) => `nifty:plan:astro_lock:${d}:${half}`,
   snap: (d) => `nifty:plan:snap:${d}`,
   snapLock: (d) => `nifty:plan:snap_lock:${d}`,
   eventsLock: (d) => `nifty:plan:events_lock:${d}`,
@@ -305,11 +308,22 @@ function withTracks(result, call, outcome, problem, endSpot) {
   for (const k of ["MARKET", "ASTRO"]) {
     const t = call.tracks[k] || {};
     const base = { call: t.call || "UNPARSED", prob: t.prob ?? null };
-    if (!isScoredCall(t.call)) tracks[k] = { ...base, status: "NOT_SCORED", hit: null };
-    else if (!outcome) tracks[k] = { ...base, status: "UNMEASURABLE", reason: problem || "window not measured" };
+    // Weekly Astro Lock: an ASTRO call the lock check does not count (changed, late row, missing row,
+    // store failure — see recordAstroLocks) is measured for information but its status is UNLOCKED,
+    // so it never counts (statsFor counts MEASURED only). Calls from before the lock carry no astroLock.
+    const al = k === "ASTRO" && call.astroLock && typeof call.astroLock === "object" ? call.astroLock : null;
+    const lock = al ? al.status || "UNKNOWN" : null;
+    const uncounted = al ? al.counted === false || (al.counted === undefined && lock !== "LOCKED" && lock !== "NO_GRID") : false;
+    const lockOut = lock ? { lock } : {};
+    if (!isScoredCall(t.call)) tracks[k] = { ...base, status: "NOT_SCORED", hit: null, ...lockOut };
+    else if (!outcome) tracks[k] = { ...base, status: "UNMEASURABLE", reason: problem || "window not measured", ...lockOut };
     else {
       const bc = t.call === "RANGE" ? bandCheckOf(t.band, endSpot) : null;
-      tracks[k] = { ...base, status: "MEASURED", hit: outcome === HIT_OUTCOME[t.call], ...(bc ? { bandCheck: bc } : {}) };
+      const hit = outcome === HIT_OUTCOME[t.call];
+      const why = { CHANGED: "astro call differs from the first-seen locked grid row", LATE_ROW: "the grid row was first seen on its own day (possibly added after earlier prices)", NOT_IN_GRID: "the locked grid has no row for this half", NO_GRID: "no locked grid (after the lock start)", UNKNOWN: "the lock could not be checked" }[lock] || "astro lock not satisfied";
+      tracks[k] = uncounted
+        ? { ...base, status: "UNLOCKED", hit, reason: `${why}; not counted`, ...lockOut, ...(bc ? { bandCheck: bc } : {}) }
+        : { ...base, status: "MEASURED", hit, ...lockOut, ...(bc ? { bandCheck: bc } : {}) };
     }
   }
   return { ...result, tracks };
@@ -379,6 +393,88 @@ function withTimeout(promise, ms, label = "timeout") {
 }
 
 /**
+ * Weekly Astro Lock check (since 1-Dec-2026). The document's "Locked Astro Grid" is written on Sunday,
+ * blind to the week's prices, and each night's ASTRO cell must repeat it verbatim. The document itself
+ * cannot prove that: Gemini could rewrite Thursday's grid row on Wednesday night. So every grid row is
+ * stored the FIRST time a pre-open snapshot sees it (setNx, never overwritten; past dates are never
+ * recorded), and the day's ASTRO cell is compared with that first-seen row.
+ *
+ * Statuses (`counted` says whether the ASTRO call counts in the astro tallies):
+ *   LOCKED       the cell repeats the first-seen row, and that row was seen at an EARLIER pre-open, or
+ *                the session is the first one after the grid's written date (Sunday → Monday: no
+ *                snapshot could have seen it earlier). counted.
+ *   LATE_ROW     the row was first seen on its own date and is not the first session after its written
+ *                date (or has none): it may have been added after earlier sessions' prices. not counted.
+ *   CHANGED      the cell differs from the first-seen row. not counted.
+ *   NOT_IN_GRID  a grid exists but has no row for this half. not counted.
+ *   NO_GRID      no grid at all: counted only before ASTRO_LOCK_START (the nightly era).
+ *   UNKNOWN      the store failed: fail closed, not counted.
+ * Returns { FIRST, SECOND }, or null for a non-calibrated session. Never throws; the snapshot is never
+ * blocked. DI store: get, setNx.
+ */
+export const ASTRO_LOCK_START = "2026-12-02"; // first session a Locked Astro Grid could cover
+const isIsoDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ""));
+const addDays = (iso, n) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+/** Trading sessions strictly between two ISO dates (null when not countable). */
+function sessionsStrictlyBetween(fromIso, toIso) {
+  if (!isIsoDate(fromIso) || !isIsoDate(toIso) || !(fromIso < toIso)) return null;
+  let n = 0;
+  for (let d = addDays(fromIso, 1), k = 0; d < toIso && k < 60; d = addDays(d, 1), k++) if (getSessionKindForDate(d) !== "CLOSED") n++;
+  return n;
+}
+export async function recordAstroLocks({ store, session, date, nowMs, late = false }) {
+  if (!session || session.format !== "CALIBRATED_V2" || !isIsoDate(date)) return null;
+  const unknown = (why) => ({ status: "UNKNOWN", counted: false, reason: why });
+  if (!store) return { FIRST: unknown("no store"), SECOND: unknown("no store") };
+  const entries = Array.isArray(session.astroGrid?.entries) ? session.astroGrid.entries : [];
+  const seenAt = new Date(Number(nowMs) || 0).toISOString();
+  // One row's failure never skips the others. A LATE snapshot (first live poll, after the open) never
+  // records rows: a sighting after the open is not a pre-open sighting (review 1-Dec-2026).
+  const failed = new Set();
+  for (const e of late ? [] : entries) {
+    if (!isIsoDate(e?.date) || e.date < date || (e.half !== "FIRST" && e.half !== "SECOND")) continue;
+    try {
+      await store.setNx(planKeys.astroLock(e.date, e.half), { date: e.date, half: e.half, call: e.call, prob: e.prob ?? null, band: e.band ?? null, writtenOn: e.writtenOn ?? null, firstSeenAt: seenAt, firstSeenOn: date }, PLAN_DOC_SNAP_TTL_SEC);
+    } catch (err) {
+      failed.add(`${e.date}:${e.half}`);
+    }
+  }
+  const out = {};
+  for (const half of ["FIRST", "SECOND"]) {
+    const cell = (session.halves || []).find((h) => h && h.half === half)?.astro || null;
+    const cellOut = { cellCall: cell?.call ?? null, cellProb: cell?.prob ?? null };
+    let lock;
+    try {
+      lock = await store.get(planKeys.astroLock(date, half));
+    } catch (err) {
+      out[half] = { ...unknown(`store read failed: ${err?.message || err}`), ...cellOut };
+      continue;
+    }
+    const inGrid = entries.some((e) => e && e.date === date && e.half === half);
+    if (!lock || typeof lock !== "object") {
+      // Before the lock start the nightly era applies whatever the document carries.
+      if (date < ASTRO_LOCK_START) out[half] = { status: "NO_GRID", counted: true, ...cellOut };
+      else if (late && inGrid) out[half] = { status: "LATE_ROW", counted: false, reason: "the row was never seen at a pre-open snapshot", ...cellOut };
+      else if (inGrid || failed.has(`${date}:${half}`)) out[half] = { ...unknown("grid row could not be recorded"), ...cellOut };
+      else if (entries.length) out[half] = { status: "NOT_IN_GRID", counted: false, ...cellOut };
+      else out[half] = { status: "NO_GRID", counted: date < ASTRO_LOCK_START, ...cellOut };
+      continue;
+    }
+    const lockOut = { lockedCall: lock.call ?? null, lockedProb: lock.prob ?? null, writtenOn: lock.writtenOn ?? null, firstSeenAt: lock.firstSeenAt ?? null, firstSeenOn: lock.firstSeenOn ?? null };
+    if (astroLockStatus(cell, lock) !== "LOCKED") {
+      out[half] = { status: "CHANGED", counted: false, ...lockOut, ...cellOut };
+      continue;
+    }
+    const seenEarlier = isIsoDate(lock.firstSeenOn) && lock.firstSeenOn < date;
+    const firstAfterWriting = sessionsStrictlyBetween(lock.writtenOn, date) === 0;
+    out[half] = seenEarlier || firstAfterWriting
+      ? { status: "LOCKED", counted: true, verified: seenEarlier, ...lockOut, ...cellOut }
+      : { status: "LATE_ROW", counted: false, ...lockOut, ...cellOut };
+  }
+  return out;
+}
+
+/**
  * Pre-open snapshot (MARKET_CLOSED branch of api/poll.js).
  * deps: { store: {get,setNx,del}, fetchLiveSessions(): sessions[]|null, env?, fetchTimeoutMs? }
  * @returns {{ status: "DISABLED"|"NOT_SESSION_DAY"|"OUTSIDE_WINDOW"|"ALREADY_CLAIMED"|"TAKEN"|"RETRY"|"NO_ENTRY", reason? }}
@@ -410,6 +506,8 @@ export async function takePreOpenPlanSnapshot({ nowMs, store, fetchLiveSessions,
       return { status: "NO_ENTRY", reason: `the document has no entry for ${p.date}` };
     }
     const snap = buildPlanSnapshot({ isoDate: p.date, session, fetchedAtMs: nowMs, source: "google_doc_live", late: false });
+    const astroLock = await recordAstroLocks({ store, session, date: p.date, nowMs });
+    if (astroLock) snap.astroLock = astroLock;
     const stored = await store.setNx(planKeys.snap(p.date), snap, PLAN_DOC_SNAP_TTL_SEC);
     return { status: "TAKEN", stored: Boolean(stored) };
   } catch (e) {
@@ -439,6 +537,8 @@ export async function recordPlanEventsOnce({ nowMs, store, getCachedSessions, bu
       const session = findSessionForDate(cached?.sessions, p.date);
       if (!session) return { status: "NO_ENTRY", reason: `no snapshot and no cached entry for ${p.date}` };
       const late = buildPlanSnapshot({ isoDate: p.date, session, fetchedAtMs: nowMs, source: "redis_cache", late: true, cacheUpdatedAt: cached?.updatedAt || null });
+      const astroLock = await recordAstroLocks({ store, session, date: p.date, nowMs, late: true });
+      if (astroLock) late.astroLock = astroLock;
       await store.setNx(planKeys.snap(p.date), late, PLAN_DOC_SNAP_TTL_SEC);
       const again = await store.get(planKeys.snap(p.date));
       snap = again && typeof again === "object" && again.parsed ? again : late;

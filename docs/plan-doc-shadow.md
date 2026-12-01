@@ -114,6 +114,40 @@ A RANGE call's stated band is informational (`bandCheck`: spot at the window's l
 the hit stays the ±0.15% FLAT rule so every document is judged the same way. Per-astro-factor tallies
 are not parsed (free text); Gemini keeps those in the document itself.
 
+### Weekly Astro Lock (since 1-Dec-2026)
+
+The Sunday run writes a `Locked Astro Grid — Week N (written <date>; …)` table in the Weekly Overview
+Appendix: one row per trading day and half (`Wednesday, Dec 2 — 1st Half (09:15–12:30 IST)`) with
+the astro call, written blind to that week's prices. Each nightly run must copy the next session's
+two rows verbatim into the ASTRO_BIAS column.
+
+- `parseAstroGrid` (src/planDocV2.js) reads every grid in the document; a date+half written twice
+  with different calls is a conflict (the first row is kept). The session carries `isoDate`,
+  `astroGrid` (rows without their text) and, per half, `astroLock` (does the cell repeat the row in
+  THIS document — shown on the dashboard as "🔒 locked" or "⚠ differs from locked grid").
+- The document alone cannot prove the lock: Gemini could rewrite Thursday's row on Wednesday night.
+  `recordAstroLocks` (src/planDocShadow.js) therefore stores every grid row for today or later the
+  FIRST time a pre-open snapshot sees it (`nifty:plan:astro_lock:<date>:<half>`, set-if-absent, 400
+  days) and compares the day's ASTRO cell with that first-seen row. The result is
+  `snapshot.astroLock`, copied to each event as `data.astroLock`:
+  - `LOCKED` (counted): the cell repeats the first-seen row, and the row was seen at an EARLIER
+    pre-open (`verified: true`), or the day is the first session after the grid's written date
+    (Sunday → Monday; nothing could have seen it earlier, `verified: false`).
+  - `LATE_ROW`: the row was first seen on its own day and is not the first session after its written
+    date (or it has none) — it may have been added after earlier prices.
+  - `CHANGED`: the cell differs from the first-seen row.
+  - `NOT_IN_GRID`: a grid exists but has no row for that half.
+  - `NO_GRID`: no grid at all — counted only before `ASTRO_LOCK_START` (2-Dec-2026, the nightly era).
+  - `UNKNOWN`: the store failed — fail closed. One row's write failure never skips the others.
+- Grid parsing: the heading must start a line; the grid ends at the next section or table (mechanical
+  log, model tally, archive, Tab 2); a "BULLISH / BEARISH / …" log cell is never a grid call; row
+  labels and the written date accept ordinals and day-first dates; a year-less row takes its year from
+  the written date, else the plan's date, across the Dec/Jan boundary.
+- Scoring: an ASTRO call that is not counted is still measured, but its track status is `UNLOCKED`, so
+  it never counts in `byTrack.ASTRO`. `byAstroLock` splits ASTRO calls by lock status (`LOCKED` is the
+  clean blind test). `byTrackProbability` gives MARKET and ASTRO their own calibration buckets
+  (`MARKET 50-59` … `ASTRO NOT_STATED`, scored calls only), next to FINAL's `byProbability`.
+
 ## Hit rule
 
 On NIFTY futures (the scorecard's compact series): reference = the first tick at/after the window start
