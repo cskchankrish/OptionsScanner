@@ -31,7 +31,7 @@ function chainRows(spot) {
   return rows;
 }
 
-function makeFetch({ nseFails = false, flowWriteStatus = 200 } = {}) {
+function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [] } = {}) {
   const writes = {};
   const fn = async (url, init = {}) => {
     const u = String(url);
@@ -54,7 +54,7 @@ function makeFetch({ nseFails = false, flowWriteStatus = 200 } = {}) {
       const data = chainRows(25000);
       return json({ records: { underlyingValue: 25000, timestamp: "11-Nov-2026 10:00:00", data }, filtered: { data } });
     }
-    if (u.includes("liveEquity-derivatives")) return json({ data: [] });
+    if (u.includes("liveEquity-derivatives")) return json({ data: futRows });
     return json({ result: null });
   };
   return { fn, writes };
@@ -144,4 +144,65 @@ test("refresh core: nifty:flow:latest carries the ATM IV shadow (ivAtm) from the
     { strike: 25000, ceIv: 11.4, peIv: 13.2, atmIv: 12.3, skew: 1.8, ceLtp: 175, peLtp: 180 },
   );
   assert.equal(flow.ivAtm.expiry, r.payload.expiryDate);
+}));
+
+// Close-to-close whole-day OI (src/prevCloseOi.js) through the real refresh: the futures reading
+// that fusion, vetoes, sizing and the EOD score consume is re-based on the previous session's close.
+const FUT_ROWS = [
+  { underlying: "NIFTY", instrumentType: "FUTIDX", expiryDate: "29-Dec-2026", lastPrice: 25100, change: -150, pChange: -0.59, openInterest: 150000, underlyingValue: 25000, totalTradedVolume: 1000 },
+  { underlying: "NIFTY", instrumentType: "FUTIDX", expiryDate: "26-Jan-2027", lastPrice: 25250, change: -150, pChange: -0.59, openInterest: 57512, underlyingValue: 25000 },
+];
+test("refresh core: whole-day OI is measured against the previous session's recorded close", withEnv({ futRows: FUT_ROWS }, async () => {
+  const asked = [];
+  mod.__setPrevCloseLoaderForTests(async (d) => { asked.push(d); return { date: "2026-11-10", fut: { close: 25250, oiClose: 211756, expiry: "29-Dec-2026" } }; });
+  try {
+    const r = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+    assert.equal(r.ok, true, r.error);
+    assert.ok(r.payload.futures, "no futures");
+    assert.deepEqual(asked, ["2026-11-11"]);
+    const fut = r.payload.futures;
+    assert.equal(fut.combinedOI, 207512);
+    assert.equal(fut.oiChangeBase, "PREV_CLOSE");
+    assert.equal(fut.combinedOiChangePct, -2);
+    assert.equal(fut.prevOiDate, "2026-11-10");
+    assert.equal(fut.quadrantDay.quadrant, "LONG_UNWINDING");
+    assert.equal(fut.quadrantDay.oiBase, "previous close");
+    assert.equal(r.payload.fusion.quadrantInfo.quadrant, "LONG_UNWINDING");
+  } finally {
+    mod.__setPrevCloseLoaderForTests(null);
+  }
+}));
+
+test("refresh core: no previous close on file keeps the since-open OI, labelled", withEnv({ futRows: FUT_ROWS }, async () => {
+  mod.__setPrevCloseLoaderForTests(async () => null);
+  try {
+    const r = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.payload.futures.oiChangeBase, "SESSION_OPEN");
+    assert.match(r.payload.futures.oiChangeNote, /not recorded/);
+  } finally {
+    mod.__setPrevCloseLoaderForTests(null);
+  }
+}));
+
+test("refresh core: a failing or slow previous-close load is named as such, and backs off after an error", withEnv({ futRows: FUT_ROWS }, async () => {
+  let calls = 0;
+  mod.__setPrevCloseLoaderForTests(async () => { calls++; throw new Error("redis down"); });
+  try {
+    const r1 = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+    assert.equal(r1.payload.futures.oiChangeBase, "SESSION_OPEN");
+    assert.match(r1.payload.futures.oiChangeNote, /Redis error/);
+    const r2 = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+    assert.match(r2.payload.futures.oiChangeNote, /Redis error/);
+    assert.equal(calls, 1, "backed off: no second load within the retry window");
+  } finally {
+    mod.__setPrevCloseLoaderForTests(null);
+  }
+  mod.__setPrevCloseLoaderForTests(() => new Promise((res) => setTimeout(() => res(null), 3000)));
+  try {
+    const r = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+    assert.match(r.payload.futures.oiChangeNote, /not loaded in time/);
+  } finally {
+    mod.__setPrevCloseLoaderForTests(null);
+  }
 }));

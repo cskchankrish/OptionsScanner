@@ -216,6 +216,10 @@ export function selectFusionQuadrant(futuresMetrics, intradayQuadrant = null, mo
     priceChange: futuresMetrics?.priceChange ?? null,
     priceChangePct: futuresMetrics?.priceChangePct ?? null,
     oiChangePct: futuresMetrics?.combinedOiChangePct ?? null,
+    // OI reference: previous session's close (src/prevCloseOi.js) or, when that is unavailable, the session open.
+    oiBase: futuresMetrics ? (futuresMetrics.oiChangeBase === "PREV_CLOSE" ? "previous close" : "session open") : null,
+    oiBaseNote: futuresMetrics?.oiChangeNote ?? null,
+    sessionOiChangePct: futuresMetrics?.sessionOiChangePct ?? null,
   };
   const intradayOk = Boolean(intradayQuadrant?.available) && futuresMetrics && !futuresMetrics.isStale;
   if (mode !== "day" && intradayOk) {

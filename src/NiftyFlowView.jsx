@@ -2100,12 +2100,16 @@ export function NiftyFlowView({ t, isDark }) {
 
             {/* Whole-day reading — small reference line (still what fusion, vetoes, sizing and EOD use) */}
             <div style={{ fontSize: isMobile ? 10 : 11, color: t.textSub, lineHeight: 1.45, marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${t.border}` }}
-              title="Whole-day reading: quadrant vs previous close / session open and the fusion scenario. This is what the webhook validation, vetoes, sizing and the EOD score use.">
+              title="Whole-day reading: price and combined futures OI vs the previous close (OI falls back to the session open, labelled, when the previous close is not recorded or the contract rolled) and the fusion scenario. This is what the webhook validation, vetoes, sizing and the EOD score use.">
               <strong style={{ color: t.textMuted, textTransform: "uppercase", fontSize: isMobile ? 9.5 : 10 }}>Whole day (reference):</strong>{" "}
               Futures ₹{(fut?.lastPrice || spot).toLocaleString("en-IN", { maximumFractionDigits: 2 })}{" "}
               ({(fut?.priceChange || 0) >= 0 ? "+" : ""}{fut?.priceChange ?? "0"} pts {fut?.priceChangeBase === "SESSION_OPEN" ? "vs open" : "vs prev close"}) ·{" "}
               <strong style={{ color: quadrant?.color || t.textSub }}>{quadrant?.label || "NEUTRAL / CONSOLIDATION"}</strong>{" "}
-              (ΔOI {fut?.combinedOiChangePct >= 0 ? "+" : ""}{fut?.combinedOiChangePct ?? 0}%) · basis {fut?.rawBasis ?? "—"} ·{" "}
+              (ΔOI {fut?.combinedOiChangePct >= 0 ? "+" : ""}{fut?.combinedOiChangePct ?? 0}%{" "}
+              {fut?.oiChangeBase === "PREV_CLOSE" ? "vs prev close" : "since open"}
+              {fut?.oiChangeBase === "PREV_CLOSE" && Number.isFinite(Number(fut?.sessionOiChangePct))
+                ? `; since open ${Number(fut.sessionOiChangePct) >= 0 ? "+" : ""}${fut.sessionOiChangePct}%`
+                : fut?.oiChangeNote ? `: ${fut.oiChangeNote}` : ""}) · basis {fut?.rawBasis ?? "—"} ·{" "}
               Fusion: <strong style={{ color: fusion?.color || t.text }}>{fusion?.badge || "⚪ BALANCED FLOW"}</strong>
               {fusion?.eodCarryVeto ? ` · Veto: ${fusion.eodCarryVeto.replace("_", " ")}` : fusion?.actionableVerdict ? ` · ${fusion.actionableVerdict}` : ""}
               {fut?.isStale ? " · cached snapshot" : ""}

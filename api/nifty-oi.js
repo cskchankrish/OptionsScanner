@@ -42,7 +42,8 @@ import { describeCarryConfig } from "../src/carryBridge.js";
 export { buildEodCard, formatEodCardLines };
 import { computeTurnTracker, dispatchTurnAlert } from "../src/turnTracker.js";
 import { istParts, getSessionKindForDate, isMuhuratTomorrow, getSessionDayOfWeek } from "../src/marketCalendar.js";
-import { getSwingConfig, shouldCaptureSwing, runSwingCapture } from "../src/swingSummary.js";
+import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory } from "../src/swingSummary.js";
+import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
 import { summariseAtmIv } from "../src/ivShadow.js";
 
 let cache = {
@@ -218,6 +219,89 @@ let intradayHistory = [];
 let sessionDate = "";
 // Last confirmed timeline anchor written to the Redis futures baseline (dedupes the write only).
 let lastSavedAnchorBaselineKey = "";
+
+// Previous session's recorded close (swing day summary) for the close-to-close whole-day OI
+// (src/prevCloseOi.js). Only the expected session's summary is cached for the day; a miss, a Redis
+// error or an older fallback summary is re-checked after PREV_CLOSE_RETRY_MS. One load in flight per
+// instance; each refresh waits at most PREV_CLOSE_MAX_WAIT_MS (less near its deadline) and otherwise
+// proceeds with the since-open reading.
+export const PREV_CLOSE_RETRY_MS = 60 * 1000;
+export const PREV_CLOSE_MAX_WAIT_MS = 1500;
+let prevCloseDayCache = { dataDate: null, day: null, exact: false, fetchedAt: 0 };
+let prevCloseInFlight = null; // { dataDate, promise }
+let prevCloseLoaderOverride = null;
+export function __setPrevCloseLoaderForTests(fn) {
+  prevCloseLoaderOverride = typeof fn === "function" ? fn : null;
+  prevCloseDayCache = { dataDate: null, day: null, exact: false, fetchedAt: 0 };
+  prevCloseInFlight = null;
+}
+async function fetchPrevCloseDay(dataDate) {
+  if (prevCloseLoaderOverride) return { day: await prevCloseLoaderOverride(dataDate), exact: true, error: false };
+  if (!REDIS_URL || !REDIS_TOKEN) return { day: null, exact: false, error: false };
+  const store = scStoreFromCommand(redisRestCommand);
+  let error = false;
+  // loadSwingHistory swallows mget errors; record them so a Redis blip is not read as "not recorded".
+  const mget = async (ks) => {
+    try {
+      return await store.mget(ks);
+    } catch (e) {
+      error = true;
+      throw e;
+    }
+  };
+  const candidates = prevCloseCandidateDates(dataDate);
+  const { days } = await loadSwingHistory({ mget, dates: candidates });
+  const byDate = new Map(days.map((d) => [d.date, d]));
+  const day = candidates.map((d) => byDate.get(d)).find(Boolean) || null;
+  if (day || error) return { day, exact: Boolean(day), error };
+  // No summary for the expected session: pass the latest one on file so the gap is named.
+  const t0 = Date.parse(`${dataDate}T00:00:00Z`);
+  const back = [];
+  for (let k = 1; k <= 10; k++) back.push(new Date(t0 - k * 86400000).toISOString().slice(0, 10));
+  const older = await loadSwingHistory({ mget, dates: back.filter((d) => !candidates.includes(d)) });
+  return { day: older.days.length ? older.days[older.days.length - 1] : null, exact: false, error };
+}
+/**
+ * { day, status }: status "ok" (a summary was found), "none" (nothing on file), "error" (Redis
+ * failed; backed off for PREV_CLOSE_RETRY_MS so a degraded Redis does not slow every refresh) or
+ * "timeout" (not loaded within the wait; the load carries on in the background).
+ */
+async function loadPrevCloseDay(dataDate, maxWaitMs = PREV_CLOSE_MAX_WAIT_MS) {
+  if (!dataDate) return { day: null, status: "none" };
+  const cached = () => {
+    const c = prevCloseDayCache;
+    return c.dataDate === dataDate ? { day: c.day, status: c.day ? "ok" : c.status || "none" } : null;
+  };
+  const c = prevCloseDayCache;
+  if (c.dataDate === dataDate && (c.exact || Date.now() - c.fetchedAt < PREV_CLOSE_RETRY_MS)) return cached();
+  if (!(maxWaitMs > 0)) return cached() || { day: null, status: "timeout" };
+  if (!prevCloseInFlight || prevCloseInFlight.dataDate !== dataDate) {
+    const keepSameDate = () => (prevCloseDayCache.dataDate === dataDate ? prevCloseDayCache.day : null);
+    const promise = fetchPrevCloseDay(dataDate)
+      .catch(() => ({ day: null, exact: false, error: true }))
+      .then((r) => {
+        const day = r.error ? r.day || keepSameDate() : r.day;
+        const status = day ? "ok" : r.error ? "error" : "none";
+        prevCloseDayCache = { dataDate, day, exact: !r.error && r.exact, status, fetchedAt: Date.now() };
+        return { day, status };
+      })
+      .finally(() => {
+        if (prevCloseInFlight?.promise === promise) prevCloseInFlight = null;
+      });
+    prevCloseInFlight = { dataDate, promise };
+  }
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), maxWaitMs);
+  });
+  try {
+    const r = await Promise.race([prevCloseInFlight.promise, timeout]);
+    // Timed out: use whatever is cached for this date.
+    return r || cached() || { day: null, status: "timeout" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Upstash Redis / Vercel KV REST integration (Zero extra npm packages needed)
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || process.env.REDIS_REST_URL || process.env.UPSTASH_REDIS_URL;
@@ -3234,6 +3318,24 @@ async function refreshLiveSnapshotCore({
         if (REDIS_URL) {
           saveRedisFuturesSnapshot(futuresMetrics).catch(() => {});
         }
+      }
+    }
+
+    // Whole-day OI close to close: re-base on the previous session's recorded closing OI (the
+    // since-open figure is inflated by the overnight OI reset). Falls back to since-open, labelled,
+    // when the previous close is missing, a session is missing, or the contract rolled.
+    if (futuresMetrics) {
+      try {
+        const dataDate = liveDataSessionDate(getISTIsoDateStr(), getISTMinutes()); // ISO; `today` is DD-MM-YYYY
+        // Bounded wait: never eat into the time reserved for the awaited persist.
+        const left = fetchDeadline === null ? PREV_CLOSE_MAX_WAIT_MS : fetchDeadline - Date.now() - 300;
+        const loaded = futuresMetrics.isStale ? { day: null, status: "none" } : await loadPrevCloseDay(dataDate, Math.min(PREV_CLOSE_MAX_WAIT_MS, left));
+        const missingNote = loaded.status === "timeout"
+          ? "previous close not loaded in time"
+          : loaded.status === "error" ? "previous close unavailable (Redis error)" : undefined;
+        futuresMetrics = rebaseOiOnPrevClose(futuresMetrics, loaded.day, { dataDate, missingNote });
+      } catch (e) {
+        console.warn("Prev-close OI re-base skipped:", e.message);
       }
     }
 
