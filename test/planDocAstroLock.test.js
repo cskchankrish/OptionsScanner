@@ -88,13 +88,40 @@ test("parseCalibratedPlan: the grid rides with the session; each half shows whet
   const same = v2.parseCalibratedPlan(doc("Wednesday, Dec 2, 2026", "BEARISH (55%) — copied (locked 1-Dec)", "BEARISH (60%) — copied"))[0];
   assert.equal(same.isoDate, "2026-12-02");
   assert.equal(same.astroGrid.entries.length, 6);
-  assert.equal(same.astroGrid.entries[0].text, undefined, "grid text is not carried (size)");
+  assert.equal(same.astroGrid.entries[0].text, undefined, "the full cell text is not carried");
+  assert.equal(same.astroGrid.entries[0].reason, "Vishkambha Yoga with Yamaganda.", "only the reason after the call, for the weekly view");
+  assert.equal(same.astroGrid.entries[4].reason, "conflicting.");
   assert.deepEqual(same.halves.map((h) => h.astroLock.status), ["LOCKED", "LOCKED"]);
   const drift = v2.parseCalibratedPlan(doc("Wednesday, Dec 2, 2026", "BEARISH (55%) — ok", "BEARISH (50%) — softened"))[0];
   assert.deepEqual(drift.halves.map((h) => h.astroLock.status), ["LOCKED", "CHANGED"]);
   // The plan table is still read from the active section only (the grid's rows are not plan rows).
   assert.deepEqual(drift.halves.map((h) => h.final.call), ["BULLISH", "NO_CALL"]);
   assert.equal(v2.parseCalibratedPlan(doc("Monday, Dec 7, 2026", "BULLISH (50%) — a", "BULLISH (50%) — b"))[0].halves[0].astroLock, null, "no row for that date");
+});
+
+test("weeklyAstroDays: one row per day in date order, today and past days marked, missing halves null", () => {
+  const grid = v2.parseCalibratedPlan(doc("Wednesday, Dec 2, 2026", "BEARISH (55%) — a", "BEARISH (60%) — b"))[0].astroGrid;
+  const days = v2.weeklyAstroDays(grid, "2026-12-03");
+  assert.deepEqual(days.map((d) => [d.label, d.status, d.FIRST?.call ?? null, d.SECOND?.call ?? null]), [
+    ["Wed 2-Dec", "PAST", "BEARISH", "BEARISH"],
+    ["Thu 3-Dec", "TODAY", "BULLISH", "BEARISH"],
+    ["Fri 4-Dec", "UPCOMING", "NO_CALL", "BULLISH"],
+  ]);
+  // Out of order, a lone half, a duplicate (first kept) and junk rows.
+  const odd = v2.weeklyAstroDays({ entries: [
+    { date: "2027-01-01", half: "SECOND", call: "BEARISH" },
+    { date: "2026-12-31", half: "FIRST", call: "BULLISH" },
+    { date: "2026-12-31", half: "FIRST", call: "BEARISH" },
+    { date: "Dec 31", half: "FIRST", call: "BULLISH" },
+    { date: "2026-12-31", half: "THIRD", call: "BULLISH" },
+    null,
+  ] }, "2026-12-31");
+  assert.deepEqual(odd.map((d) => [d.label, d.status, d.FIRST?.call ?? null, d.SECOND?.call ?? null]), [
+    ["Thu 31-Dec", "TODAY", "BULLISH", null],
+    ["Fri 1-Jan", "UPCOMING", null, "BEARISH"],
+  ]);
+  assert.deepEqual(v2.weeklyAstroDays(null, "2026-12-02"), []);
+  assert.deepEqual(v2.weeklyAstroDays({ entries: "x" }, "2026-12-02"), []);
 });
 
 test("recordAstroLocks: rows are stored the first time they are seen; later grid edits do not move the lock", async () => {

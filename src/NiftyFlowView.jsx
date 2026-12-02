@@ -21,6 +21,7 @@ import {
 import { isSpotFrozenAt } from "./flowCalc.js";
 import { parseCalibratedPlan, isCalibratedSessions, calibratedPlanTiming } from "./planDocV2.js";
 import { PlanDocHalves, isStructuredPlan } from "./PlanDocHalves.jsx";
+import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
@@ -3805,10 +3806,14 @@ export function NiftyFlowView({ t, isDark }) {
                     {currentSession.action}
                   </div>
 
-                  <div style={{ fontSize: isMobile ? 11 : 12.5, color: t.textMuted, lineHeight: 1.6 }}>
-                    <strong style={{ color: t.text }}>Sectors Guidance:</strong><br />
-                    {currentSession.sectors}
-                  </div>
+                  {String(currentSession.sectors || "").trim() && (
+                    <div style={{ fontSize: isMobile ? 11 : 12.5, color: t.textMuted, lineHeight: 1.6 }}>
+                      <strong style={{ color: t.text }}>Sectors Guidance:</strong><br />
+                      {currentSession.sectors}
+                    </div>
+                  )}
+
+                  <WeeklyAstroGrid session={currentSession} t={t} isDark={isDark} isMobile={isMobile} />
                 </div>
               )}
             </div>

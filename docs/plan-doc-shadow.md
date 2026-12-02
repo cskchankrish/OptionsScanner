@@ -147,6 +147,11 @@ two rows verbatim into the ASTRO_BIAS column.
   it never counts in `byTrack.ASTRO`. `byAstroLock` splits ASTRO calls by lock status (`LOCKED` is the
   clean blind test). `byTrackProbability` gives MARKET and ASTRO their own calibration buckets
   (`MARKET 50-59` … `ASTRO NOT_STATED`, scored calls only), next to FINAL's `byProbability`.
+- Dashboard (2-Dec-2026): the plan card shows the whole grid as **🪐 Weekly Astro Forecast** under
+  Sectors Guidance (`src/WeeklyAstroGrid.jsx`, rows from `weeklyAstroDays`): one row per day with both
+  halves, today highlighted, past days dimmed, and each row's reasons behind "Why". Grid entries on the
+  session carry a `reason` (the cell text after the call, up to 260 characters) for this view only; the
+  lock record never stores it. Sectors Guidance is hidden when the plan has none (the calibrated format).
 
 ## Hit rule
 

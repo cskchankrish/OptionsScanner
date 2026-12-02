@@ -235,7 +235,7 @@ export function parseCalibratedPlan(text) {
   return [{
     format: PLAN_FORMAT_V2,
     isoDate,
-    astroGrid: grid.entries.length || grid.conflicts.length ? { entries: grid.entries.map(({ text, ...rest }) => rest), conflicts: grid.conflicts, writtenOn: grid.grids.map((g) => g.writtenOn).filter(Boolean) } : null,
+    astroGrid: grid.entries.length || grid.conflicts.length ? { entries: grid.entries.map(({ text, ...rest }) => ({ ...rest, reason: clip(explanationOf(text), 260) || null })), conflicts: grid.conflicts, writtenOn: grid.grids.map((g) => g.writtenOn).filter(Boolean) } : null,
     session: heading.title,
     day: heading.day,
     date: heading.date,
@@ -406,4 +406,29 @@ function hasFinalCall(h) {
  */
 export function isCalibratedSessions(sessions) {
   return Array.isArray(sessions) && sessions.length > 0 && sessions.every((s) => s && s.format === PLAN_FORMAT_V2 && Array.isArray(s.halves) && s.halves.some(hasFinalCall));
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * The Locked Astro Grid as one row per trading day for the dashboard's weekly view:
+ * [{ date, label: "Wed 2-Dec", status: "PAST" | "TODAY" | "UPCOMING", FIRST, SECOND }] in date order,
+ * where FIRST / SECOND are the grid entries (or null when the grid has no row for that half).
+ * `todayIso` is the IST date. Empty for a missing or malformed grid. Pure.
+ */
+export function weeklyAstroDays(astroGrid, todayIso) {
+  const entries = Array.isArray(astroGrid?.entries) ? astroGrid.entries : [];
+  const byDate = new Map();
+  for (const e of entries) {
+    if (!e || !/^\d{4}-\d{2}-\d{2}$/.test(String(e.date)) || (e.half !== "FIRST" && e.half !== "SECOND")) continue;
+    if (!byDate.has(e.date)) byDate.set(e.date, { FIRST: null, SECOND: null });
+    const row = byDate.get(e.date);
+    if (!row[e.half]) row[e.half] = e;
+  }
+  return [...byDate.keys()].sort().map((date) => {
+    const d = new Date(`${date}T00:00:00Z`);
+    const label = `${WEEKDAYS[d.getUTCDay()]} ${d.getUTCDate()}-${MONTHS[d.getUTCMonth()]}`;
+    const status = !todayIso ? "UPCOMING" : date < todayIso ? "PAST" : date === todayIso ? "TODAY" : "UPCOMING";
+    return { date, label, status, ...byDate.get(date) };
+  });
 }
