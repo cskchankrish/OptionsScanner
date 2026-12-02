@@ -18,8 +18,22 @@
  * Point in time: the Weekly Outlook is the snapshot stored on D (what was known then), never one
  * recomputed later with more data. A futures contract roll between D and the next session makes the
  * outcome UNMEASURABLE (prices from different contracts are not comparable).
+ *
+ * Whole-day reading, close to close (owner 2026-12-02): OI is the change in combined futures OI from
+ * the previous session's close to this close. The open→close OI change was dropped as the measure:
+ * it runs ~+2.9% on a median day because OI rebuilds intraday after an overnight reset of about −1.6%
+ * (456 sessions, Dec-2024 → Nov-2026; close to close the median is ~+0.75%). On the first session of a
+ * new futures contract (a roll) the two closes belong to different contracts: the price change is
+ * taken from spot instead, and the OI change is not comparable (the expiring month has dropped out
+ * of the combined OI), so the build-up reading is withheld that day. When either day's contract was
+ * not recorded, a close-to-close combined OI fall of ≥ 10% is read as a probable roll (23 monthly
+ * rolls Dec-2024 → Oct-2026 fell 8–35%, median ~20%; only 4 of 436 other sessions fell ≥ 10%, all on
+ * expiry days). When the previous trading session's summary is missing, the reading is withheld
+ * rather than spanning two sessions. open→close OI stays in the detail text for reference only.
  */
 import { firstLiveIndex } from "./sessionOpen.js";
+import { expiryToIso } from "./weeklyOutlook.js";
+import { getSessionKindForDate } from "./marketCalendar.js";
 
 export const CARRY_CHECK_DEFAULTS = Object.freeze({
   priceDeadbandPct: 0.08, // same day-level deadbands as the whole-day futures classifier
@@ -34,6 +48,7 @@ export const CARRY_CHECK_DEFAULTS = Object.freeze({
   windowEndMins: 660, // 11:00: best / worst window end
   majorPct: 0.35, // a "major" overnight follow-through
   confluenceMin: 3, // at least this many independent metrics on one side and none opposed
+  rollOiDropPct: 10, // contract not recorded + combined OI down ≥ this close to close → probable roll
 });
 
 /**
@@ -51,8 +66,8 @@ export const CARRY_EXIT_POLICIES = [
 ];
 
 export const CARRY_METRICS = [
-  ["DAY_QUADRANT", "Whole-day futures reading (price vs previous close, OI open→close)"],
-  ["STRONG_BUILDUP", "Build-up with a large OI rise (≥ 5%)"],
+  ["DAY_QUADRANT", "Whole-day futures reading (price and OI, close to close)"],
+  ["STRONG_BUILDUP", "Build-up with a large OI rise (≥ 5% close to close)"],
   ["DAY_DIRECTION", "Futures day direction"],
   ["CLOSE_IN_RANGE", "Close position in the day's spot range"],
   ["PCR_SHIFT", "PCR change vs the previous session (same expiry)"],
@@ -75,31 +90,103 @@ function quadrantOf(pricePct, oiPct, cfg) {
   if (pricePct > 0) return oiPct > 0 ? "LONG_BUILDUP" : "SHORT_COVERING";
   return oiPct > 0 ? "SHORT_BUILDUP" : "LONG_UNWINDING";
 }
+/**
+ * Did the futures contract change between prevDay and day (recorded expiries)? true / false, or null
+ * when either day's contract expiry was not recorded, or the two spellings can't be compared (equal
+ * text is the same contract; otherwise both must parse as "DD-Mon-YYYY" dates).
+ */
+export function contractRolled(day, prevDay) {
+  const a = prevDay?.fut?.expiry, b = day?.fut?.expiry;
+  if (!a || !b) return null;
+  if (String(a).trim().toLowerCase() === String(b).trim().toLowerCase()) return false;
+  const ia = expiryToIso(a), ib = expiryToIso(b);
+  return ia && ib ? ia !== ib : null;
+}
+
+/**
+ * The trading session before isoDate (weekends and exchange holidays skipped), or null. With
+ * weekdaysOnly, a weekend Muhurat session is skipped too (it is often not summarised).
+ */
+export function previousSessionDate(isoDate, weekdaysOnly = false) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate || ""))) return null;
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  for (let k = 0; k < 14; k++) {
+    d.setUTCDate(d.getUTCDate() - 1);
+    const iso = d.toISOString().slice(0, 10);
+    const kind = getSessionKindForDate(iso);
+    if (kind === "WEEKDAY" || (kind === "MUHURAT" && !weekdaysOnly)) return iso;
+  }
+  return null;
+}
+
+const round2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : NaN);
+const finiteNum = (v) => (typeof v === "number" ? Number.isFinite(v) : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)));
+
+/**
+ * The whole-day reading's inputs, close to close. Pure. pricePct / oiPct are rounded to 0.01 so the
+ * votes agree with the numbers shown.
+ * { pricePct, pricePts, priceBasis: "futures"|"spot (contract rolled)"|null, priceNote, oiPct, oiNote,
+ *   rolled: true|"inferred"|false|null, gap, dayOiPct }
+ */
+export function closeToCloseReading(day, prevDay, cfg = CARRY_CHECK_DEFAULTS) {
+  const pos = (v) => (Number(v) > 0 ? Number(v) : NaN);
+  const dayOiPct = finiteNum(day?.fut?.oiChangePct) ? Number(day.fut.oiChangePct) : null;
+  // The previous session, or the weekday before a Muhurat session that was not summarised.
+  const expectedAny = prevDay?.date && day?.date ? previousSessionDate(day.date) : null;
+  const expected = expectedAny ? previousSessionDate(day.date, true) : null;
+  const gap = Boolean(expectedAny && prevDay.date !== expectedAny && prevDay.date !== expected);
+  const oc = pos(day?.fut?.oiClose), op = pos(prevDay?.fut?.oiClose);
+  const rawOi = oc > 0 && op > 0 ? ((oc - op) / op) * 100 : NaN;
+  const recorded = contractRolled(day, prevDay);
+  const dropPct = Number(cfg.rollOiDropPct ?? CARRY_CHECK_DEFAULTS.rollOiDropPct);
+  const inferred = recorded === null && Number.isFinite(rawOi) && rawOi <= -dropPct;
+  const rolled = recorded === true ? true : inferred ? "inferred" : recorded;
+  let pricePct = NaN, pricePts = NaN, priceBasis = null, priceNote = null, oiPct = NaN, oiNote = null;
+  if (!prevDay) {
+    priceNote = "previous close not recorded";
+    oiNote = "previous close not recorded";
+  } else if (gap) {
+    priceNote = oiNote = `previous session (${expected}) not recorded; the last close on file is ${prevDay.date}`;
+  } else {
+    const useSpot = rolled === true || rolled === "inferred";
+    const [c, p] = useSpot ? [pos(day?.spot?.close), pos(prevDay?.spot?.close)] : [pos(day?.fut?.close), pos(prevDay?.fut?.close)];
+    if (c > 0 && p > 0) { pricePct = round2(((c - p) / p) * 100); pricePts = c - p; priceBasis = useSpot ? "spot (contract rolled)" : "futures"; }
+    else priceNote = useSpot ? "contract rolled and spot closes not recorded on both days" : "previous close not recorded";
+    if (rolled === true) oiNote = `futures contract rolled (${prevDay.fut.expiry} → ${day.fut.expiry}): OI not comparable close to close`;
+    else if (inferred) oiNote = `combined OI ${round2(rawOi)}% close to close with a contract expiry not recorded: probable roll, OI not comparable`;
+    else if (Number.isFinite(rawOi)) oiPct = round2(rawOi);
+    else oiNote = "closing OI not recorded on both days";
+  }
+  return { pricePct, pricePts, priceBasis, priceNote, oiPct, oiNote, rolled, gap, dayOiPct };
+}
+
 const QUAD_VOTE = { LONG_BUILDUP: "BULLISH", SHORT_COVERING: "BULLISH", SHORT_BUILDUP: "BEARISH", LONG_UNWINDING: "BEARISH", NEUTRAL_CHOP: "NEUTRAL" };
 const OUTLOOK_VOTE = { TREND_UP: "BULLISH", BREAK_RISK_UP: "BULLISH", TREND_DOWN: "BEARISH", BREAK_RISK_DOWN: "BEARISH" };
 
 /**
  * Metrics for session D as they stood at the close.
  * @param {{ day, prevDay, eodFinal, outlook, cfg }} args
- *   day / prevDay: swing day summaries ({ fut:{close,oiChangePct}, spot:{high,low,close}, chains:{nextWeekly:{pcr,expiry}} })
+ *   day / prevDay: swing day summaries ({ fut:{close,oiClose,oiChangePct,expiry}, spot:{high,low,close}, chains:{nextWeekly:{pcr,expiry}} })
  *   eodFinal: the scorecard's FINAL EOD event of D ({ data:{ score, groups:{A,B,C} } })
  *   outlook: the Weekly Outlook snapshot stored on D ({ regime })
  */
 export function computeCarryMetrics({ day, prevDay = null, eodFinal = null, outlook = null, cfg = CARRY_CHECK_DEFAULTS } = {}) {
   const m = {};
   const put = (id, vote, value, detail) => { m[id] = { vote, value, detail }; };
-  const fc = Number(day?.fut?.close);
-  const pc = Number(prevDay?.fut?.close);
-  const pricePct = fc > 0 && pc > 0 ? ((fc - pc) / pc) * 100 : NaN;
-  const oiPct = Number(day?.fut?.oiChangePct);
+  const cc = closeToCloseReading(day, prevDay, cfg);
+  const { pricePct, oiPct } = cc;
   const quad = quadrantOf(pricePct, oiPct, cfg);
-  put("DAY_QUADRANT", quad ? QUAD_VOTE[quad] : "NEUTRAL", quad, quad ? `futures ${r2(fc - pc)} pts (${r2(pricePct)}%), OI ${r2(oiPct)}%` : "previous close or OI change not recorded");
+  const priceText = Number.isFinite(pricePct) ? `${cc.priceBasis} ${r2(cc.pricePts)} pts (${r2(pricePct)}%)` : cc.priceNote;
+  const dayOiText = cc.dayOiPct !== null ? `; open→close ${r2(cc.dayOiPct)}%, reference only` : "";
+  const oiText = Number.isFinite(oiPct) ? `OI ${r2(oiPct)}% close to close${dayOiText}` : `${cc.oiNote}${dayOiText}`;
+  put("DAY_QUADRANT", quad ? QUAD_VOTE[quad] : "NEUTRAL", quad, cc.gap ? `${priceText}${dayOiText}` : `${priceText}, ${oiText}`);
+  m.DAY_QUADRANT.basis = { price: cc.priceBasis, oi: Number.isFinite(oiPct) ? "close to close" : null, rolled: cc.rolled, gap: cc.gap, prevDate: prevDay?.date || null, dayOiPct: cc.dayOiPct === null ? null : r2(cc.dayOiPct) };
 
   const strong = quad && Math.abs(oiPct) >= cfg.strongOiPct && (quad === "SHORT_BUILDUP" || quad === "LONG_BUILDUP");
-  put("STRONG_BUILDUP", strong ? QUAD_VOTE[quad] : "NEUTRAL", Number.isFinite(oiPct) ? r2(oiPct) : null, strong ? `${quad} with OI ${r2(oiPct)}%` : "no build-up with OI ≥ 5%");
+  put("STRONG_BUILDUP", strong ? QUAD_VOTE[quad] : "NEUTRAL", Number.isFinite(oiPct) ? r2(oiPct) : null, strong ? `${quad} with OI ${r2(oiPct)}% close to close` : Number.isFinite(oiPct) ? "no build-up with OI ≥ 5% close to close" : cc.oiNote);
 
   put("DAY_DIRECTION", Number.isFinite(pricePct) && Math.abs(pricePct) >= cfg.priceDeadbandPct ? signVote(pricePct) : "NEUTRAL",
-    Number.isFinite(pricePct) ? r2(pricePct) : null, Number.isFinite(pricePct) ? `${r2(pricePct)}% close to close` : "previous close not recorded");
+    Number.isFinite(pricePct) ? r2(pricePct) : null, Number.isFinite(pricePct) ? `${r2(pricePct)}% close to close, ${cc.priceBasis}` : cc.priceNote);
 
   const hi = Number(day?.spot?.high), lo = Number(day?.spot?.low), cl = Number(day?.spot?.close);
   const pos = hi > lo && cl > 0 ? ((cl - lo) / (hi - lo)) * 100 : NaN;
@@ -130,7 +217,7 @@ export function computeCarryMetrics({ day, prevDay = null, eodFinal = null, outl
   const pcrDown = Number.isFinite(dPcr) && dPcr <= -cfg.pcrShift;
   const pcrUp = Number.isFinite(dPcr) && dPcr >= cfg.pcrShift;
   const combo = strong && quad === "SHORT_BUILDUP" && pcrDown ? "BEARISH" : strong && quad === "LONG_BUILDUP" && pcrUp ? "BULLISH" : "NEUTRAL";
-  put("BREAKDOWN_COMBO", combo, null, combo === "NEUTRAL" ? "pattern not present" : `${quad}, OI ${r2(oiPct)}%, PCR ${r2(dPcr)}`);
+  put("BREAKDOWN_COMBO", combo, null, combo === "NEUTRAL" ? "pattern not present" : `${quad}, OI ${r2(oiPct)}% close to close, PCR ${r2(dPcr)}`);
 
   const indep = ["DAY_QUADRANT", "CLOSE_IN_RANGE", "PCR_SHIFT", "WEEKLY_OUTLOOK", "EOD_SCORE"].map((k) => m[k].vote);
   const bull = indep.filter((v) => v === "BULLISH").length, bear = indep.filter((v) => v === "BEARISH").length;

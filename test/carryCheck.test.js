@@ -1,15 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { computeCarryMetrics, measureCarryOutcome, scoreVote, buildCarryRows, summariseCarry } from "../src/carryCheck.js";
+import { computeCarryMetrics, measureCarryOutcome, scoreVote, buildCarryRows, summariseCarry, contractRolled, closeToCloseReading, previousSessionDate } from "../src/carryCheck.js";
 import { createCarryCheckHandler } from "../api/carry-check.js";
 
 // Real closing readings (swing summaries / scorecard) of 17-Nov and 18-Nov-2026.
 const D17 = {
-  date: "2026-11-17", spot: { high: 25499.05, low: 25277.3, close: 25387.4 }, fut: { close: 25390, oiChangePct: 4.19 },
+  date: "2026-11-17", spot: { high: 25499.05, low: 25277.3, close: 25387.4 }, fut: { close: 25390, oiClose: 212448, oiChangePct: 4.19, expiry: "23-Nov-2026" },
   chains: { near: { expiry: "17-Nov-2026", dte: 0, pcr: 1.03 }, nextWeekly: { expiry: "23-Nov-2026", dte: 6, pcr: 1.1 }, monthly: { expiry: "29-Dec-2026", dte: 42, pcr: 1.26 } },
 };
 const D18 = {
-  date: "2026-11-18", spot: { high: 25383.35, low: 25145.6, close: 25227.95 }, fut: { close: 25231.2, oiChangePct: 7.93 },
+  date: "2026-11-18", spot: { high: 25383.35, low: 25145.6, close: 25227.95 }, fut: { close: 25231.2, oiClose: 226648, oiChangePct: 7.93, expiry: "23-Nov-2026" },
   chains: { near: { expiry: "23-Nov-2026", dte: 5, pcr: 0.86 }, nextWeekly: { expiry: "01-Dec-2026", dte: 13, pcr: 0.79 }, monthly: { expiry: "29-Dec-2026", dte: 41, pcr: 1.23 } },
 };
 const EOD18 = { data: { score: -1, groups: { A: -2, B: 2, C: -1 } } };
@@ -18,7 +18,11 @@ test("18-Nov close: short build-up with a large OI rise, PCR falling on the same
   const m = computeCarryMetrics({ day: D18, prevDay: D17, eodFinal: EOD18, outlook: { regime: "RANGE" } });
   assert.equal(m.DAY_QUADRANT.value, "SHORT_BUILDUP");
   assert.equal(m.DAY_QUADRANT.vote, "BEARISH");
+  assert.ok(m.DAY_QUADRANT.detail.includes("OI 6.68% close to close; open→close 7.93%, reference only"), m.DAY_QUADRANT.detail);
+  assert.equal(m.DAY_QUADRANT.basis.price, "futures");
+  assert.equal(m.DAY_QUADRANT.basis.rolled, false);
   assert.equal(m.STRONG_BUILDUP.vote, "BEARISH");
+  assert.equal(m.STRONG_BUILDUP.value, 6.68, "close-to-close OI, not open→close");
   assert.equal(m.CLOSE_IN_RANGE.value, 35);
   assert.equal(m.CLOSE_IN_RANGE.vote, "BEARISH");
   assert.equal(m.PCR_SHIFT.vote, "BEARISH");
@@ -39,11 +43,134 @@ test("PCR change ignores an expiring chain and needs an expiry recorded on both 
 });
 
 test("deadbands: a small day is no vote", () => {
-  const day = { ...D18, fut: { close: 25395, oiChangePct: 0.1 } };
+  const day = { ...D18, fut: { close: 25395, oiClose: 212448 * 1.001, oiChangePct: 0.1, expiry: "23-Nov-2026" } };
   const m = computeCarryMetrics({ day, prevDay: D17 });
   assert.equal(m.DAY_QUADRANT.value, "NEUTRAL_CHOP");
   assert.equal(m.DAY_DIRECTION.vote, "NEUTRAL");
   assert.equal(m.STRONG_BUILDUP.vote, "NEUTRAL");
+});
+
+test("OI is close to close: a large open→close rise with flat closing OI is no build-up (20-Nov-2026)", () => {
+  const prev = { date: "2026-11-19", fut: { close: 25533, oiClose: 251624, oiChangePct: 18.24, expiry: "23-Nov-2026" } };
+  const day = { date: "2026-11-20", fut: { close: 25775.3, oiClose: 251635, oiChangePct: 18.26, expiry: "23-Nov-2026" } };
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_QUADRANT.value, "NEUTRAL_CHOP");
+  assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+  assert.equal(m.STRONG_BUILDUP.vote, "NEUTRAL");
+  assert.equal(m.DAY_DIRECTION.vote, "BULLISH");
+  assert.ok(m.DAY_QUADRANT.detail.includes("OI 0% close to close; open→close 18.26%, reference only"), m.DAY_QUADRANT.detail);
+});
+
+test("1-Dec-2026 reads +1.45% close to close, not the +3.58% open→close", () => {
+  const prev = { date: "2026-11-30", fut: { close: 26114.98, oiClose: 208726, oiChangePct: 2.45, expiry: "29-Dec-2026" } };
+  const day = { date: "2026-12-01", fut: { close: 26093.85, oiClose: 211756, oiChangePct: 3.58, expiry: "29-Dec-2026" } };
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_QUADRANT.value, "SHORT_BUILDUP");
+  assert.equal(m.STRONG_BUILDUP.value, 1.45);
+  assert.equal(m.DAY_QUADRANT.basis.dayOiPct, 3.58);
+});
+
+test("roll day: price from spot, OI withheld (25-Nov-2026, 23-Nov → 29-Dec contract)", () => {
+  const prev = { date: "2026-11-23", spot: { close: 25349.65 }, fut: { close: 25367.18, oiClose: 252934, oiChangePct: 14.26, expiry: "23-Nov-2026" } };
+  const day = { date: "2026-11-25", spot: { high: 25850, low: 25500, close: 25819.25 }, fut: { close: 25938.85, oiClose: 200076, oiChangePct: 2.55, expiry: "29-Dec-2026" } };
+  assert.equal(contractRolled(day, prev), true);
+  const cc = closeToCloseReading(day, prev);
+  assert.equal(cc.priceBasis, "spot (contract rolled)");
+  assert.equal(cc.pricePct, 1.85, "spot +1.85%, not the futures +2.25% across contracts");
+  assert.ok(Number.isNaN(cc.oiPct), "combined OI lost the expiring month: −21% is not real unwinding");
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_QUADRANT.value, null);
+  assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+  assert.equal(m.DAY_QUADRANT.detail, "spot (contract rolled) 469.6 pts (1.85%), futures contract rolled (23-Nov-2026 → 29-Dec-2026): OI not comparable close to close; open→close 2.55%, reference only");
+  assert.equal(m.STRONG_BUILDUP.vote, "NEUTRAL");
+  assert.equal(m.STRONG_BUILDUP.value, null);
+  assert.equal(m.DAY_DIRECTION.vote, "BULLISH");
+  assert.equal(m.DAY_DIRECTION.detail, "1.85% close to close, spot (contract rolled)");
+  assert.equal(m.BREAKDOWN_COMBO.vote, "NEUTRAL");
+});
+
+test("roll day without spot closes: no price reading rather than a cross-contract one", () => {
+  const prev = { date: "2026-11-23", fut: { close: 25367.18, oiClose: 252934, expiry: "23-Nov-2026" } };
+  const day = { date: "2026-11-25", fut: { close: 25938.85, oiClose: 200076, expiry: "29-Dec-2026" } };
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_DIRECTION.vote, "NEUTRAL");
+  assert.equal(m.DAY_DIRECTION.value, null);
+  assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+});
+
+test("contract not recorded on the roll day: a ≥ 10% combined OI fall is read as a probable roll", () => {
+  const prev = { date: "2026-11-23", spot: { close: 25349.65 }, fut: { close: 25367.18, oiClose: 252934, expiry: "23-Nov-2026" } };
+  const day = { date: "2026-11-25", spot: { close: 25819.25 }, fut: { close: 25938.85, oiClose: 200076, expiry: null } };
+  for (const [d, p] of [[day, prev], [{ ...day, fut: { ...day.fut, expiry: "29-Dec-2026" } }, { ...prev, fut: { ...prev.fut, expiry: undefined } }]]) {
+    const cc = closeToCloseReading(d, p);
+    assert.equal(cc.rolled, "inferred");
+    assert.equal(cc.priceBasis, "spot (contract rolled)");
+    assert.equal(cc.pricePct, 1.85);
+    assert.ok(Number.isNaN(cc.oiPct));
+    const m = computeCarryMetrics({ day: d, prevDay: p });
+    assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+    assert.match(m.DAY_QUADRANT.detail, /combined OI -20\.9% close to close with a contract expiry not recorded: probable roll/);
+    assert.equal(m.STRONG_BUILDUP.vote, "NEUTRAL");
+  }
+  // an ordinary fall under the threshold with no contract recorded stays a reading
+  const small = closeToCloseReading({ ...day, fut: { ...day.fut, oiClose: 252934 * 0.95 } }, prev);
+  assert.equal(small.rolled, null);
+  assert.equal(small.oiPct, -5);
+  assert.equal(small.priceBasis, "futures");
+});
+
+test("expiry spellings: the same contract written differently is not a roll", () => {
+  const prev = { date: "2026-11-30", fut: { close: 26114.98, oiClose: 208726, expiry: "29-Dec-2026" } };
+  const day = { date: "2026-12-01", fut: { close: 26093.85, oiClose: 211756, expiry: " 29-DEC-2026" } };
+  assert.equal(contractRolled(day, prev), false);
+  assert.equal(contractRolled({ ...day, fut: { ...day.fut, expiry: "26-Jan-2027" } }, prev), true);
+  assert.equal(contractRolled({ ...day, fut: { ...day.fut, expiry: "Dec 29 2026" } }, prev), null, "an unreadable spelling is unknown, not a roll");
+});
+
+test("a Muhurat session with no summary is not a gap; a missing weekday still is", () => {
+  const mon = { date: "2026-11-09", fut: { close: 101, oiClose: 102 } };
+  const fri = { date: "2026-11-06", fut: { close: 100, oiClose: 100 } };
+  assert.equal(closeToCloseReading(mon, fri).gap, false, "Sunday 8-Nov Muhurat not summarised");
+  assert.equal(closeToCloseReading(mon, { ...fri, date: "2026-11-08" }).gap, false);
+  assert.equal(closeToCloseReading(mon, { ...fri, date: "2026-11-05" }).gap, true);
+});
+
+test("a missing previous session is not bridged: the reading is withheld, not spread over two sessions", () => {
+  const prev = { date: "2026-11-26", fut: { close: 26026.43, oiClose: 209949, expiry: "29-Dec-2026" } };
+  const day = { date: "2026-11-30", fut: { close: 26114.98, oiClose: 208726, oiChangePct: 2.45, expiry: "29-Dec-2026" } }; // 27-Nov missing
+  assert.equal(previousSessionDate("2026-11-30"), "2026-11-27");
+  assert.equal(previousSessionDate("2026-11-25"), "2026-11-23", "24-Nov-2026 is an exchange holiday");
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+  assert.equal(m.DAY_QUADRANT.value, null);
+  assert.equal(m.DAY_QUADRANT.detail, "previous session (2026-11-27) not recorded; the last close on file is 2026-11-26; open→close 2.45%, reference only");
+  assert.equal(m.DAY_QUADRANT.basis.gap, true);
+  assert.equal(m.DAY_DIRECTION.vote, "NEUTRAL");
+  assert.equal(m.STRONG_BUILDUP.vote, "NEUTRAL");
+});
+
+test("votes agree with the rounded numbers shown; junk open→close values are ignored", () => {
+  const prev = { date: "2026-11-30", fut: { close: 100, oiClose: 100000 } };
+  const m = computeCarryMetrics({ day: { date: "2026-12-01", fut: { close: 101, oiClose: 104999.9, oiChangePct: true } }, prevDay: prev });
+  assert.equal(m.STRONG_BUILDUP.value, 5);
+  assert.equal(m.STRONG_BUILDUP.vote, "BULLISH", "shown as 5% → counts as ≥ 5%");
+  assert.equal(m.DAY_QUADRANT.basis.dayOiPct, null);
+  assert.doesNotMatch(m.DAY_QUADRANT.detail, /open→close/);
+});
+
+test("missing closing OI or contract: no OI vote; unknown contract is treated as the same one", () => {
+  const prev = { date: "2026-11-12", fut: { close: 25318.7, oiChangePct: 7.64 } };
+  const day = { date: "2026-11-13", fut: { close: 25169, oiClose: 211489, oiChangePct: -0.34 } };
+  assert.equal(contractRolled(day, prev), null);
+  const m = computeCarryMetrics({ day, prevDay: prev });
+  assert.equal(m.DAY_QUADRANT.value, null);
+  assert.equal(m.DAY_QUADRANT.vote, "NEUTRAL");
+  assert.ok(m.DAY_QUADRANT.detail.endsWith("closing OI not recorded on both days; open→close -0.34%, reference only"), m.DAY_QUADRANT.detail);
+  assert.equal(m.DAY_DIRECTION.vote, "BEARISH", "same contract assumed: futures close to close");
+  const noOiField = computeCarryMetrics({ day: { ...day, fut: { close: 25169, oiClose: 211489 } }, prevDay: { ...prev, fut: { close: 25318.7, oiClose: 215311 } } });
+  assert.equal(noOiField.DAY_QUADRANT.value, "LONG_UNWINDING");
+  assert.doesNotMatch(noOiField.DAY_QUADRANT.detail, /open→close/);
+  assert.equal(noOiField.DAY_QUADRANT.basis.dayOiPct, null);
 });
 
 // Minute series helpers: f = futures, v = cumulative futures volume.
