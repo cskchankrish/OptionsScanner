@@ -2676,6 +2676,36 @@ export function calculateEODDecision({
   };
 }
 
+/**
+ * Open an NSE browser-like session: load the option-chain page and collect its
+ * cookies. Uses Headers.getSetCookie() so each Set-Cookie stays whole; joining
+ * them with commas and splitting on "," broke on the commas inside Expires
+ * dates and sent junk cookie fragments to NSE.
+ */
+export function parseSetCookies(res) {
+  let list = [];
+  if (typeof res.headers.getSetCookie === "function") list = res.headers.getSetCookie();
+  if (!list.length) {
+    const raw = res.headers.get("set-cookie") || "";
+    // Split only on commas that start a new "name=" pair, not those inside Expires dates.
+    list = raw ? raw.split(/,(?=\s*[^;,=\s]+=)/) : [];
+  }
+  const pairs = list
+    .map(c => c.split(";")[0].trim())
+    .filter(p => /^[^=\s]+=/.test(p));
+  return { cookieHeader: pairs.join("; "), cookieNames: pairs.map(p => p.split("=")[0]) };
+}
+
+async function openNseSession(headers, signal) {
+  const warmup = await fetch("https://www.nseindia.com/option-chain", {
+    headers,
+    signal,
+  });
+  const { cookieHeader, cookieNames } = parseSetCookies(warmup);
+  if (!warmup.ok) console.warn(`NSE warmup returned ${warmup.status}; cookies: ${cookieNames.join(",") || "none"}`);
+  return { cookieHeader, cookieNames, warmupStatus: warmup.status };
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -3113,20 +3143,8 @@ async function refreshLiveSnapshotCore({
     };
 
     // 1. Session warmup with 6.5s timeout (resilient against busy closing NSE traffic)
-    const warmup = await fetch("https://www.nseindia.com/option-chain", {
-      headers,
-      signal: fetchSignal(6500),
-    });
-    const rawCookies = warmup.headers.get("set-cookie") || "";
-    const cookieHeader = rawCookies
-      .split(",")
-      .map(c => c.split(";")[0])
-      .join("; ");
-
-    const sessionHeaders = {
-      ...headers,
-      Cookie: cookieHeader,
-    };
+    let session = await openNseSession(headers, fetchSignal(6500));
+    let sessionHeaders = { ...headers, Cookie: session.cookieHeader };
 
     // 2. Fetch contract info to identify current expiry with 6.5s timeout
     let expiryDates = lastKnownExpiryDates;
@@ -3188,12 +3206,27 @@ async function refreshLiveSnapshotCore({
     }
 
     const settledResults = await Promise.allSettled(fetchPromises);
-    const v3Settled = settledResults[0];
+    let v3Settled = settledResults[0];
+
+    // NSE (Akamai) answers 401/403 when the session cookies are missing, stale or
+    // rejected. Open a fresh session once and retry the chain on short timeouts,
+    // keeping inside the 15 s function budget.
+    if (v3Settled.status === "fulfilled" && (v3Settled.value.status === 401 || v3Settled.value.status === 403)) {
+      console.warn(`v3 option chain ${v3Settled.value.status}; reopening NSE session and retrying once`);
+      try {
+        session = await openNseSession(headers, fetchSignal(3500));
+        sessionHeaders = { ...headers, Cookie: session.cookieHeader };
+        const retry = await fetch(v3Url, { headers: sessionHeaders, signal: fetchSignal(3500) });
+        v3Settled = { status: "fulfilled", value: retry };
+      } catch (e) {
+        console.warn("v3 retry after fresh session failed:", e.message);
+      }
+    }
     const futSettled = settledResults[1];
     const nextSettled = shouldFetchSecondaryChain ? settledResults[2] : null;
 
     if (v3Settled.status !== "fulfilled" || !v3Settled.value.ok) {
-      throw new Error(`v3 option chain failed: status ${v3Settled.status === "fulfilled" ? v3Settled.value.status : v3Settled.reason?.message}`);
+      throw new Error(`v3 option chain failed: status ${v3Settled.status === "fulfilled" ? v3Settled.value.status : v3Settled.reason?.message} (warmup ${session.warmupStatus}, cookies [${session.cookieNames.join(",") || "none"}])`);
     }
     const v3Data = await v3Settled.value.json();
 
