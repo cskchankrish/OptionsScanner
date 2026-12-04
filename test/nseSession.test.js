@@ -50,7 +50,7 @@ function fakeFetch(state) {
   return async (url, opts = {}) => {
     const u = String(url);
     const json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
-    if (u === "https://www.nseindia.com/option-chain") { state.warmups++; return warmupResponse(); }
+    if (u === "https://www.nseindia.in/option-chain") { state.warmups++; return warmupResponse(); }
     if (u.includes("option-chain-contract-info")) return json({ expiryDates: ["17-Nov-2026", "24-Nov-2026", "29-Dec-2026"] });
     if (u.includes("option-chain-v3")) {
       state.v3Cookies.push(opts.headers?.Cookie);

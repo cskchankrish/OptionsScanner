@@ -60,9 +60,9 @@ globalThis.fetch = async (url, init = {}) => {
     try { telegramTexts.push(JSON.parse(init.body).text); } catch (e) { telegramTexts.push(""); }
     return telegramOk ? json({ ok: true }) : json({ ok: false }, 500);
   }
-  if (u.startsWith("https://www.nseindia.com/")) {
+  if (u.startsWith("https://www.nseindia.in/")) {
     nseCalls++;
-    if (u === "https://www.nseindia.com/option-chain") return new Response("ok", { headers: { "set-cookie": "a=b; Path=/" } });
+    if (u === "https://www.nseindia.in/option-chain") return new Response("ok", { headers: { "set-cookie": "a=b; Path=/" } });
     if (u.includes("contract-info")) return json({ expiryDates: ["17-Nov-2026", "24-Nov-2026", "01-Dec-2026"] });
     if (u.includes("option-chain-v3")) {
       const data = [];

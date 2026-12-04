@@ -47,7 +47,7 @@ function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [] } = {
       }
       return json({ result: null }); // every GET / command: empty
     }
-    if (u === "https://www.nseindia.com/option-chain") return new Response("ok", { status: 200, headers: { "set-cookie": "nsit=abc; Path=/" } });
+    if (u === "https://www.nseindia.in/option-chain") return new Response("ok", { status: 200, headers: { "set-cookie": "nsit=abc; Path=/" } });
     if (u.includes("option-chain-contract-info")) return json({ expiryDates: ["17-Nov-2026", "24-Nov-2026", "01-Dec-2026", "29-Dec-2026"] });
     if (u.includes("option-chain-v3")) {
       if (nseFails) return json({}, 403);

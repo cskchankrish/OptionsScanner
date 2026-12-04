@@ -2696,14 +2696,28 @@ export function parseSetCookies(res) {
   return { cookieHeader: pairs.join("; "), cookieNames: pairs.map(p => p.split("=")[0]) };
 }
 
+// NSE moved www.nseindia.com → www.nseindia.in (301) on 4-Dec-2026. API calls to the old host are
+// refused (403 / connection reset): the session cookies now belong to the new host. The warmup follows
+// redirects and every later call uses the origin it landed on, so a further move is followed
+// automatically; NSE_ORIGIN is only the starting point.
+export const NSE_ORIGIN = "https://www.nseindia.in";
+/** Origin of the page the warmup actually landed on (after redirects), else NSE_ORIGIN. */
+export function nseOriginFrom(res) {
+  try {
+    const o = new URL(res?.url || "").origin;
+    return /^https:\/\/([a-z0-9-]+\.)*nseindia\.(in|com)$/i.test(o) ? o : NSE_ORIGIN;
+  } catch { return NSE_ORIGIN; }
+}
+
 async function openNseSession(headers, signal) {
-  const warmup = await fetch("https://www.nseindia.com/option-chain", {
+  const warmup = await fetch(`${NSE_ORIGIN}/option-chain`, {
     headers,
     signal,
   });
   const { cookieHeader, cookieNames } = parseSetCookies(warmup);
+  const origin = nseOriginFrom(warmup);
   if (!warmup.ok) console.warn(`NSE warmup returned ${warmup.status}; cookies: ${cookieNames.join(",") || "none"}`);
-  return { cookieHeader, cookieNames, warmupStatus: warmup.status };
+  return { cookieHeader, cookieNames, warmupStatus: warmup.status, origin };
 }
 
 export default async function handler(req, res) {
@@ -3056,7 +3070,7 @@ async function captureSwingSummary(ctx, opts = {}) {
       fetchChain: async (expiry, timeoutMs) => {
         const left = deadlineMs !== null ? deadlineMs - Date.now() - 300 : timeoutMs;
         if (left < 200) throw new Error("no time left in this refresh");
-        const url = `https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(expiry)}`;
+        const url = `${ctx.nseOrigin || NSE_ORIGIN}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(expiry)}`;
         const r = await fetch(url, { headers: ctx.sessionHeaders, signal: AbortSignal.timeout(Math.min(timeoutMs, left)) });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const j = await r.json();
@@ -3068,7 +3082,7 @@ async function captureSwingSummary(ctx, opts = {}) {
         const reserve = Number(process.env.SWING_QUOTE_WRITE_RESERVE_MS) > 0 ? Number(process.env.SWING_QUOTE_WRITE_RESERVE_MS) : 1500;
         const left = deadlineMs !== null ? deadlineMs - Date.now() - 300 - reserve : timeoutMs;
         if (left < 300) throw new Error("not enough time left in this refresh");
-        const r = await fetch("https://www.nseindia.com/api/allIndices", { headers: ctx.sessionHeaders, signal: AbortSignal.timeout(Math.min(timeoutMs, left)) });
+        const r = await fetch(`${ctx.nseOrigin || NSE_ORIGIN}/api/allIndices`, { headers: ctx.sessionHeaders, signal: AbortSignal.timeout(Math.min(timeoutMs, left)) });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       },
@@ -3131,6 +3145,7 @@ async function refreshLiveSnapshotCore({
   let payload = null;
   let targetExpiry = null;
   let nearExpiry = null;
+  let nseOrigin = NSE_ORIGIN;
   try {
     // Preload history from Redis if memory is empty
     await syncRedisHistory(today);
@@ -3139,17 +3154,18 @@ async function refreshLiveSnapshotCore({
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
       "Accept-Language": "en-US,en;q=0.9",
       "Accept": "*/*",
-      "Referer": "https://www.nseindia.com/option-chain",
+      "Referer": `${NSE_ORIGIN}/option-chain`,
     };
 
     // 1. Session warmup with 6.5s timeout (resilient against busy closing NSE traffic)
     let session = await openNseSession(headers, fetchSignal(6500));
-    let sessionHeaders = { ...headers, Cookie: session.cookieHeader };
+    nseOrigin = session.origin;
+    let sessionHeaders = { ...headers, Referer: `${nseOrigin}/option-chain`, Cookie: session.cookieHeader };
 
     // 2. Fetch contract info to identify current expiry with 6.5s timeout
     let expiryDates = lastKnownExpiryDates;
     try {
-      const contractRes = await fetch("https://www.nseindia.com/api/option-chain-contract-info?symbol=NIFTY", {
+      const contractRes = await fetch(`${nseOrigin}/api/option-chain-contract-info?symbol=NIFTY`, {
         headers: sessionHeaders,
         signal: fetchSignal(6500),
       });
@@ -3191,8 +3207,8 @@ async function refreshLiveSnapshotCore({
     }
 
     // 3. Fetch v3 option chain AND Nifty Futures concurrently via Promise.allSettled
-    const v3Url = `https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(targetExpiry)}`;
-    const futUrl = "https://www.nseindia.com/api/liveEquity-derivatives?index=nse50_fut";
+    const v3Url = `${nseOrigin}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(targetExpiry)}`;
+    const futUrl = `${nseOrigin}/api/liveEquity-derivatives?index=nse50_fut`;
 
     const fetchPromises = [
       fetch(v3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }),
@@ -3201,7 +3217,7 @@ async function refreshLiveSnapshotCore({
 
     const shouldFetchSecondaryChain = isAfternoonRollover && targetExpiry === nearExpiry && nextExpiry;
     if (shouldFetchSecondaryChain) {
-      const nextV3Url = `https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(nextExpiry)}`;
+      const nextV3Url = `${nseOrigin}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(nextExpiry)}`;
       fetchPromises.push(fetch(nextV3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }));
     }
 
@@ -3215,7 +3231,7 @@ async function refreshLiveSnapshotCore({
       console.warn(`v3 option chain ${v3Settled.value.status}; reopening NSE session and retrying once`);
       try {
         session = await openNseSession(headers, fetchSignal(3500));
-        sessionHeaders = { ...headers, Cookie: session.cookieHeader };
+        sessionHeaders = { ...headers, Referer: `${session.origin}/option-chain`, Cookie: session.cookieHeader };
         const retry = await fetch(v3Url, { headers: sessionHeaders, signal: fetchSignal(3500) });
         v3Settled = { status: "fulfilled", value: retry };
       } catch (e) {
@@ -3889,6 +3905,7 @@ async function refreshLiveSnapshotCore({
         date: getISTIsoDateStr(),
         sessionInfo,
         sessionHeaders,
+        nseOrigin,
         targetExpiry,
         nearExpiry,
         nextExpiry,

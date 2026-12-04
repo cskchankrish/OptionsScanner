@@ -775,7 +775,7 @@ function makeRefreshFetch() {
       return json({ result: null });
     }
     nseUrls.push(u);
-    if (u === "https://www.nseindia.com/option-chain") return new Response("ok", { status: 200, headers: { "set-cookie": "nsit=abc; Path=/" } });
+    if (u === "https://www.nseindia.in/option-chain") return new Response("ok", { status: 200, headers: { "set-cookie": "nsit=abc; Path=/" } });
     if (u.includes("option-chain-contract-info")) return json({ expiryDates: ["17-Nov-2026", "24-Nov-2026", "01-Dec-2026", "29-Dec-2026"] });
     if (u.includes("option-chain-v3")) {
       const data = pricedChain(25000);
