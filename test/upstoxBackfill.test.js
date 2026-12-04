@@ -193,7 +193,15 @@ test("ingest stores the ticks in their own key and makes no NSE call", async () 
 
 test("live refresh merges the backfill at the lowest priority: a real tick for the same minute wins", async () => {
   const conv = convertUpstoxBackfill(flatBackfill(), { nowMs: NOW });
-  const { ticks } = mod.computeBackfillTicks(conv.minutes, { mode: "day" });
+  // Build the ticks on the fixture clock (4-Dec-2026), not the real one: date-dependent branches
+  // (session kind, frozen spot) otherwise differ on weekends.
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  let ticks;
+  try {
+    ({ ticks } = mod.computeBackfillTicks(conv.minutes, { mode: "day" }));
+  } finally {
+    mock.timers.reset();
+  }
   const liveTick = { ...ticks.find((t) => t.minutes === 600), backfilled: undefined, isLiveTick: true, putWriting: 123, spot: 25000 };
   delete liveTick.backfilled;
   const redis = {

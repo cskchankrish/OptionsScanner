@@ -18,6 +18,7 @@ const hhmmOf = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m
 import { keys as scKeys, isSessionDayDoc } from "./scorecard.js";
 import { computeWeeklyOutlook, computeOutlookSeries, getOutlookConfig, expiryToIso } from "./weeklyOutlook.js";
 import { getSetupConfig } from "./outlookSetups.js";
+import { loadOfficialRecords, overlayOfficialOnDay } from "./officialOi.js";
 
 export const SWING_SUMMARY_VERSION = 1;
 export const SWING_CAPTURE_END_MINS = 940; // 15:40 IST, last F&O minute until 4-Dec-2026 (15:45 from 7-Dec: weekdayClock)
@@ -584,6 +585,10 @@ export async function loadSwingHistory({ mget, dates = [], includeOutlooks = fal
       }
     });
   }
+  // Official end-of-day OI (NSE bhavcopy, pushed by the VM after ~18:00 IST) replaces the live
+  // session-end OI where it exists; the live value stays as fut.oiCloseLive (src/officialOi.js).
+  const official = await loadOfficialRecords(mget, [...byDate.keys()]);
+  for (const rec of official) byDate.set(rec.date, overlayOfficialOnDay(byDate.get(rec.date), rec));
   const outlooks = [];
   if (includeOutlooks) {
     ds.forEach((d, i) => {

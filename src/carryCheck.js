@@ -34,6 +34,7 @@
 import { firstLiveIndex } from "./sessionOpen.js";
 import { expiryToIso } from "./weeklyOutlook.js";
 import { getSessionKindForDate } from "./marketCalendar.js";
+import { oiPairLikeForLike } from "./officialOi.js";
 
 export const CARRY_CHECK_DEFAULTS = Object.freeze({
   priceDeadbandPct: 0.08, // same day-level deadbands as the whole-day futures classifier
@@ -135,7 +136,9 @@ export function closeToCloseReading(day, prevDay, cfg = CARRY_CHECK_DEFAULTS) {
   const expectedAny = prevDay?.date && day?.date ? previousSessionDate(day.date) : null;
   const expected = expectedAny ? previousSessionDate(day.date, true) : null;
   const gap = Boolean(expectedAny && prevDay.date !== expectedAny && prevDay.date !== expected);
-  const oc = pos(day?.fut?.oiClose), op = pos(prevDay?.fut?.oiClose);
+  // Like for like: official OI on both closes, else live on both (src/officialOi.js).
+  const oiPair = oiPairLikeForLike(prevDay, day);
+  const oc = pos(oiPair.to), op = pos(oiPair.from);
   const rawOi = oc > 0 && op > 0 ? ((oc - op) / op) * 100 : NaN;
   const recorded = contractRolled(day, prevDay);
   const dropPct = Number(cfg.rollOiDropPct ?? CARRY_CHECK_DEFAULTS.rollOiDropPct);
@@ -157,7 +160,7 @@ export function closeToCloseReading(day, prevDay, cfg = CARRY_CHECK_DEFAULTS) {
     else if (Number.isFinite(rawOi)) oiPct = round2(rawOi);
     else oiNote = "closing OI not recorded on both days";
   }
-  return { pricePct, pricePts, priceBasis, priceNote, oiPct, oiNote, rolled, gap, dayOiPct };
+  return { pricePct, pricePts, priceBasis, priceNote, oiPct, oiNote, rolled, gap, dayOiPct, oiSource: oiPair.source };
 }
 
 const QUAD_VOTE = { LONG_BUILDUP: "BULLISH", SHORT_COVERING: "BULLISH", SHORT_BUILDUP: "BEARISH", LONG_UNWINDING: "BEARISH", NEUTRAL_CHOP: "NEUTRAL" };

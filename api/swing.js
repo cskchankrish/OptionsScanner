@@ -14,6 +14,7 @@ import { istOf, keys as scKeys } from "../src/scorecard.js";
 import { profileFromSeries } from "../src/volumeProfile.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
 import { evaluateSetupOutcome, tallySetups, getSetupConfig } from "../src/outlookSetups.js";
+import { OFFICIAL_KEYS } from "../src/officialOi.js";
 
 export const SWING_API_DEFAULT_DAYS = 30;
 export const SWING_API_MAX_DAYS = 120;
@@ -40,7 +41,7 @@ export function compactDay(d) {
     partial: Boolean(d.partial),
     coveragePct: d.coveragePct ?? null,
     spot: d.spot || null,
-    fut: d.fut ? { open: d.fut.open, high: d.fut.high, low: d.fut.low, close: d.fut.close, oiClose: d.fut.oiClose, oiChangePct: d.fut.oiChangePct, expiry: d.fut.expiry ?? null } : null,
+    fut: d.fut ? { open: d.fut.open, high: d.fut.high, low: d.fut.low, close: d.fut.close, oiClose: d.fut.oiClose, oiChangePct: d.fut.oiChangePct, expiry: d.fut.expiry ?? null, oiSource: d.fut.oiSource || "LIVE", oiCloseLive: d.fut.oiCloseLive ?? null } : null,
     chains: { near: compactChain(d.chains?.near), nextWeekly: compactChain(d.chains?.nextWeekly), monthly: compactChain(d.chains?.monthly), setup: compactChain(d.chains?.setup) },
     notes: Array.isArray(d.notes) ? d.notes : [],
   };
@@ -70,6 +71,16 @@ export function createSwingHandler(overrides = {}) {
     const needDefaults = !overrides.mget || !overrides.now;
     const deps = { ...(needDefaults ? await defaultDeps() : {}), ...overrides };
     const env = typeof deps.env === "function" ? deps.env() : process.env;
+    // ?official=1 → only the official end-of-day verdict (NSE bhavcopy, src/officialOi.js): one read.
+    if (String(req.query?.official || "") === "1") {
+      let official = null;
+      try {
+        official = ((await deps.mget([OFFICIAL_KEYS.verdict])) || [])[0] || null;
+      } catch (e) {
+        return res.status(200).json({ ok: false, official: null, error: "store unavailable" });
+      }
+      return res.status(200).json({ ok: true, official });
+    }
     const swingCfg = getSwingConfig(env);
     const n = clampDays(req.query?.days);
     const emptyTally = tallyOutcomes([]);

@@ -48,6 +48,11 @@ import { istParts } from "../src/marketCalendar.js";
 import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { scStoreFromCommand, buildPlanEvents, recordEvent as scRecordEvent } from "../src/scorecard.js";
 import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
+import { ingestOfficialEod } from "../src/officialOi.js";
+import { loadSwingHistory } from "../src/swingSummary.js";
+
+/** Official end-of-day records are kept ~400 days (small: one key per session). */
+const OFFICIAL_TTL_SEC = 400 * 86400;
 
 // Plan-document shadow (measurement only; docs/plan-doc-shadow.md). Hard caps so it can never push
 // a poll past Vercel's 15 s maxDuration: the pre-open step runs only on MARKET_CLOSED polls; the
@@ -185,6 +190,22 @@ function defaultDeps() {
     recordScorecardEvent: scRecordEvent,
     convertBundle: convertUpstoxBundle,
     ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
+    // Official end-of-day futures data (NSE bhavcopy) pushed by the VM after ~18:00 IST.
+    ingestOfficial: (raw, { nowMs }) => {
+      const store = scStoreFromCommand(redisRestCommand);
+      return ingestOfficialEod(raw, {
+        nowMs,
+        todayIso: istParts(nowMs).date,
+        set: async (k, v) => {
+          if (!(await redisRestSet(k, v, OFFICIAL_TTL_SEC))) throw new Error("Redis SET failed");
+        },
+        mget: (ks) => store.mget(ks),
+        setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
+        del: (k) => redisRestCommand(["DEL", k]),
+        sendText: sendTelegramText,
+        loadDays: async (dates) => (await loadSwingHistory({ mget: (ks) => store.mget(ks), dates })).days,
+      });
+    },
   };
 }
 
@@ -249,6 +270,24 @@ export function createPollHandler(overrides = {}) {
         out = { ok: false, status: "BACKFILL_FAILED", error: String(e?.message || e).slice(0, 300) };
       }
       const code = out.ok ? 200 : out.status === "BACKFILL_REJECTED" ? 422 : 502;
+      return res.status(code).json({ ...out, source: authSource });
+    }
+
+    // VM official end-of-day push (live/official_eod.py): NSE's F&O bhavcopy rows for the NIFTY
+    // futures, published ~18:00 IST. Display/verdict data only — accepted any time, header secret only.
+    const officialRaw = secretAuth.ok && parsedBody && parsedBody.officialEod && typeof parsedBody.officialEod === "object"
+      ? parsedBody.officialEod : null;
+    if (officialRaw) {
+      if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
+        return res.status(401).json({ ok: false, error: "an official push must send the secret in the x-webhook-secret header" });
+      }
+      let out;
+      try {
+        out = await deps.ingestOfficial(officialRaw, { nowMs: deps.now() });
+      } catch (e) {
+        out = { ok: false, status: "OFFICIAL_FAILED", error: String(e?.message || e).slice(0, 300) };
+      }
+      const code = out.ok ? 200 : out.status === "OFFICIAL_REJECTED" ? 422 : 502;
       return res.status(code).json({ ...out, source: authSource });
     }
 

@@ -13,6 +13,7 @@ import { PRICE_DEADBAND_PCT, OI_DEADBAND_PCT } from "./smartMoneyFusion.js";
 import { combineProfiles } from "./volumeProfile.js";
 import { getSessionKindForDate, DEFAULT_MARKET_HOLIDAYS } from "./marketCalendar.js";
 import { computeSetups, getSetupConfig } from "./outlookSetups.js";
+import { oiPairLikeForLike } from "./officialOi.js";
 
 // v2 (2026-11-21): days to expiry counted in trading sessions, volatility compares like with like,
 // ladder steps always ordered, volume reference kept, shadow option setups.
@@ -299,7 +300,9 @@ function futuresGroup(ds, cfg) {
   const pricePct = rolled && spotOk
     ? ((Number(b.spot.close) - Number(a.spot.close)) / Number(a.spot.close)) * 100
     : ((Number(b.fut.close) - Number(a.fut.close)) / Number(a.fut.close)) * 100;
-  const oiPct = ((Number(b.fut.oiClose) - Number(a.fut.oiClose)) / Number(a.fut.oiClose)) * 100;
+  // Like for like: official (bhavcopy) OI at both ends, else the live OI at both ends.
+  const oi = oiPairLikeForLike(a, b);
+  const oiPct = oi.from > 0 && oi.to > 0 ? ((oi.to - oi.from) / oi.from) * 100 : ((Number(b.fut.oiClose) - Number(a.fut.oiClose)) / Number(a.fut.oiClose)) * 100;
   let quadrant = "NEUTRAL";
   let score = 0;
   if (Math.abs(pricePct) < cfg.futPriceDeadbandPct || Math.abs(oiPct) < cfg.futOiDeadbandPct) { quadrant = "NEUTRAL"; score = 0; }
@@ -308,13 +311,14 @@ function futuresGroup(ds, cfg) {
   else if (pricePct > 0 && oiPct < 0) { quadrant = "SHORT_COVERING"; score = 1; }
   else { quadrant = "LONG_UNWINDING"; score = -1; }
   const label = { NEUTRAL: "no clear build-up (inside the deadbands)", LONG_BUILDUP: "long build-up", SHORT_BUILDUP: "short build-up", SHORT_COVERING: "short covering", LONG_UNWINDING: "long unwinding" }[quadrant];
+  if (oi.source === "LIVE_LIKE_FOR_LIKE") g.reasons.push(`Open interest compared on the live closing figures at both ends: the ${b.fut.oiSource === "NSE_BHAVCOPY" ? a.date : b.date} close has no official (NSE bhavcopy) figure yet, so the change is provisional.`);
   g.reasons.push(`From the ${a.date} close to the ${b.date} close (${plural(win.length, "session")} recorded) ${rolled && spotOk ? "price (spot, contract rolled)" : "futures"} moved ${pct(pricePct)} with open interest ${pct(oiPct)}: ${label}.`);
   if (rolled) g.reasons.push(expiryRolled
     ? `The futures contract changed (${a.fut.expiry} → ${b.fut.expiry}); ${spotOk ? "the price change is measured on spot" : "no spot close to measure on, so the price change spans two contracts"}.`
     : `The futures basis jumped ${ba.toFixed(2)}% → ${bb.toFixed(2)}% of spot (a contract roll); the price change is measured on spot.`);
   g.available = true;
   g.score = score;
-  g.inputs = { bars: bars.length, from: a.date, to: b.date, sessions: win.length, closeFrom: a.fut.close, closeTo: b.fut.close, oiFrom: a.fut.oiClose, oiTo: b.fut.oiClose, pricePct: r2(pricePct), oiPct: r2(oiPct), priceDeadbandPct: cfg.futPriceDeadbandPct, oiDeadbandPct: cfg.futOiDeadbandPct, quadrant, contractRolled: Boolean(rolled), rollDetectedBy: expiryRolled ? "expiry" : basisJump ? "basis" : null, priceLeg: rolled && spotOk ? "spot" : "futures", basisPctFrom: ba === null ? null : r2(ba), basisPctTo: bb === null ? null : r2(bb) };
+  g.inputs = { bars: bars.length, from: a.date, to: b.date, sessions: win.length, closeFrom: a.fut.close, closeTo: b.fut.close, oiFrom: oi.from > 0 ? oi.from : a.fut.oiClose, oiTo: oi.to > 0 ? oi.to : b.fut.oiClose, oiSource: oi.source, pricePct: r2(pricePct), oiPct: r2(oiPct), priceDeadbandPct: cfg.futPriceDeadbandPct, oiDeadbandPct: cfg.futOiDeadbandPct, quadrant, contractRolled: Boolean(rolled), rollDetectedBy: expiryRolled ? "expiry" : basisJump ? "basis" : null, priceLeg: rolled && spotOk ? "spot" : "futures", basisPctFrom: ba === null ? null : r2(ba), basisPctTo: bb === null ? null : r2(bb) };
   return g;
 }
 

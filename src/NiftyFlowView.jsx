@@ -25,6 +25,7 @@ import { PlanDocHalves, isStructuredPlan } from "./PlanDocHalves.jsx";
 import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
+import { OfficialClosePanel } from "./OfficialClosePanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
 import { WeeklyOutlookCard, primeWeeklyOutlook } from "./WeeklyOutlookCard.jsx";
 import { getSessionKind, getSessionKindForDate, isMuhuratTomorrow } from "./marketCalendar.js";
@@ -2117,7 +2118,9 @@ export function NiftyFlowView({ t, isDark }) {
               {fut?.oiChangeBase === "PREV_CLOSE" ? "vs prev close" : "since open"}
               {fut?.oiChangeBase === "PREV_CLOSE" && Number.isFinite(Number(fut?.sessionOiChangePct))
                 ? `; since open ${Number(fut.sessionOiChangePct) >= 0 ? "+" : ""}${fut.sessionOiChangePct}%`
-                : fut?.oiChangeNote ? `: ${fut.oiChangeNote}` : ""}) · basis {fut?.rawBasis ?? "—"} ·{" "}
+                : fut?.oiChangeNote ? `: ${fut.oiChangeNote}` : ""}){" "}
+              <span title="The exchange's live OI is provisional; NSE's final end-of-day OI is published ~18:00 IST (Official close panel below)." style={{ fontSize: isMobile ? 9 : 9.5, fontWeight: 700, padding: "0 5px", borderRadius: 4, background: "#f59e0b22", color: "#d97706" }}>LIVE OI · PROVISIONAL</span>{" "}
+              · basis {fut?.rawBasis ?? "—"} ·{" "}
               Fusion: <strong style={{ color: fusion?.color || t.text }}>{fusion?.badge || "⚪ BALANCED FLOW"}</strong>
               {fusion?.eodCarryVeto ? ` · Veto: ${fusion.eodCarryVeto.replace("_", " ")}` : fusion?.actionableVerdict ? ` · ${fusion.actionableVerdict}` : ""}
               {fut?.isStale ? " · cached snapshot" : ""}
@@ -2128,6 +2131,9 @@ export function NiftyFlowView({ t, isDark }) {
               </div>
             )}
             <PanelDataMarker panel={oiData?.dataQuality?.panels?.intradayQuadrant} isDark={isDark} isMobile={isMobile} />
+
+            {/* Official close: NSE's final end-of-day futures figures vs the live reading (display only) */}
+            <OfficialClosePanel t={t} isDark={isDark} isMobile={isMobile} />
 
             {/* TradingView v4.3 Real-Time Webhook Bridge Live Strip */}
             {tvSignal && (() => {
