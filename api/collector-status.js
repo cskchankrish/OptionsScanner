@@ -16,7 +16,7 @@ import { computeDataQuality } from "../src/dataQuality.js";
 import { POLLER_DOWN_KEY } from "../src/collectorAlerts.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
 
-const SOURCES = ["vm", "qstash", "github-actions", "secret"];
+const SOURCES = ["vm-push", "vm", "qstash", "github-actions", "secret"];
 const HEARTBEAT_KEY = "nifty:poller:last_ok";
 const FAILURES_KEY = "nifty:poller:failures";
 const SUCCESSES_KEY = "nifty:poller:successes";

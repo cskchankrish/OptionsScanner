@@ -189,6 +189,7 @@ export function getFlowRefreshTimeoutMs() {
 const SNAPSHOT_SOURCE_LABELS = {
   poller: "poller",
   "webhook-refresh": "on-demand refresh (earlier webhook)",
+  "vm-push": "VM push (Upstox)",
   browser: "browser view",
   cron: "legacy cron ping",
 };

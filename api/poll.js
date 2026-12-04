@@ -29,10 +29,12 @@
  *     100 failures and 100 successes (`nifty:poller:failures`, `nifty:poller:successes`).
  */
 import { authorizeRequest } from "../src/webhookAuth.js";
+import { convertUpstoxBundle, isFreshPushedSnapshot, PUSH_SOURCE } from "../src/upstoxBundle.js";
 import { verifyQstashSignature, getQstashSigningKeys } from "../src/qstashVerify.js";
 import { checkFlowWatchdog } from "../src/flowWatchdog.js";
 import {
   refreshLiveSnapshot,
+  ingestUpstoxBackfill,
   getMarketSessionInfo,
   redisRestGet,
   redisRestSet,
@@ -88,7 +90,8 @@ const HEARTBEAT_TTL_SEC = 7 * 86400;
 // Vercel maxDuration is 15s; keep ~3s for heartbeat + watchdog + response.
 const POLL_REFRESH_BUDGET_MS = 12000;
 
-export const POLL_SOURCES = ["vm", "qstash", "github-actions", "secret"];
+// "vm-push": the VM's Upstox collector, which POSTs the chain itself (NSE refuses Vercel since 4-Dec-2026).
+export const POLL_SOURCES = ["vm-push", "vm", "qstash", "github-actions", "secret"];
 export const POLL_FAILURES_KEY = "nifty:poller:failures";
 export const POLL_SUCCESSES_KEY = "nifty:poller:successes";
 export const POLL_EVENTS_CAP = 100;
@@ -177,6 +180,8 @@ function defaultDeps() {
     planMemo,
     buildPlanEvents,
     recordScorecardEvent: scRecordEvent,
+    convertBundle: convertUpstoxBundle,
+    ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
   };
 }
 
@@ -224,6 +229,26 @@ export function createPollHandler(overrides = {}) {
       }
     }
 
+    // VM backfill (live/chain_backfill.py): minutes the scanner missed, rebuilt from Upstox 1-minute
+    // candles and stored in their own key (lowest priority in the timeline). It never refreshes,
+    // alerts or decides anything, so it is accepted after the close too. The secret must come in the
+    // x-webhook-secret header (not a query string or the body).
+    const backfillRaw = secretAuth.ok && parsedBody && parsedBody.upstoxBackfill && typeof parsedBody.upstoxBackfill === "object"
+      ? parsedBody.upstoxBackfill : null;
+    if (backfillRaw) {
+      if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
+        return res.status(401).json({ ok: false, error: "a backfill must send the secret in the x-webhook-secret header" });
+      }
+      let out;
+      try {
+        out = await deps.ingestBackfill(backfillRaw, { nowMs: deps.now() });
+      } catch (e) {
+        out = { ok: false, status: "BACKFILL_FAILED", error: String(e?.message || e).slice(0, 300) };
+      }
+      const code = out.ok ? 200 : out.status === "BACKFILL_REJECTED" ? 422 : 502;
+      return res.status(code).json({ ...out, source: authSource });
+    }
+
     // The gate for every poller: a closed weekend day (any Saturday/Sunday not in the Muhurat date
     // list) is never live, so no NSE call, tick, heartbeat or Telegram happens on it.
     const sessionInfo = deps.getMarketSessionInfo(deps.now());
@@ -256,6 +281,21 @@ export function createPollHandler(overrides = {}) {
       try { await deps.setSourceStatus?.(ok ? sourceOkKey(bucket) : sourceFailKey(bucket), value); } catch (e) { /* bookkeeping only */ }
     };
 
+    // VM push: the body carries Upstox data (`upstox`, src/upstoxBundle.js). Only a secret-authenticated
+    // caller may push (a QStash schedule sends an empty body). The data replaces every NSE call.
+    let nseBundle = null;
+    let pushMeta = null;
+    const pushedRaw = secretAuth.ok && parsedBody && typeof parsedBody.upstox === "object" ? parsedBody.upstox : null;
+    if (pushedRaw) {
+      const conv = deps.convertBundle(pushedRaw, { nowMs: deps.now() });
+      if (!conv.ok) {
+        await record(false, { status: "PUSH_REJECTED", httpStatus: 422, stage: "push", error: String(conv.error).slice(0, 300) });
+        return res.status(422).json({ ok: false, status: "PUSH_REJECTED", error: conv.error, source: authSource });
+      }
+      nseBundle = conv.bundle;
+      pushMeta = conv.meta;
+    }
+
     // Several pollers: skip NSE when a fresh enough live snapshot already exists.
     const started = deps.now();
     const minIntervalSec = getPollMinIntervalSec();
@@ -273,7 +313,22 @@ export function createPollHandler(overrides = {}) {
     // exactly as the tick stamping does). Otherwise a refresh in the last seconds of minute M-1 would
     // leave minute M without a tick.
     const forcedForMinute = isFreshByAge && !hasTickForMinute(existing, currentTickMinute(deps.now(), sessionInfo));
-    if (isFreshByAge && !forcedForMinute) {
+    // A fresh VM push covers the empty-body pollers: the VM pushes once a minute, a few seconds in, so
+    // the latest push holds a tick for this minute or the one before. NSE is tried again only once
+    // the push goes stale (getPushFreshSec, default 90 s).
+    const coveredByPush = !nseBundle && isFreshPushedSnapshot(existing, started, deps.env || process.env) &&
+      hasTickForMinute(existing, currentTickMinute(deps.now(), sessionInfo) - 1);
+    // The session's first minute, when the scanner was last fed by the VM push: the first push of the
+    // day lands at hh:mm:20, after the :05 poll. NSE refuses Vercel, so trying it here only produced a
+    // daily false NSE_FETCH_FAILED and two doomed retries (review 4-Dec). Wait for the push instead.
+    const openMins = sessionInfo?.isSunday || sessionInfo?.isMuhuratSession ? 840 : 555;
+    const awaitingFirstPush = !nseBundle && !coveredByPush && existing?.snapshotSource === PUSH_SOURCE &&
+      currentTickMinute(deps.now(), sessionInfo) - openMins <= 1;
+    if (awaitingFirstPush) {
+      await record(true, { status: "AWAITING_PUSH", httpStatus: 200, durationMs: deps.now() - started });
+      return res.status(200).json({ ok: true, status: "AWAITING_PUSH", source: authSource, snapshotSource: PUSH_SOURCE });
+    }
+    if (!nseBundle && ((isFreshByAge && !forcedForMinute) || coveredByPush)) {
       const nowIso = new Date(deps.now()).toISOString();
       try { await deps.setHeartbeat({ at: nowIso, snapshotAt: new Date(existingAt).toISOString(), source: authSource, status: "FRESH_ENOUGH" }); } catch (e) { /* ignore */ }
       await record(true, { status: "FRESH_ENOUGH", httpStatus: 200, durationMs: deps.now() - started, ageSec: Math.round(existingAgeSec) });
@@ -289,6 +344,7 @@ export function createPollHandler(overrides = {}) {
         source: authSource,
         dataQuality: existing?.dataQuality ?? null,
         watchdog: watchdog.status,
+        ...(coveredByPush ? { coveredByPush: true } : {}),
       });
     }
 
@@ -299,8 +355,9 @@ export function createPollHandler(overrides = {}) {
         sessionInfo,
         queryExpiry: "near",
         awaitPersist: true,
-        source: "poller",
+        source: nseBundle ? PUSH_SOURCE : "poller",
         deadlineMs: started + POLL_REFRESH_BUDGET_MS,
+        ...(nseBundle ? { nseBundle } : {}),
       });
     } catch (e) {
       result = { ok: false, stage: "nse", error: e?.message || String(e) };
@@ -308,6 +365,7 @@ export function createPollHandler(overrides = {}) {
 
     if (!result?.ok) {
       const isRedis = result?.stage === "redis";
+      const failStatus = isRedis ? "REDIS_WRITE_FAILED" : nseBundle ? "PUSH_FAILED" : "NSE_FETCH_FAILED";
       let lastSnapshotAt = null;
       try {
         lastSnapshotAt = (await deps.getFlowSnapshot())?.snapshotAt ?? null;
@@ -316,7 +374,7 @@ export function createPollHandler(overrides = {}) {
       }
       const watchdog = await runWatchdog(lastSnapshotAt, true, result?.error || "refresh failed");
       await record(false, {
-        status: isRedis ? "REDIS_WRITE_FAILED" : "NSE_FETCH_FAILED",
+        status: failStatus,
         httpStatus: isRedis ? 503 : 502,
         stage: result?.stage || "nse",
         error: String(result?.error || "refresh failed").slice(0, 300),
@@ -324,7 +382,7 @@ export function createPollHandler(overrides = {}) {
       });
       return res.status(isRedis ? 503 : 502).json({
         ok: false,
-        status: isRedis ? "REDIS_WRITE_FAILED" : "NSE_FETCH_FAILED",
+        status: failStatus,
         error: result?.error || "refresh failed",
         lastSnapshotAt: lastSnapshotAt ? new Date(lastSnapshotAt).toISOString() : null,
         source: authSource,
@@ -380,6 +438,7 @@ export function createPollHandler(overrides = {}) {
       dataQuality: result.payload?.dataQuality ?? null,
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
+      ...(pushMeta ? { pushed: pushMeta } : {}),
     });
   };
 }

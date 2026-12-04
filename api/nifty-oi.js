@@ -17,6 +17,9 @@ import {
   evaluateSmartMoneyFusion,
 } from "../src/smartMoneyFusion.js";
 import { authorizeRequest } from "../src/webhookAuth.js";
+import { isFreshPushedSnapshot } from "../src/upstoxBundle.js";
+import { convertUpstoxBackfill } from "../src/upstoxBackfill.js";
+
 import { firstLiveIndexByVolume } from "../src/sessionOpen.js";
 import {
   SPOT_FREEZE_START_MINS,
@@ -1367,7 +1370,10 @@ async function syncRedisHistory(today) {
   // it held < 5 ticks, so it overwrote the shared key with its own sparse copy and other callers'
   // ticks were lost. Union by minute; this instance's tick wins for the same minute.
   if (REDIS_URL) {
-    const remote = await getRedisTimeline(sessionDate || today);
+    const [remote, backfill] = await Promise.all([
+      getRedisTimeline(sessionDate || today),
+      getRedisBackfillTimeline(sessionDate || today),
+    ]);
     if (Array.isArray(remote) && remote.length > 0) {
       const inSession = remote.filter(pt => {
         if (!pt) return false;
@@ -1379,9 +1385,129 @@ async function syncRedisHistory(today) {
         }
         return m <= closeMins && (pt.time || "") <= closeTimeStr;
       });
-      intradayHistory = mergeTimelines(intradayHistory || [], inSession);
+      // Real ticks always beat backfilled copies, whichever side holds them (review 4-Dec: a warm
+      // instance's backfilled copy must never overwrite a live tick another instance stored).
+      const mem = intradayHistory || [];
+      const real = mergeTimelines(mem.filter(pt => pt && pt.backfilled !== true), inSession.filter(pt => pt && pt.backfilled !== true));
+      const copies = mergeTimelines(mem.filter(pt => pt && pt.backfilled === true), inSession.filter(pt => pt && pt.backfilled === true));
+      intradayHistory = mergeTimelines(real, copies);
+    }
+    // Minutes rebuilt from Upstox candles after a blind spell (src/upstoxBackfill.js) have the
+    // lowest priority: a real tick for the same minute always wins, whichever copy (this
+    // instance's or the shared one) holds it. Only past minutes of this session are used.
+    if (Array.isArray(backfill) && backfill.length > 0) {
+      const usable = backfill.filter(pt => pt && pt.backfilled === true && (pt.minutes || 0) >= openMins &&
+        (pt.minutes || 0) <= (sessionInfo.isLiveMarket ? nowMins : closeMins) && (pt.time || "") <= closeTimeStr);
+      const all = intradayHistory || [];
+      intradayHistory = mergeTimelines(all.filter(pt => pt && pt.backfilled !== true), [...all.filter(pt => pt && pt.backfilled === true), ...usable]);
     }
   }
+}
+
+const BACKFILL_KEY_PREFIX = "nifty_timeline_backfill_";
+const BACKFILL_TTL_SEC = 14 * 86400;
+
+async function getRedisBackfillTimeline(dateKey) {
+  if (!REDIS_URL || !REDIS_TOKEN) return null;
+  const v = await redisRestGet(`${BACKFILL_KEY_PREFIX}${String(dateKey).replace(/\//g, "-")}`);
+  return Array.isArray(v) ? v : null;
+}
+
+/**
+ * Ticks for past minutes, computed with the live formulas from per-minute NSE-shaped readings
+ * (convertUpstoxBackfill). Two passes: the session anchor (open OI / basis / price) is chosen by
+ * pickSessionFuturesAnchor over all the rebuilt minutes, exactly as the live path will choose it
+ * once these ticks are in the timeline, then every minute is computed against it. Pure.
+ */
+export function computeBackfillTicks(minutesData, { prevCloseDay = null, dataDate = null, mode = getFusionQuadrantMode(), isSunday = false } = {}) {
+  const rows = Array.isArray(minutesData) ? minutesData : [];
+  const raw = rows.map((r) => {
+    const fm = parseNseFuturesPayload(r.futures, r.spot, null, null, null);
+    return {
+      minutes: r.minutes,
+      time: toClockTimeStr(r.minutes),
+      spot: r.spot,
+      futPrice: fm ? Number(fm.lastPrice) : undefined,
+      futCombinedOI: fm ? Number(fm.combinedOI) : undefined,
+      ...(fm && Number(fm.volume) > 0 ? { futVolume: Number(fm.volume) } : {}),
+    };
+  });
+  const anchor = pickSessionFuturesAnchor({ timeline: raw });
+  const ticks = [];
+  for (const r of rows) {
+    const m = extractOptionChainMetrics(r.records, r.spot);
+    let fm = parseNseFuturesPayload(r.futures, r.spot, anchor?.rawBasis ?? null, anchor?.futCombinedOI ?? null, anchor?.futPrice ?? null);
+    if (fm) {
+      try {
+        fm = rebaseOiOnPrevClose(fm, prevCloseDay, { dataDate });
+      } catch (e) { /* keep the since-open reading */ }
+      const intradayQuadrant = classifyIntradayFuturesQuadrant(ticks, {
+        current: { minutes: r.minutes, time: toClockTimeStr(r.minutes), futPrice: Number(fm.lastPrice), futCombinedOI: Number(fm.combinedOI) },
+      });
+      const fusion = evaluateSmartMoneyFusion(fm, {
+        deltaPcr: m.deltaPcr, pcr: m.pcr, totalPutWriting: m.totPutWriting, totalCallWriting: m.totCallWriting,
+        roofCallWritingBlitz: false, floorPutWritingBlitz: false,
+      }, { intradayQuadrant, mode });
+      if (fusion?.quadrantInfo?.quadrant) {
+        fm.quadrant = fusion.quadrantInfo.quadrant;
+        fm.quadrantSource = fusion.quadrantSource;
+      }
+    }
+    ticks.push({
+      time: toClockTimeStr(r.minutes),
+      minutes: r.minutes,
+      putWriting: m.totPutWriting,
+      callWriting: m.totCallWriting,
+      netDiff: m.totPutWriting - m.totCallWriting,
+      spot: r.spot,
+      isLiveTick: false,
+      backfilled: true,
+      ...(isSpotFrozenAt(r.minutes) && !isSunday ? { spotFrozen: true } : {}),
+      ...timelineFutFields(fm),
+      ...(m.floorStrike > 0 && m.roofStrike > 0 ? { floor: m.floorStrike, roof: m.roofStrike } : {}),
+    });
+  }
+  return { ticks, anchor };
+}
+
+/**
+ * The VM backfill push: convert, compute and store in its own Redis key (merged into every
+ * instance's timeline by syncRedisHistory at the lowest priority). No refresh, no Telegram, no EOD,
+ * no carry, no baseline write: past minutes only fill the timeline.
+ */
+export async function ingestUpstoxBackfill(raw, { nowMs = Date.now() } = {}) {
+  if (getSessionKindForDate(istParts(nowMs).date) === "CLOSED") {
+    return { ok: false, status: "BACKFILL_REJECTED", error: "today is not a trading session" };
+  }
+  const conv = convertUpstoxBackfill(raw, { nowMs });
+  if (!conv.ok) return { ok: false, status: "BACKFILL_REJECTED", error: conv.error };
+  if (!REDIS_URL || !REDIS_TOKEN) return { ok: false, status: "BACKFILL_FAILED", error: "Redis not configured" };
+  const dataDate = liveDataSessionDate(getISTIsoDateStr(), getISTMinutes());
+  let prevCloseDay = null;
+  try {
+    prevCloseDay = (await loadPrevCloseDay(dataDate)).day ?? null;
+  } catch (e) { prevCloseDay = null; }
+  const computed = computeBackfillTicks(conv.minutes, {
+    prevCloseDay, dataDate, isSunday: getMarketSessionInfo().isSunday,
+  });
+  const anchor = computed.anchor;
+  const ticks = computed.ticks.filter((t) => t.minutes >= conv.meta.fromMin); // the requested window only
+  const dateKey = getISTDateStr();
+  const existing = (await getRedisBackfillTimeline(dateKey)) || [];
+  const merged = mergeTimelines(ticks, existing); // a newer backfill of the same minute wins
+  const stored = await redisRestSet(`${BACKFILL_KEY_PREFIX}${dateKey}`, merged, BACKFILL_TTL_SEC);
+  if (!stored) return { ok: false, status: "BACKFILL_FAILED", error: "Redis write failed" };
+  return {
+    ok: true,
+    status: "BACKFILL_STORED",
+    ticks: ticks.length,
+    stored: merged.length,
+    from: ticks[0]?.time ?? null,
+    to: ticks[ticks.length - 1]?.time ?? null,
+    anchor: anchor ? { time: anchor.time, futPrice: anchor.futPrice, futCombinedOI: anchor.futCombinedOI, provisional: anchor.provisional ?? null } : null,
+    prevClose: prevCloseDay ? "loaded" : "missing (since-open OI)",
+    meta: conv.meta,
+  };
 }
 
 function getISTMinutes() {
@@ -1414,6 +1540,20 @@ function getISTTimeStr() {
   return new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
+/** The futures fields of a timeline tick (shared by live ticks and backfilled ones). */
+function timelineFutFields(futuresMetrics) {
+  return futuresMetrics ? {
+    futPrice: Number(futuresMetrics.lastPrice) || undefined,
+    futCombinedOI: Number(futuresMetrics.combinedOI) || undefined,
+    futChgOI: Number(futuresMetrics.combinedChgOI) || undefined,
+    futBasis: Number(futuresMetrics.adjustedBasisSpread != null ? futuresMetrics.adjustedBasisSpread : futuresMetrics.rawBasis) || undefined,
+    futQuadrant: futuresMetrics.quadrant || undefined,
+    futQuadrantSource: futuresMetrics.quadrantSource || undefined,
+    // Cumulative traded futures volume (near month) at this tick — recorded for the scorecard.
+    ...(Number(futuresMetrics.volume) > 0 ? { futVolume: Number(futuresMetrics.volume) } : {}),
+  } : {};
+}
+
 function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nextChain = null) {
   const today = getISTDateStr();
   const now = Date.now();
@@ -1425,16 +1565,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
   const closeMins = isSunday ? 960 : 940;
   const closeTimeStr = isSunday ? "16:00" : "15:40";
 
-  const fut = futuresMetrics ? {
-    futPrice: Number(futuresMetrics.lastPrice) || undefined,
-    futCombinedOI: Number(futuresMetrics.combinedOI) || undefined,
-    futChgOI: Number(futuresMetrics.combinedChgOI) || undefined,
-    futBasis: Number(futuresMetrics.adjustedBasisSpread != null ? futuresMetrics.adjustedBasisSpread : futuresMetrics.rawBasis) || undefined,
-    futQuadrant: futuresMetrics.quadrant || undefined,
-    futQuadrantSource: futuresMetrics.quadrantSource || undefined,
-    // Cumulative traded futures volume (near month) at this tick — recorded for the scorecard.
-    ...(Number(futuresMetrics.volume) > 0 ? { futVolume: Number(futuresMetrics.volume) } : {}),
-  } : {};
+  const fut = timelineFutFields(futuresMetrics);
   // Floor / roof strikes at this tick (used by the Turn Tracker for strike migration since an extreme).
   const lv = levels && Number(levels.floor) > 0 && Number(levels.roof) > 0 ? { floor: Number(levels.floor), roof: Number(levels.roof) } : {};
   // Expiry-day afternoon: the NEXT expiry's corridor writing totals at this tick. The expiring
@@ -1535,6 +1666,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
     last.spot = spot;
     last.time = tickTime;
     last.isLiveTick = true;
+    delete last.backfilled; // a live reading replaces a rebuilt minute entirely
     if (isSpotFrozenAt(capMins) && !isSunday) last.spotFrozen = true;
     if (fut.futPrice !== undefined) Object.assign(last, fut);
     Object.assign(last, lv);
@@ -2928,6 +3060,27 @@ export default async function handler(req, res) {
     return res.status(200).json(cachedForExpiry.data);
   }
 
+  // NSE refuses Vercel (4-Dec-2026): while the VM keeps pushing Upstox data, the default and near
+  // views are served from its snapshot instead of a doomed NSE call. The poll computes that snapshot
+  // as "near", which on an expiry-day afternoon already carries next week's floor / roof / writing
+  // (rollover.isEvaluatingNextExpiry). The decision is not taken from lastKnownExpiryDates: this
+  // lambda never refreshes that list while NSE is blocked (review 4-Dec). Specific / next / monthly
+  // expiries still try NSE as before.
+  const wantsNear = !queryExpiry || queryExpiry === "near" || queryExpiry === "today";
+  if (!force && wantsNear && REDIS_URL) {
+    try {
+      const pushed = await redisRestGet("nifty:flow:latest");
+      if (isFreshPushedSnapshot(pushed, now)) {
+        if (isCronRequest) {
+          return res.status(200).json({ ok: true, cron: true, status: "PUSHED_FRESH", timestamp: pushed.timestamp, spot: pushed.spotPrice });
+        }
+        return res.status(200).json(pushed);
+      }
+    } catch (e) {
+      console.warn("Pushed snapshot read failed, trying NSE:", e.message);
+    }
+  }
+
   // Live fetch → compute → payload → persist runs through the shared refresh core.
   // The browser path keeps the fire-and-forget Redis write so response latency is unchanged.
   const refresh = await refreshLiveSnapshot({
@@ -3068,6 +3221,11 @@ async function captureSwingSummary(ctx, opts = {}) {
       set: (k, v, ttl) => redisRestSet(k, v, ttl),
       mget: (ks) => store.mget(ks),
       fetchChain: async (expiry, timeoutMs) => {
+        if (ctx.nseBundle) {
+          const j = ctx.nseBundle.chains?.[expiry];
+          if (!j) throw new Error(`pushed bundle has no chain for ${expiry}`);
+          return { rows: j.filtered?.data || j.records?.data || [], spot: Number(j.records?.underlyingValue) || null };
+        }
         const left = deadlineMs !== null ? deadlineMs - Date.now() - 300 : timeoutMs;
         if (left < 200) throw new Error("no time left in this refresh");
         const url = `${ctx.nseOrigin || NSE_ORIGIN}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(expiry)}`;
@@ -3078,6 +3236,10 @@ async function captureSwingSummary(ctx, opts = {}) {
       },
       // Official NIFTY 50 open/high/low (parsed and checked against the ticks in src/swingSummary.js).
       fetchIndexQuote: async (timeoutMs) => {
+        if (ctx.nseBundle) {
+          if (!ctx.nseBundle.allIndices) throw new Error("pushed bundle has no index quote");
+          return ctx.nseBundle.allIndices;
+        }
         // Leave SWING_QUOTE_WRITE_RESERVE_MS (default 1500) for the day / outlook writes after it.
         const reserve = Number(process.env.SWING_QUOTE_WRITE_RESERVE_MS) > 0 ? Number(process.env.SWING_QUOTE_WRITE_RESERVE_MS) : 1500;
         const left = deadlineMs !== null ? deadlineMs - Date.now() - 300 - reserve : timeoutMs;
@@ -3131,6 +3293,7 @@ async function refreshLiveSnapshotCore({
   awaitPersist = false,
   source = "browser",
   deadlineMs = null,
+  nseBundle = null, // VM-pushed data already in NSE shape (src/upstoxBundle.js); replaces every NSE call
 } = {}, swingCtx = null) {
   const today = getISTDateStr();
   // Keep ~2.5s for the awaited Redis write when a deadline is set.
@@ -3158,13 +3321,19 @@ async function refreshLiveSnapshotCore({
     };
 
     // 1. Session warmup with 6.5s timeout (resilient against busy closing NSE traffic)
-    let session = await openNseSession(headers, fetchSignal(6500));
+    let session = nseBundle
+      ? { cookieHeader: "", cookieNames: [], warmupStatus: "pushed", origin: NSE_ORIGIN }
+      : await openNseSession(headers, fetchSignal(6500));
     nseOrigin = session.origin;
     let sessionHeaders = { ...headers, Referer: `${nseOrigin}/option-chain`, Cookie: session.cookieHeader };
 
     // 2. Fetch contract info to identify current expiry with 6.5s timeout
     let expiryDates = lastKnownExpiryDates;
-    try {
+    if (nseBundle) {
+      if (!Array.isArray(nseBundle.expiryDates) || nseBundle.expiryDates.length === 0) throw new Error("pushed bundle has no expiry dates");
+      expiryDates = [...nseBundle.expiryDates];
+      lastKnownExpiryDates = expiryDates;
+    } else try {
       const contractRes = await fetch(`${nseOrigin}/api/option-chain-contract-info?symbol=NIFTY`, {
         headers: sessionHeaders,
         signal: fetchSignal(6500),
@@ -3210,15 +3379,22 @@ async function refreshLiveSnapshotCore({
     const v3Url = `${nseOrigin}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(targetExpiry)}`;
     const futUrl = `${nseOrigin}/api/liveEquity-derivatives?index=nse50_fut`;
 
-    const fetchPromises = [
-      fetch(v3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }),
-      fetch(futUrl, { headers: sessionHeaders, signal: fetchSignal(4500) }),
-    ];
+    // A pushed bundle answers each "request" locally with the NSE-shaped JSON (same downstream code).
+    const pushedResponse = (obj, what) => Promise.resolve(obj
+      ? new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json" } })
+      : new Response(JSON.stringify({ error: `pushed bundle has no ${what}` }), { status: 404 }));
+    const pushedChain = (expiry) => pushedResponse(nseBundle.chains?.[expiry], `chain for ${expiry}`);
+    const fetchPromises = nseBundle
+      ? [pushedChain(targetExpiry), pushedResponse(nseBundle.futures, "futures")]
+      : [
+          fetch(v3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }),
+          fetch(futUrl, { headers: sessionHeaders, signal: fetchSignal(4500) }),
+        ];
 
     const shouldFetchSecondaryChain = isAfternoonRollover && targetExpiry === nearExpiry && nextExpiry;
     if (shouldFetchSecondaryChain) {
       const nextV3Url = `${nseOrigin}/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry=${encodeURIComponent(nextExpiry)}`;
-      fetchPromises.push(fetch(nextV3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }));
+      fetchPromises.push(nseBundle ? pushedChain(nextExpiry) : fetch(nextV3Url, { headers: sessionHeaders, signal: fetchSignal(6500) }));
     }
 
     const settledResults = await Promise.allSettled(fetchPromises);
@@ -3227,7 +3403,7 @@ async function refreshLiveSnapshotCore({
     // NSE (Akamai) answers 401/403 when the session cookies are missing, stale or
     // rejected. Open a fresh session once and retry the chain on short timeouts,
     // keeping inside the 15 s function budget.
-    if (v3Settled.status === "fulfilled" && (v3Settled.value.status === 401 || v3Settled.value.status === 403)) {
+    if (!nseBundle && v3Settled.status === "fulfilled" && (v3Settled.value.status === 401 || v3Settled.value.status === 403)) {
       console.warn(`v3 option chain ${v3Settled.value.status}; reopening NSE session and retrying once`);
       try {
         session = await openNseSession(headers, fetchSignal(3500));
@@ -3242,6 +3418,7 @@ async function refreshLiveSnapshotCore({
     const nextSettled = shouldFetchSecondaryChain ? settledResults[2] : null;
 
     if (v3Settled.status !== "fulfilled" || !v3Settled.value.ok) {
+      if (nseBundle) throw new Error(`pushed bundle has no chain for ${targetExpiry}`);
       throw new Error(`v3 option chain failed: status ${v3Settled.status === "fulfilled" ? v3Settled.value.status : v3Settled.reason?.message} (warmup ${session.warmupStatus}, cookies [${session.cookieNames.join(",") || "none"}])`);
     }
     const v3Data = await v3Settled.value.json();
@@ -3688,7 +3865,7 @@ async function refreshLiveSnapshotCore({
           getHeartbeat: () => redisRestGet("nifty:poller:last_ok"),
         };
         await alertNewGaps({ dataQuality: { ...dataQuality, _gapMins: dqGapMins }, istDateStr: getISTIsoDateStr(), deps: alertDeps });
-        if (source !== "poller") {
+        if (source !== "poller" && source !== "vm-push") {
           await checkPollerHeartbeat({ nowMs: Date.now(), isLiveMarket: true, trigger: source, deps: alertDeps });
         }
         if (turnTracker.stage === "LIKELY_TURN" || turnTracker.stage === "CONFIRMED") {
@@ -3906,6 +4083,7 @@ async function refreshLiveSnapshotCore({
         sessionInfo,
         sessionHeaders,
         nseOrigin,
+        nseBundle,
         targetExpiry,
         nearExpiry,
         nextExpiry,
