@@ -152,7 +152,7 @@ export function OfficialClosePanel({ t, isDark, isMobile }) {
                 <tr key={h.date}>
                   <td style={{ paddingRight: 10 }}>{dd(h.date)}</td>
                   <td style={{ paddingRight: 10 }}><Quad q={h.officialQuadrant} /> ({pct(h.officialOiPct)})</td>
-                  <td style={{ paddingRight: 10 }}>{h.liveQuadrant ? <Quad q={h.liveQuadrant} /> : "—"}{h.quadrantAgrees === false ? " ✗" : h.quadrantAgrees ? " ✓" : ""}</td>
+                  <td style={{ paddingRight: 10 }}>{h.liveQuadrant ? <Quad q={h.liveQuadrant} /> : h.liveRolled ? "contract roll" : "—"}{h.quadrantAgrees === false ? " ✗" : h.quadrantAgrees ? " ✓" : ""}</td>
                   <td style={{ textAlign: "right", paddingRight: 10 }}>{pct(h.gapPct)}</td>
                 </tr>
               ))}

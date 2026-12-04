@@ -216,7 +216,12 @@ export function compareLiveToOfficial(rec, liveDay, livePrevDay) {
     out.gapLots = r2(out.liveOiClose - rec.oiLots);
     out.gapPct = r2(pct(out.liveOiClose, rec.oiLots));
   }
-  if (out.liveOiClose && livePrev > 0) {
+  // The live near+next pair changes on a contract roll (e.g. 23-Nov Nov+Dec → 25-Nov Dec+Jan), so its
+  // close-to-close change is not comparable; the official change is like for like via chgOi.
+  const ea = liveDay?.fut?.expiry, eb = livePrevDay?.fut?.expiry;
+  const rolled = Boolean(ea && eb && String(ea) !== String(eb));
+  if (rolled) out.liveRolled = true;
+  if (out.liveOiClose && livePrev > 0 && !rolled) {
     const liveOiPct = pct(out.liveOiClose, livePrev);
     const livePx = num(liveDay?.fut?.close);
     const livePrevPx = num(livePrevDay?.fut?.close);

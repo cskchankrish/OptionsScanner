@@ -194,3 +194,12 @@ test("like for like: official OI on one close and live on the other compares liv
   assert.equal(c.oiSource, "LIVE_LIKE_FOR_LIKE");
   assert.equal(c.oiPct, 6.39, "not 205110 -> 201882 (-1.57%), which mixes live and official");
 });
+
+test("a live contract roll between the two closes is not compared day over day (gap still is)", () => {
+  const recs = ["2026-12-03", "2026-12-04"].map((d) => buildOfficialRecord(payload(d)).record);
+  const days = { "2026-12-03": { ...liveDay("2026-12-03"), fut: { ...liveDay("2026-12-03").fut, expiry: "2026-11-23" } }, "2026-12-04": liveDay("2026-12-04") };
+  const v = buildOfficialVerdict(recs, days);
+  assert.equal(v.live.status, "NOT_COMPARABLE");
+  assert.equal(v.live.gapLots, 16333);
+  assert.equal(v.history[0].liveRolled, true);
+});
