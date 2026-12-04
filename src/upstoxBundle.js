@@ -27,6 +27,8 @@
  * IV: NSE gives percent (11.8); a fractional Upstox IV (0.118) is scaled ×100.
  */
 
+import { weekdayClock } from "./sessionClock.js";
+
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const BUNDLE_VERSION = 1;
 export const DEFAULT_MAX_AGE_SEC = 150; // a push older than this is not "live" data
@@ -44,8 +46,11 @@ const num = (v) => {
 };
 /** Largest share of near-band legs with OI that may lack prev_oi (or legs that may lack OI). */
 export const MAX_MISSING_OI_SHARE = 0.2;
-/** No index quote time and the VM clock past this IST minute: leave the data time unknown. */
-const LATE_SESSION_MINS = 15 * 60 + 15;
+/**
+ * No index quote time and the VM clock past the spot index's last live minute (15:15 until
+ * 4-Dec-2026, 15:30 from 7-Dec-2026, src/sessionClock.js): leave the data time unknown.
+ */
+const lateSessionMins = (todayIso) => weekdayClock(todayIso).spotLastLiveMins;
 const pos = (v) => {
   const n = num(v);
   return n > 0 ? n : NaN;
@@ -88,14 +93,15 @@ function parseFetchedAt(v) {
 /**
  * records.timestamp for the scanner: the index quote's own exchange time (Upstox last_trade_time),
  * never later than the fetch. It feeds the EOD "data is from after the close" check, so VM wall
- * clock must not stand in for it near the close: without a quote time, from 15:15 IST it is null.
+ * clock must not stand in for it near the close: without a quote time, from 15:15 IST (15:30 from
+ * 7-Dec-2026) it is null.
  */
 function dataTimestamp(idx, fetchedAt, todayIso) {
   const qt = parseFetchedAt(idx?.last_trade_time);
   if (Number.isFinite(qt) && istParts(qt).iso === todayIso) return nseTimestamp(Math.min(qt, fetchedAt));
   const p = istParts(fetchedAt);
   const [hh, mm] = p.time.split(":").map(Number);
-  return hh * 60 + mm >= LATE_SESSION_MINS ? null : nseTimestamp(fetchedAt);
+  return hh * 60 + mm >= lateSessionMins(todayIso) ? null : nseTimestamp(fetchedAt);
 }
 
 /**

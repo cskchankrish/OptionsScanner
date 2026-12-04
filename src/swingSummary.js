@@ -9,7 +9,8 @@
  *
  * Every function here is pure (or takes its I/O as injected deps) and never throws.
  */
-import { isSpotFrozenAt, FNO_CLOSE_MINS } from "./flowCalc.js";
+import { isSpotFrozenAt } from "./flowCalc.js";
+import { weekdayClock } from "./sessionClock.js";
 import { firstLiveIndex } from "./sessionOpen.js";
 import { profileFromTicks, profileFromSeries } from "./volumeProfile.js";
 
@@ -19,13 +20,13 @@ import { computeWeeklyOutlook, computeOutlookSeries, getOutlookConfig, expiryToI
 import { getSetupConfig } from "./outlookSetups.js";
 
 export const SWING_SUMMARY_VERSION = 1;
-export const SWING_CAPTURE_END_MINS = 940; // 15:40 IST, last F&O minute
+export const SWING_CAPTURE_END_MINS = 940; // 15:40 IST, last F&O minute until 4-Dec-2026 (15:45 from 7-Dec: weekdayClock)
 export const SWING_PARTIAL_COVERAGE_PCT = 50; // a captured day below this tick coverage is partial
-// Futures close (owner 2026-11-21): index futures trade until 15:40 IST (FNO_CLOSE_MINS). NSE's
+// Futures close (owner 2026-11-21): index futures trade until 15:40 IST (15:45 from 7-Dec-2026). NSE's
 // official futures closing price is the volume-weighted average of the last 30 minutes, not the
 // last trade. On the archived 13–20 Nov minute series a 15:10–15:40 VWAP matched the official daily
 // close within 0.2–4.8 pts; the last trade missed by 2–19 pts. (An earlier cut at 15:30 was wrong.)
-export const FUT_CLOSE_WINDOW_START_MINS = 910; // 15:10 IST
+export const FUT_CLOSE_WINDOW_START_MINS = 910; // 15:10 IST until 4-Dec-2026; 15:15 (15:15–15:45 VWAP) from 7-Dec-2026
 // With at least this many live ticks (isLiveTick !== false), OHLC/OI use live ticks only, so
 // gap-bridging (interpolated) ticks synced back by a browser cannot set a high or low.
 export const SWING_MIN_LIVE_TICKS = 30;
@@ -261,14 +262,18 @@ const validTicks = (timeline) =>
     .sort((a, b) => Number(a.minutes) - Number(b.minutes));
 
 /**
- * NSE-style futures close from minute ticks: the volume-weighted average price of 15:10–15:40 IST,
+ * NSE-style futures close from minute ticks: the volume-weighted average price of the last 30 minutes
+ * of the date's F&O session (15:10–15:40 IST until 4-Dec-2026, 15:15–15:45 from 7-Dec-2026),
  * weighting each minute by its cumulative-volume increment (only increments whose previous tick is
  * also inside the window, so a gap never dumps hours of volume on one minute). Without volume, the
- * time-weighted average of the same window; without window ticks, the last tick up to 15:40.
+ * time-weighted average of the same window; without window ticks, the last tick up to the close.
  * Returns { close, last, closeBasis }. Pure.
  */
-export function futuresClose(futTicks) {
-  const rows = (Array.isArray(futTicks) ? futTicks : []).filter((p) => Number(p.futPrice) > 0 && Number(p.minutes) <= FNO_CLOSE_MINS);
+export function futuresClose(futTicks, isoDate) {
+  const clock = weekdayClock(isoDate);
+  const winStart = clock.futVwapStartMins;
+  const basisTag = `${hhmmOf(winStart)}-${clock.closeTimeStr}`;
+  const rows = (Array.isArray(futTicks) ? futTicks : []).filter((p) => Number(p.futPrice) > 0 && Number(p.minutes) <= clock.closeMins);
   if (!rows.length) {
     const any = (Array.isArray(futTicks) ? futTicks : []).filter((p) => Number(p.futPrice) > 0);
     const l = any.at(-1);
@@ -278,15 +283,15 @@ export function futuresClose(futTicks) {
   let pv = 0, vv = 0;
   for (let k = 1; k < rows.length; k++) {
     const r = rows[k], p = rows[k - 1];
-    if (Number(r.minutes) <= FUT_CLOSE_WINDOW_START_MINS || Number(p.minutes) < FUT_CLOSE_WINDOW_START_MINS - 1) continue;
+    if (Number(r.minutes) <= winStart || Number(p.minutes) < winStart - 1) continue;
     const dv = Number(r.futVolume) - Number(p.futVolume);
     if (!(dv > 0)) continue;
     pv += Number(r.futPrice) * dv;
     vv += dv;
   }
-  if (vv > 0) return { close: r2(pv / vv), last, closeBasis: "vwap-15:10-15:40" };
-  const win = rows.filter((r) => Number(r.minutes) > FUT_CLOSE_WINDOW_START_MINS);
-  if (win.length) return { close: r2(win.reduce((a, r) => a + Number(r.futPrice), 0) / win.length), last, closeBasis: "twap-15:10-15:40" };
+  if (vv > 0) return { close: r2(pv / vv), last, closeBasis: `vwap-${basisTag}` };
+  const win = rows.filter((r) => Number(r.minutes) > winStart);
+  if (win.length) return { close: r2(win.reduce((a, r) => a + Number(r.futPrice), 0) / win.length), last, closeBasis: `twap-${basisTag}` };
   return { close: last, last, closeBasis: "last-tick" };
 }
 
@@ -303,7 +308,8 @@ const median = (a) => { const s = [...a].sort((x, y) => x - y); const k = Math.f
  * Only live futures ticks are used (opening carry-over quotes would make every opening spot tick look
  * bad), and the post-15:30 official close is never judged. Returns a Set of minutes. Pure.
  */
-export function spotSpikeMinutes(ticks, futLiveFromMins = null) {
+export function spotSpikeMinutes(ticks, futLiveFromMins = null, isoDate) {
+  const spotLastLive = weekdayClock(isoDate).spotLastLiveMins;
   // Futures must be LIVE at that minute (review 30-Nov-2026): when the futures fetch fails the poller
   // records the cached snapshot (frozen price and volume) while spot keeps moving, and judging real
   // spot ticks against that frozen price discarded a genuine 340-pt dip. A futures tick is stale when
@@ -321,7 +327,10 @@ export function spotSpikeMinutes(ticks, futLiveFromMins = null) {
     else if (samePrice(p, q) && vol(p) !== null && vol(p) === vol(q)) stale.add(Number(p.minutes));
     else if (vol(p) === null && samePrice(p, q) && samePrice(q, r)) stale.add(Number(p.minutes));
   }
-  const rows = ticks.filter((p) => Number(p.spot) > 0 && Number(p.futPrice) > 0 && Number(p.minutes) < SPOT_FREEZE_CLOSE_MINS
+  // Only spot prints of continuous trading (up to 15:14 until 4-Dec-2026, 15:29 from 7-Dec-2026;
+  // SPOT_FREEZE_CLOSE_MINS kept the 15:30 cut for the older days).
+  const spotCut = spotLastLive === 915 ? SPOT_FREEZE_CLOSE_MINS : spotLastLive;
+  const rows = ticks.filter((p) => Number(p.spot) > 0 && Number(p.futPrice) > 0 && Number(p.minutes) < spotCut
     && !stale.has(Number(p.minutes))
     && (futLiveFromMins === null || Number(p.minutes) >= futLiveFromMins));
   const out = new Set();
@@ -339,7 +348,7 @@ const SPOT_FREEZE_CLOSE_MINS = 930; // 15:30 IST: the official close prints afte
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
 /** OHLC + OI from ticks. Pure. */
-function ohlcFromTicks(ticks, notes) {
+function ohlcFromTicks(ticks, notes, isoDate) {
   const spotTicks = ticks.filter((p) => Number(p.spot) > 0);
   const futAll = ticks.filter((p) => Number(p.futPrice) > 0);
   // First live futures minute (opening carry-over quotes skipped), shared by the spike filter below.
@@ -352,7 +361,7 @@ function ohlcFromTicks(ticks, notes) {
   const futLiveFrom = futLive && futAll.length ? Number(futAll[futLive.index > 0 ? futLive.index : 0].minutes) : null;
   let spot = null;
   if (spotTicks.length) {
-    const spikes = spotSpikeMinutes(ticks, futLiveFrom);
+    const spikes = spotSpikeMinutes(ticks, futLiveFrom, isoDate);
     if (spikes.size) {
       const bad = spotTicks.filter((p) => spikes.has(Number(p.minutes)));
       notes.push(`${plural(bad.length, "spot tick")} ignored for high/low: spot disagrees with futures at ${bad.slice(0, 4).map((p) => `${hhmmOf(Number(p.minutes))} (${p.spot})`).join(", ")}${bad.length > 4 ? ", …" : ""}`);
@@ -401,7 +410,7 @@ function ohlcFromTicks(ticks, notes) {
       open: r2(Number(src[0].futPrice)),
       high: r2(Math.max(...src.map((p) => Number(p.futPrice)))),
       low: r2(Math.min(...src.map((p) => Number(p.futPrice)))),
-      ...futuresClose(futAll),
+      ...futuresClose(futAll, isoDate),
       oiOpen,
       oiClose,
       oiChangePct: oiOpen > 0 && oiClose > 0 ? r2(((oiClose - oiOpen) / oiOpen) * 100) : null,
@@ -429,7 +438,7 @@ export function buildDailySummary({ date, timeline = [], futuresMetrics = null, 
     const nonLiveExcluded = useLive ? ticks.length - live.length : 0;
     if (useLive && nonLiveExcluded > 0) notes.push(`${nonLiveExcluded} non-live (gap-bridging) tick(s) excluded from OHLC/OI`);
     if (!useLive && ticks.length) notes.push(`only ${live.length} live tick(s) (< ${minLive}); OHLC/OI from all ${ticks.length} non-synthetic ticks, including non-live ones`);
-    const tickOhlc = ohlcFromTicks(ohlcTicks, notes);
+    const tickOhlc = ohlcFromTicks(ohlcTicks, notes, date);
     const fut = tickOhlc.fut;
     const spot = reconcileSpotWithQuote(tickOhlc.spot, indexQuote, notes);
     if (fut && futuresMetrics && !futuresMetrics.isStale && futuresMetrics.expiryDate) fut.expiry = futuresMetrics.expiryDate;
@@ -468,7 +477,7 @@ export function buildDailySummary({ date, timeline = [], futuresMetrics = null, 
       indexQuote: indexQuote || null,
       chains: { near: near || null, nextWeekly: nextWeekly || null, monthly: monthly || null, setup: setup || null },
       nearIntraday: nearIntradayOut,
-      volProfile: profileFromTicks(ohlcTicks), // volume at price (src/volumeProfile.js)
+      volProfile: profileFromTicks(ohlcTicks, { isoDate: date }), // volume at price (src/volumeProfile.js)
       coveragePct,
       partial,
       notes,
@@ -495,11 +504,11 @@ export function summaryFromScorecardDoc(doc) {
       futVolume: at(s.v, i),
       putWriting: at(s.p, i),
       callWriting: at(s.c, i),
-      ...(isSpotFrozenAt(m) ? { spotFrozen: true } : {}),
+      ...(isSpotFrozenAt(m, doc.date) ? { spotFrozen: true } : {}),
     }));
     const notes = [];
     const ticks = validTicks(timeline);
-    const raw = ohlcFromTicks(ticks, notes);
+    const raw = ohlcFromTicks(ticks, notes, doc.date);
     const spot = stripTickInternals(raw.spot);
     const fut = raw.fut;
     if (!spot && !fut) return null;
@@ -519,7 +528,7 @@ export function summaryFromScorecardDoc(doc) {
         totalPutWriting: finite(last.putWriting) ? Number(last.putWriting) : null,
         totalCallWriting: finite(last.callWriting) ? Number(last.callWriting) : null,
       },
-      volProfile: profileFromSeries(s),
+      volProfile: profileFromSeries(s, { isoDate: doc.date }),
       coveragePct: finite(doc.dataQuality?.coveragePct) ? Number(doc.dataQuality.coveragePct) : null,
       partial: true,
       notes,
@@ -599,7 +608,9 @@ export function shouldCaptureSwing({ cfg, sessionKind, isLiveMarket, istMinutes,
   if (sessionKind !== "WEEKDAY" || !isLiveMarket) return no("not-a-live-weekday-session");
   if (!targetExpiry || targetExpiry !== nearExpiry) return no("non-near-target");
   const m = Number(istMinutes);
-  if (!Number.isFinite(m) || m < cfg.captureStartMins || m > cfg.captureEndMins) return no("outside-window");
+  // The window ends at the date's F&O close (15:40; 15:45 from 7-Dec-2026) unless configured earlier.
+  const endMins = cfg.captureEndMins === SWING_CAPTURE_END_MINS ? weekdayClock(null, nowMs).closeMins : cfg.captureEndMins;
+  if (!Number.isFinite(m) || m < cfg.captureStartMins || m > endMins) return no("outside-window");
   if (Number.isFinite(deadlineMs)) {
     const remainingMs = deadlineMs - nowMs;
     if (remainingMs <= 0) return no("deadline-passed");

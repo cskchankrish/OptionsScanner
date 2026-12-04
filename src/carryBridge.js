@@ -13,6 +13,7 @@
  * See docs/flow-bridge.md ("Overnight carry").
  */
 import { randomBytes } from "node:crypto";
+import { sessionRegime, REGIME } from "./sessionClock.js";
 import { getFlowBridgeConfig, dispatchFlowEntry, getFillWaitSec } from "./flowBridge.js";
 import { parseAlgoPnl, algoPnlLines, indexMovePts } from "./algoPnl.js";
 
@@ -304,7 +305,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
     `🌙📤 *CARRY CONDITIONS MET · INSTRUCTION SENT* · \`${category}\` (${dir}) · 1 lot`,
     `• *Score:* \`${score ?? "?"}\` | *Agreement:* \`${agreement}\` (min ${cfg.minAgreement})`,
     `• *Polls:* ${pollsLine}`,
-    `• *Reference (NSE spot at ${timeStr} IST, post-auction):* \`${ref}\` | *Stop:* \`${sl}\``,
+    `• *Reference (NSE spot at ${timeStr} IST, ${sessionRegime(istDateStr) === REGIME.CAS_1545 ? "last continuous print; auction close not yet published" : "post-auction"}):* \`${ref}\` | *Stop:* \`${sl}\``,
     `• *Trade ID:* \`${id}\``,
   ].join("\n");
   const ex = trade.execution;

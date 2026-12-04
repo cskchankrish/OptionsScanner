@@ -31,7 +31,8 @@
  * throughout; nothing is evaluated while the current tick is inside 15:15–15:30, and the options leg
  * is not compared across the 15:30 auction print (the writing corridor re-centres on it).
  */
-import { decomposeWritingDelta, quadrantFromChanges, SPOT_FREEZE_START_MINS, SPOT_FREEZE_END_MINS } from "./flowCalc.js";
+import { decomposeWritingDelta, quadrantFromChanges } from "./flowCalc.js";
+import { weekdayClock } from "./sessionClock.js";
 import { windowCoverage, hhmm } from "./dataQuality.js";
 
 // ── Named thresholds ──────────────────────────────────────────────────────────
@@ -141,7 +142,7 @@ function validFut(p) {
   return p && p.synthetic !== true && Number.isFinite(Number(p.minutes)) && Number(p.futPrice) > 0 && Number(p.futCombinedOI) > 0;
 }
 
-function evaluateSide(side, extreme, cur, timeline, cfg) {
+function evaluateSide(side, extreme, cur, timeline, cfg, clock = weekdayClock()) {
   const bearish = side === "BEARISH";
   const kind = bearish ? "high" : "low";
   const elapsedMin = cur.minutes - extreme.minutes;
@@ -152,7 +153,7 @@ function evaluateSide(side, extreme, cur, timeline, cfg) {
   const oiPct = Number(((oiChange / Number(extreme.futCombinedOI)) * 100).toFixed(3));
   const quadrant = quadrantFromChanges(movePct, oiPct, cfg.noisePct, cfg.oiNoisePct);
 
-  const acrossAuction = extreme.minutes < SPOT_FREEZE_END_MINS && cur.minutes >= SPOT_FREEZE_END_MINS;
+  const acrossAuction = extreme.minutes < clock.spotFreezeEndMins && cur.minutes >= clock.spotFreezeEndMins;
   const flow = decomposeWritingDelta(extreme, cur);
   const optionsComparable = !acrossAuction && flow.putLegDelta !== null;
 
@@ -225,7 +226,9 @@ function lineFor(t) {
  * @returns turnTracker payload object: { status, stage, stageLabel, direction, reason, reference,
  *   current, futuresLeg, optionsLeg, elapsedMin, coverage, thresholds, sides, message, informational }
  */
-export function computeTurnTracker({ timeline = [], nowMins = null, config = getTurnConfig() } = {}) {
+export function computeTurnTracker({ timeline = [], nowMins = null, config = getTurnConfig(), isoDate = null } = {}) {
+  // Closing-auction window of the session's date (15:15–15:29 until 4-Dec-2026; 15:31–15:40 from 7-Dec).
+  const clock = weekdayClock(isoDate);
   const ticks = (Array.isArray(timeline) ? timeline : [])
     .filter(validFut)
     .filter((p) => nowMins === null || p.minutes <= nowMins)
@@ -234,8 +237,9 @@ export function computeTurnTracker({ timeline = [], nowMins = null, config = get
   const base = { informational: true, displayOnly: true, thresholds: config, stage: null, stageLabel: null, direction: null };
   if (ticks.length < 2) return { ...base, status: "BUILDING", message: "Turn Tracker: collecting futures ticks." };
   const cur = ticks[ticks.length - 1];
-  if (cur.minutes >= SPOT_FREEZE_START_MINS && cur.minutes < SPOT_FREEZE_END_MINS) {
-    return { ...base, status: "AUCTION_WINDOW", message: "Turn Tracker: not evaluated 15:15–15:30 (closing auction; the writing corridor re-centres at 15:30)." };
+  if (cur.minutes >= clock.spotFreezeStartMins && cur.minutes < clock.spotFreezeEndMins) {
+    const fmt = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+    return { ...base, status: "AUCTION_WINDOW", message: `Turn Tracker: not evaluated ${fmt(clock.spotFreezeStartMins)}–${fmt(clock.spotFreezeEndMins)} (closing auction; the writing corridor re-centres at ${fmt(clock.spotFreezeEndMins)}).` };
   }
   // Session extremes so far (first occurrence of the high / low, current tick included).
   let hi = ticks[0];
@@ -245,8 +249,8 @@ export function computeTurnTracker({ timeline = [], nowMins = null, config = get
     if (p.futPrice < lo.futPrice) lo = p;
   }
   const sides = {
-    bearish: evaluateSide("BEARISH", hi, cur, timeline, config),
-    bullish: evaluateSide("BULLISH", lo, cur, timeline, config),
+    bearish: evaluateSide("BEARISH", hi, cur, timeline, config, clock),
+    bullish: evaluateSide("BULLISH", lo, cur, timeline, config, clock),
   };
   const both = [sides.bearish, sides.bullish];
   const active = both.filter((s) => s.stageRank > 0).sort((a, b) => b.reference.minutes - a.reference.minutes);
@@ -342,12 +346,13 @@ export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnC
 }
 
 /** Replays a timeline minute by minute; returns the first time each stage appears per direction. */
-export function replayFirstStages(timeline, { from = 555, to = 940, config = getTurnConfig() } = {}) {
+export function replayFirstStages(timeline, { from = 555, to = null, config = getTurnConfig(), isoDate = null } = {}) {
+  if (to == null) to = weekdayClock(isoDate).closeMins; // 15:40, or 15:45 from 7-Dec-2026
   const first = {};
   const insufficientAt = [];
   for (let m = from; m <= to; m++) {
     if (!timeline.some((p) => p.minutes === m)) continue;
-    const t = computeTurnTracker({ timeline, nowMins: m, config });
+    const t = computeTurnTracker({ timeline, nowMins: m, config, isoDate });
     if (t.status === "INSUFFICIENT_DATA") { insufficientAt.push(hhmm(m)); continue; }
     if (t.status !== "OK" || !t.direction) continue;
     const key = `${t.stage}:${t.direction}`;

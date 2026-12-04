@@ -19,6 +19,8 @@ export const DEFAULT_MUHURAT_DATES = Object.freeze(["2026-11-08"]);
 // holidays). Extend with the NSE 2027 list when NSE publishes it.
 export const DEFAULT_MARKET_HOLIDAYS = Object.freeze(["2026-11-24", "2026-12-25", "2027-01-26"]);
 
+import { fnoCloseMinsFor } from "./sessionClock.js";
+
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -114,13 +116,14 @@ export function isMuhuratTomorrow(nowMs = Date.now()) {
 
 /**
  * True while a market session is live at nowMs (IST, inclusive bounds, minute resolution):
- * Mon–Fri 09:15–15:40, a Muhurat weekend date 14:00–16:00, any other weekend day closed.
+ * Mon–Fri 09:15 to the F&O close (15:40; 15:45 from 7-Dec-2026, src/sessionClock.js), a Muhurat
+ * weekend date 14:00–16:00, any other weekend day closed.
  * Exchange holidays are not modelled (same as the rest of this module).
  */
 export function isSessionLiveNow(nowMs = Date.now()) {
   const p = istParts(nowMs);
   const kind = getSessionKindForDate(p.date);
-  if (kind === "WEEKDAY") return p.minutes >= 555 && p.minutes <= 940;
+  if (kind === "WEEKDAY") return p.minutes >= 555 && p.minutes <= fnoCloseMinsFor(p.date);
   if (kind === "MUHURAT") return p.minutes >= 840 && p.minutes <= 960;
   return false;
 }

@@ -258,7 +258,7 @@ const closing = (callEnd) => {
   return out;
 };
 const eodBase = { spot: 24637, floorStrike: 24400, roofStrike: 24650, totPutWriting: 200000, totCallWriting: 200000, pcr: 1, deltaPcr: 1, dayOfWeek: 3, nowMins: 930,
-  futuresQuadrant: { quadrant: "NEUTRAL_CHOP" }, futuresMetrics: { rawBasis: 5 } };
+  futuresQuadrant: { quadrant: "NEUTRAL_CHOP" }, futuresMetrics: { rawBasis: 5 }, sessionIsoDate: "2026-11-12" };
 
 test("NO CARRY (score 0): no agreement / conviction figure; distance to each threshold instead", () => {
   const r = calculateEODDecision({ ...eodBase, timeline: closing(300000) });
@@ -301,15 +301,15 @@ test("EOD Telegram: a NO CARRY message shows the threshold distance, not an agre
 
 test("status label follows the schedule constants (alerts 14:15–15:38, carry 15:31–15:37, close 15:40)", () => {
   const off = {};
-  assert.equal(eodScheduleLabel({ nowMins: 600, env: off }), "MONITORING · EOD alerts 14:15–15:38 · carry instruction 15:31–15:37 (automation off) · close 15:40 IST");
-  assert.equal(eodScheduleLabel({ nowMins: 900, env: off }), "EOD ALERT WINDOW (14:15–15:38 IST) · carry instruction 15:31–15:37 (automation off) · close 15:40");
-  assert.equal(eodScheduleLabel({ nowMins: 933, env: off }), "CARRY INSTRUCTION WINDOW (15:31–15:37 IST) · automation off · EOD alerts until 15:38 · close 15:40");
-  assert.equal(eodScheduleLabel({ nowMins: 939, env: off }), "FINAL MINUTES · EOD alerts until 15:38 · close 15:40 IST");
-  assert.equal(eodScheduleLabel({ nowMins: 950, env: off }), "MARKET CLOSED · EOD DECISION SETTLED AT 15:40 IST (Active until 23:00 IST)");
-  assert.equal(eodScheduleLabel({ nowMins: 500, env: off }), "PRE-MARKET · AWAITING 09:15 IST OPEN");
+  assert.equal(eodScheduleLabel({ nowMins: 600, env: off, isoDate: "2026-11-12" }), "MONITORING · EOD alerts 14:15–15:38 · carry instruction 15:31–15:37 (automation off) · close 15:40 IST");
+  assert.equal(eodScheduleLabel({ nowMins: 900, env: off, isoDate: "2026-11-12" }), "EOD ALERT WINDOW (14:15–15:38 IST) · carry instruction 15:31–15:37 (automation off) · close 15:40");
+  assert.equal(eodScheduleLabel({ nowMins: 933, env: off, isoDate: "2026-11-12" }), "CARRY INSTRUCTION WINDOW (15:31–15:37 IST) · automation off · EOD alerts until 15:38 · close 15:40");
+  assert.equal(eodScheduleLabel({ nowMins: 939, env: off, isoDate: "2026-11-12" }), "FINAL MINUTES · EOD alerts until 15:38 · close 15:40 IST");
+  assert.equal(eodScheduleLabel({ nowMins: 950, env: off, isoDate: "2026-11-12" }), "MARKET CLOSED · EOD DECISION SETTLED AT 15:40 IST (Active until 23:00 IST)");
+  assert.equal(eodScheduleLabel({ nowMins: 500, env: off, isoDate: "2026-11-12" }), "PRE-MARKET · AWAITING 09:15 IST OPEN");
   const on = { CARRY_BRIDGE_ENABLED: "true", FLOW_BRIDGE_URL: "https://a.test/x", FLOW_BRIDGE_SECRET: "s", CARRY_WINDOW_START: "15:32", CARRY_WINDOW_END: "15:36" };
-  assert.equal(eodScheduleLabel({ nowMins: 931, env: on }), "EOD ALERT WINDOW (14:15–15:38 IST) · carry instruction 15:32–15:36 · close 15:40");
-  assert.equal(eodScheduleLabel({ nowMins: 933, env: on }), "CARRY INSTRUCTION WINDOW (15:32–15:36 IST) · EOD alerts until 15:38 · close 15:40");
+  assert.equal(eodScheduleLabel({ nowMins: 931, env: on, isoDate: "2026-11-12" }), "EOD ALERT WINDOW (14:15–15:38 IST) · carry instruction 15:32–15:36 · close 15:40");
+  assert.equal(eodScheduleLabel({ nowMins: 933, env: on, isoDate: "2026-11-12" }), "CARRY INSTRUCTION WINDOW (15:32–15:36 IST) · EOD alerts until 15:38 · close 15:40");
   const r = calculateEODDecision({ ...eodBase, timeline: closing(300000), nowMins: 905 });
   assert.doesNotMatch(r.statusLabel, /15:00 - 15:25/);
   assert.match(r.statusLabel, /EOD ALERT WINDOW/);

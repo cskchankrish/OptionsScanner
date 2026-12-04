@@ -11,7 +11,7 @@ test("volume profile: per-minute futures volume at spot price; resets and the au
     m: [555, 556, 557, 558, 916, 931, 932],
     s: [25200, 25210, 25230, 25240, 25300, 25260, 25260],
     v: [5000000, 1000, 3000, 4000, 9000, 9500, 10500], // 09:15 carries yesterday's cumulative volume
-  });
+  }, { isoDate: "2026-11-20" });
   // 09:16 is the volume reset (not counted), 15:16 is inside the auction freeze (skipped):
   // counted = 2000 (09:17 @ 25230) + 1000 (09:18 @ 25240) + 500 (15:31) + 1000 (15:32)
   assert.equal(p.vol, 4500);

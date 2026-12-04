@@ -7,6 +7,7 @@
  * both call it, and the timeline reader for the repair is injected.
  */
 import { getSessionKindForDate, nextIsoDate } from "./marketCalendar.js";
+import { weekdayClock, REGIME } from "./sessionClock.js";
 
 export function normalizeDateToIso(dateStr) {
   if (!dateStr || typeof dateStr !== "string") return "";
@@ -555,12 +556,23 @@ export function isSessionDate(isoDate) {
   return ISO_RE.test(iso) && getSessionKindForDate(iso) !== "CLOSED";
 }
 
-/** Open / close / finalisation minutes (IST) of a session date; nulls for a closed date. */
+/**
+ * Open / close / finalisation minutes (IST) of a session date; nulls for a closed date.
+ * Weekday close by date (src/sessionClock.js): 15:40 until 4-Dec-2026, 15:45 from 7-Dec-2026. The
+ * verdict still becomes final at 15:38 (after the unchanged 15:31–15:37 carry window). From
+ * 7-Dec-2026 the official close is published only after the 15:30–15:40 auction, so
+ * `lockVerdictAtFinal`: the 15:38 verdict is held and the row is finalised once the official
+ * close is in (or at the 15:45 close), so the record keeps the verdict that was acted on and
+ * the official close as its entry.
+ */
 export function eodSessionTimes(isoDate) {
   const kind = getSessionKindForDate(isoDate);
-  if (kind === "MUHURAT") return { kind, openMins: 840, closeMins: 960, finalMins: EOD_FINAL_MINS_MUHURAT, closeTimeStr: "16:00" };
-  if (kind === "WEEKDAY") return { kind, openMins: 555, closeMins: 940, finalMins: EOD_FINAL_MINS_WEEKDAY, closeTimeStr: "15:40" };
-  return { kind, openMins: null, closeMins: null, finalMins: null, closeTimeStr: null };
+  if (kind === "MUHURAT") return { kind, openMins: 840, closeMins: 960, finalMins: EOD_FINAL_MINS_MUHURAT, closeTimeStr: "16:00", lockVerdictAtFinal: false };
+  if (kind === "WEEKDAY") {
+    const c = weekdayClock(isoDate);
+    return { kind, openMins: c.openMins, closeMins: c.closeMins, finalMins: EOD_FINAL_MINS_WEEKDAY, closeTimeStr: c.closeTimeStr, regime: c.regime, lockVerdictAtFinal: c.regime === REGIME.CAS_1545 };
+  }
+  return { kind, openMins: null, closeMins: null, finalMins: null, closeTimeStr: null, lockVerdictAtFinal: false };
 }
 
 /** The next session date after isoDate by the calendar (closed weekend days and exchange holidays skipped). */
@@ -653,16 +665,21 @@ export function sessionOpenTick(timeline, isoDate) {
   return { spot: Number(first.spot), minutes: m, time: first.time || hhmmOf(m) };
 }
 
-/** NSE closing-auction freeze of the spot index (src/flowCalc.js SPOT_FREEZE_START_MINS / _END_MINS). */
+/**
+ * NSE closing-auction freeze of the spot index, 3-Aug..4-Dec-2026 (src/sessionClock.js has the
+ * window of each date: 15:15–15:29 then; 15:31–15:40 from 7-Dec-2026, close printed from 15:41).
+ */
 export const EOD_SPOT_FREEZE_START_MINS = 915; // 15:15
 export const EOD_SPOT_FREEZE_END_MINS = 930; // 15:30 (exclusive): the closing print appears from here
 
 /**
- * The spot value repeated across the 15:15–15:29 freeze-window ticks (the most frequent value;
- * ties → the later one), or null when the window has no real tick.
+ * The spot value repeated across the freeze-window ticks of `isoDate` (15:15–15:29, or 15:31–15:40
+ * from 7-Dec-2026; the most frequent value, ties → the later one), or null when the window has no
+ * real tick. Without a date: today's window.
  */
-export function frozenWindowSpot(timeline) {
-  const ticks = realTicksAsc(timeline, EOD_SPOT_FREEZE_START_MINS, EOD_SPOT_FREEZE_END_MINS - 1);
+export function frozenWindowSpot(timeline, isoDate) {
+  const c = weekdayClock(isoDate);
+  const ticks = realTicksAsc(timeline, c.spotFreezeStartMins, c.spotFreezeEndMins - 1);
   if (!ticks.length) return null;
   const counts = new Map();
   let best = null;
@@ -678,17 +695,17 @@ export function frozenWindowSpot(timeline) {
 
 /**
  * The day's closing print (weekday sessions only): the LAST real tick (not synthetic,
- * isLiveTick !== false, spot > 0) with 15:30 ≤ minutes ≤ the 15:40 session close that is not
- * flagged `spotFrozen` and whose spot differs from the freeze-window value (older days carry no
- * flag). Never a tick inside 15:15–15:29. Null when no such tick exists, and always null for the
+ * isLiveTick !== false, spot > 0) from the end of the freeze window to the session close (15:30–15:40
+ * until 4-Dec-2026; 15:41–15:45 from 7-Dec-2026) that is not flagged `spotFrozen` and whose spot
+ * differs from the freeze-window value (older days carry no flag). Never a tick inside the freeze. Null when no such tick exists, and always null for the
  * Muhurat date (its auction window is not modelled) — the caller then keeps the stored entry.
  * @returns {{ spot: number, minutes: number, time: string } | null}
  */
 export function sessionClosingPrint(timeline, isoDate) {
   const t = eodSessionTimes(isoDate);
   if (t.kind !== "WEEKDAY") return null;
-  const frozen = frozenWindowSpot(timeline);
-  const candidates = realTicksAsc(timeline, EOD_SPOT_FREEZE_END_MINS, t.closeMins)
+  const frozen = frozenWindowSpot(timeline, isoDate);
+  const candidates = realTicksAsc(timeline, weekdayClock(isoDate).spotFreezeEndMins, t.closeMins)
     .filter(pt => pt.spotFrozen !== true && (frozen == null || Number(pt.spot) !== frozen));
   const last = candidates[candidates.length - 1];
   if (!last) return null;
@@ -843,10 +860,35 @@ export function healMisdatedResolutions(rows) {
 }
 
 /** A past row still IN_PROGRESS never received a final verdict (no refresh at or after 15:38 that day). */
-export function settleStaleProvisionalRows(rows, todayIso) {
+export function settleStaleProvisionalRows(rows, todayIso, timelinesByDate = null) {
   return rows.map(r => {
     if (!r || r.outcome !== "IN_PROGRESS" || !(r.isoDate < todayIso)) return r;
     const t = eodSessionTimes(r.isoDate);
+    if (r.verdictLock && t.lockVerdictAtFinal) {
+      // From 7-Dec-2026 the verdict held at 15:38 is what the carry window acted on: a row whose
+      // final refresh never landed (a missed 15:45 push or save) is finalised from it, with the
+      // day's official close from its timeline when that is readable, else the last real spot
+      // recorded (flagged unverified).
+      const tl = timelinesByDate && Array.isArray(timelinesByDate[r.isoDate]) ? timelinesByDate[r.isoDate] : null;
+      const print = tl ? sessionClosingPrint(tl, r.isoDate) : null;
+      const stored = Number(r.entrySpot) > 0 ? Number(r.entrySpot) : null;
+      const entrySpot = print ? print.spot : stored;
+      const out = {
+        ...r,
+        ...pickVerdict(r.verdictLock),
+        entrySpot,
+        nextDayOpen: null,
+        gapPts: null,
+        outcome: isCarryRow(r.verdictLock) ? (entrySpot != null ? "PENDING" : "UNRESOLVED") : "PRESERVED_CASH",
+        provisional: false,
+        notes: print
+          ? `Decision finalized the next session (verdict as at ${r.verdictLock.at} IST; entry = the official close, ${print.time} tick).`
+          : `Decision finalized the next session (verdict as at ${r.verdictLock.at} IST). Entry unverified: no refresh after the official close was saved that day; ${entrySpot != null ? `entry ${entrySpot} is the last real spot recorded` : "no real spot was recorded, entry left empty"}.`,
+      };
+      if (print) delete out.entryUnverified;
+      else out.entryUnverified = true;
+      return out;
+    }
     return {
       ...r,
       provisional: false,
@@ -869,10 +911,13 @@ export function eodUnresolvedLabel(row) {
 
 /**
  * A refresh may finalise today's row only when its spot is NSE's real underlying value (not the
- * display fallback) AND the NSE data time is at or after the end of the closing-session freeze:
- * 15:30 on a weekday; on the Muhurat date the same margin before its finalisation minute (15:50).
- * If no such refresh has arrived by more than this many minutes after the close (weekday: after
- * 15:50), the row is finalised anyway and flagged `entryUnverified`.
+ * display fallback) AND the NSE data time is at or after the official close's publication: 15:30
+ * on a weekday until 4-Dec-2026, 15:40 from 7-Dec-2026 (after the 15:30–15:40 auction); on the
+ * Muhurat date the same margin before its finalisation minute (15:50).
+ * If no such refresh has arrived by more than this many minutes after the close (weekday until
+ * 4-Dec-2026: after 15:50), the row is finalised anyway and flagged `entryUnverified`. From
+ * 7-Dec-2026 that fallback is the 15:45 close itself: the VM push stops there, so no later refresh
+ * is guaranteed.
  */
 export const EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS = 10;
 
@@ -880,7 +925,23 @@ export const EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS = 10;
 export function eodFreshDataMins(isoDate) {
   const t = eodSessionTimes(isoDate);
   if (t.finalMins == null) return null;
+  if (t.kind === "WEEKDAY") return weekdayClock(isoDate).officialCloseMins;
   return t.finalMins - (EOD_FINAL_MINS_WEEKDAY - EOD_SPOT_FREEZE_END_MINS);
+}
+
+/** True once a row that has no verified closing data may be finalised anyway (see above). */
+function eodFallbackDue(t, nowMins) {
+  const n = Number(nowMins);
+  if (t.lockVerdictAtFinal) return n >= t.closeMins;
+  return n > t.closeMins + EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS;
+}
+
+/** The row fields that make up the verdict (held at 15:38 from 7-Dec-2026). */
+const EOD_VERDICT_FIELDS = ["verdict", "bias", "score", "conviction", "sizing", "floor", "roof", "pcr", "deltaPcr", "pcrWarning", "action", "keyReasons"];
+function pickVerdict(src) {
+  const o = {};
+  for (const k of EOD_VERDICT_FIELDS) o[k] = src?.[k];
+  return o;
 }
 
 const NSE_TS_MONTHS = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" };
@@ -902,7 +963,7 @@ export function nseTimestampIstMinutes(s, expectIso = null) {
 function unverifiedReason({ spotNum, nseDataMins, freshMins }) {
   if (spotNum == null) return "NSE sent no underlying value (spot)";
   if (!Number.isFinite(nseDataMins)) return "NSE data time unknown";
-  return `NSE data time ${hhmmOf(nseDataMins)} is before ${hhmmOf(freshMins)} (closing-session freeze)`;
+  return `NSE data time ${hhmmOf(nseDataMins)} is before ${hhmmOf(freshMins)} (official close not yet published)`;
 }
 
 // ── Today's row ──────────────────────────────────────────────────────────────
@@ -922,7 +983,7 @@ function unverifiedReason({ spotNum, nseDataMins, freshMins }) {
  * carries UNRESOLVED, cash rows PRESERVED_CASH). A non-real spot is never recorded as entrySpot.
  * Both facts default to "not verified".
  */
-export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing = null, extra = null, spotIsReal = false, nseDataMins = null }) {
+export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing = null, extra = null, spotIsReal = false, nseDataMins = null, closingPrint = null, staleSpot = null }) {
   if (!eodDecision || !isSessionDate(todayIso)) return null;
   const t = eodSessionTimes(todayIso);
   const prev = existing && eodRowIso(existing) === todayIso ? existing : null;
@@ -931,11 +992,18 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
   const spotNum = spotIsReal === true && Number(spot) > 0 ? Number(spot) : null;
   const freshMins = eodFreshDataMins(todayIso);
   const dataMins = nseDataMins == null || nseDataMins === "" ? NaN : Number(nseDataMins);
-  const verified = spotNum != null && Number.isFinite(dataMins) && dataMins >= freshMins;
+  // From 7-Dec-2026 (held-verdict regime) a spot equal to the stale 15:30 print is never the
+  // official close, whatever its time; the day's timeline closing print (a 15:41–15:45 tick that
+  // differs from that print) also verifies it.
+  const notStale = !(t.lockVerdictAtFinal && Number(staleSpot) > 0 && spotNum === Number(staleSpot));
+  const timeVerified = spotNum != null && Number.isFinite(dataMins) && dataMins >= freshMins && notStale;
+  const printSpot = t.lockVerdictAtFinal && Number(closingPrint?.spot) > 0 ? Number(closingPrint.spot) : null;
+  const verified = timeVerified || printSpot != null;
+  const verifiedSpot = timeVerified ? spotNum : printSpot;
   const pastFinal = Number(nowMins) >= t.finalMins;
   // A row finalised by the fallback without any real spot may still take a later real one.
   const refillable = !prevFinal || (spotNum != null && prev.entryUnverified === true && !(Number(prev.entrySpot) > 0));
-  const fallback = pastFinal && !verified && refillable && Number(nowMins) > t.closeMins + EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS;
+  const fallback = pastFinal && !verified && refillable && eodFallbackDue(t, nowMins);
   const isFinal = pastFinal && (verified || fallback);
 
   const snapshot = {
@@ -960,11 +1028,18 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
     source: "recorded",
   };
 
+  // From 7-Dec-2026 the verdict reached at 15:38 (what the carry window acted on) is held while
+  // the row waits for the official close; the final row keeps it.
+  const heldVerdict = t.lockVerdictAtFinal && pastFinal
+    ? (prev?.verdictLock || { at: timeStr || hhmmOf(Number(nowMins)), ...pickVerdict(snapshot) })
+    : null;
+
   if (!isFinal) {
     if (prevFinal) return prev; // never downgrade a final row
     return {
       ...(prev || {}),
       ...snapshot,
+      ...(heldVerdict ? { ...pickVerdict(heldVerdict), verdictLock: heldVerdict } : {}),
       entrySpot: spotNum ?? prev?.entrySpot ?? null,
       nextDayOpen: null,
       gapPts: null,
@@ -979,9 +1054,12 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
     return { ...prev, floor: floorStrike || prev.floor, roof: roofStrike || prev.roof };
   }
 
-  const isCarry = eodDecision.bias === "BULLISH" || eodDecision.bias === "BEARISH";
+  const decided = heldVerdict ? { ...snapshot, ...pickVerdict(heldVerdict), verdictLock: heldVerdict } : snapshot;
+  const isCarry = decided.bias === "BULLISH" || decided.bias === "BEARISH";
   const frozenEntry = prevFinal && Number(prev.entrySpot) > 0 ? Number(prev.entrySpot) : null;
-  const finalNote = `Decision finalized at ${timeStr || hhmmOf(Number(nowMins))} (verdict final from ${hhmmOf(t.finalMins)} IST; session close ${t.closeTimeStr} IST).`;
+  const finalNote = heldVerdict
+    ? `Decision finalized at ${timeStr || hhmmOf(Number(nowMins))} (verdict as at ${heldVerdict.at} IST, final from ${hhmmOf(t.finalMins)}; entry = the official close; session close ${t.closeTimeStr} IST).`
+    : `Decision finalized at ${timeStr || hhmmOf(Number(nowMins))} (verdict final from ${hhmmOf(t.finalMins)} IST; session close ${t.closeTimeStr} IST).`;
   let entrySpot;
   let entryUnverified;
   let notes;
@@ -990,7 +1068,7 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
     entryUnverified = prev.entryUnverified === true;
     notes = entryUnverified && prev.notes ? prev.notes : finalNote;
   } else if (verified) {
-    entrySpot = spotNum;
+    entrySpot = verifiedSpot;
     entryUnverified = false;
     notes = finalNote;
   } else {
@@ -999,11 +1077,11 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
     entrySpot = spotNum ?? prevReal;
     entryUnverified = true;
     const why = unverifiedReason({ spotNum, nseDataMins: dataMins, freshMins });
-    notes = `${finalNote} Entry unverified: no refresh from ${hhmmOf(t.finalMins)} to ${hhmmOf(t.closeMins + EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS)} IST had a real NSE spot with data time at or after ${hhmmOf(freshMins)} (this refresh: ${why}); ${entrySpot != null ? `entry ${entrySpot} is the last real spot recorded` : "no real spot was recorded, entry left empty"}.`;
+    notes = `${finalNote} Entry unverified: no refresh from ${hhmmOf(t.finalMins)} to ${hhmmOf(t.lockVerdictAtFinal ? t.closeMins : t.closeMins + EOD_FINAL_FALLBACK_AFTER_CLOSE_MINS)} IST had a real NSE spot with data time at or after ${hhmmOf(freshMins)} (this refresh: ${why}); ${entrySpot != null ? `entry ${entrySpot} is the last real spot recorded` : "no real spot was recorded, entry left empty"}.`;
   }
   const out = {
     ...(prev || {}),
-    ...snapshot,
+    ...decided,
     entrySpot,
     nextDayOpen: null,
     gapPts: null,
@@ -1023,10 +1101,13 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
 export function reconcileEodHistory({ history, todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, todayTimeline = [], timelinesByDate = null, limit = 60, spotIsReal = false, nseDataMins = null }) {
   let rows = healMisdatedResolutions(sanitizeEodHistory(history));
   if (!isSessionDate(todayIso)) return rows.slice(0, limit);
-  rows = settleStaleProvisionalRows(rows, todayIso);
+  rows = settleStaleProvisionalRows(rows, todayIso, timelinesByDate);
   const idx = rows.findIndex(r => r.isoDate === todayIso);
   const existing = idx >= 0 ? rows[idx] : null;
-  const todayRow = buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing, spotIsReal, nseDataMins });
+  const lockDay = eodSessionTimes(todayIso).lockVerdictAtFinal;
+  const closingPrint = lockDay ? sessionClosingPrint(todayTimeline || [], todayIso) : null;
+  const staleSpot = lockDay ? frozenWindowSpot(todayTimeline || [], todayIso) : null;
+  const todayRow = buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing, spotIsReal, nseDataMins, closingPrint, staleSpot });
   if (todayRow && todayRow !== existing) {
     if (idx >= 0) rows[idx] = todayRow;
     else rows.push(todayRow);

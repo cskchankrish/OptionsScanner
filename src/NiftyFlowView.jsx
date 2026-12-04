@@ -18,7 +18,8 @@ import {
 import {
   classifyFuturesQuadrant,
 } from "./smartMoneyFusion.js";
-import { isSpotFrozenAt } from "./flowCalc.js";
+import { isSpotFrozenAt, closingAuctionNote } from "./flowCalc.js";
+import { fnoCloseMinsFor, fnoCloseTimeStrFor } from "./sessionClock.js";
 import { parseCalibratedPlan, isCalibratedSessions, calibratedPlanTiming } from "./planDocV2.js";
 import { PlanDocHalves, isStructuredPlan } from "./PlanDocHalves.jsx";
 import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
@@ -124,12 +125,14 @@ function getMarketSessionStatus() {
   }
 
   // Weekday (Mon-Fri)
-  const isWithinHours = mins >= 555 && mins <= 940;
+  // F&O close by date: 15:40 until 4-Dec-2026, 15:45 from 7-Dec-2026 (src/sessionClock.js).
+  const closeMins = fnoCloseMinsFor();
+  const isWithinHours = mins >= 555 && mins <= closeMins;
   let reason = "";
   if (mins < 555) {
     reason = "Pre-market · Resumes 09:15 AM (Previous Session Preserved)";
-  } else if (mins > 940) {
-    reason = "Market Closed · Settled at 15:40 IST (Preserved until Next Market Open 09:15 AM)";
+  } else if (mins > closeMins) {
+    reason = `Market Closed · Settled at ${fnoCloseTimeStrFor()} IST (Preserved until Next Market Open 09:15 AM)`;
   }
 
   return { isAutoActive: isWithinHours, reason };
@@ -482,7 +485,12 @@ function NiftyIntradayLineChart({
     (points.length > 0 && points.every(p => (p.minutes || 0) >= 800));
 
   const startMin = isSundayChart ? 840 : 555; // 14:00 on Sunday Muhurat, 09:15 on weekdays
-  const endMin = isSundayChart ? 960 : 940;   // 16:00 on Sunday Muhurat, 15:40 on weekdays
+  // 16:00 on Sunday Muhurat; on weekdays the F&O close: 15:45 when the session has ticks after
+  // 15:40 (from 7-Dec-2026) or is still being drawn under today's 15:45 close; a session that
+  // ended at 15:40 (before 7-Dec-2026) keeps its 15:40 axis.
+  const lastPointMin = points.reduce((a, p) => Math.max(a, p.minutes || 0), 0);
+  const weekdayEnd = lastPointMin > 940 || (lastPointMin < 940 && fnoCloseMinsFor() === 945) ? 945 : 940;
+  const endMin = isSundayChart ? 960 : weekdayEnd;
   const spanMin = endMin - startMin;
 
   const xPos = (m) => padLeft + ((Math.max(startMin, Math.min(endMin, m)) - startMin) / spanMin) * plotW;
@@ -570,7 +578,7 @@ function NiftyIntradayLineChart({
         { label: "13:00", min: 780 },
         { label: "14:00", min: 840 },
         { label: "15:00", min: 900 },
-        { label: "15:40", min: 940 },
+        { label: endMin === 945 ? "15:45" : "15:40", min: endMin },
       ];
 
   const latestPoint = points[points.length - 1];
@@ -1086,7 +1094,7 @@ function NiftyIntradayLineChart({
               </span>
             </div>
             <div style={{ fontSize: isMobile ? 10.5 : 12, color: t.textMuted, marginTop: 3, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <span>09:15 → 15:40 IST · Drag timeline to inspect live 5-minute cumulative writing delta</span>
+              <span>09:15 → {fnoCloseTimeStrFor()} IST · Drag timeline to inspect live 5-minute cumulative writing delta</span>
               {hasRedis && (
                 <span style={{
                   fontSize: isMobile ? 9.5 : 10.5,
@@ -1286,7 +1294,7 @@ function NiftyIntradayLineChart({
               <span>
                 <strong style={{ color: t.text }}>Spot:</strong> <span style={{ fontFamily: "monospace", fontWeight: 700 }}>₹{hovered.spot.toLocaleString("en-IN")}</span>
                 {(hovered.spotFrozen || isSpotFrozenAt(hovered.minutes)) && (
-                  <span style={{ marginLeft: 4, fontSize: 9.5, fontWeight: 800, color: "#d97706" }} title="NSE closing auction: the NIFTY spot index does not update 15:15–15:30 IST; futures and options keep trading until 15:40.">
+                  <span style={{ marginLeft: 4, fontSize: 9.5, fontWeight: 800, color: "#d97706" }} title={`NSE closing auction: ${closingAuctionNote()}; futures and options keep trading until ${fnoCloseTimeStrFor()}.`}>
                     ❄ frozen · closing auction
                   </span>
                 )}
@@ -1367,7 +1375,7 @@ function NiftyIntradayLineChart({
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
             <div>
               <div style={{ fontSize: 16, fontWeight: 900, color: t.text }}>
-                📈 Fullscreen Intraday Line Graph (09:15 → 15:40)
+                📈 Fullscreen Intraday Line Graph (09:15 → {fnoCloseTimeStrFor()})
               </div>
               <div style={{ fontSize: 11, color: t.textMuted }}>
                 Spot: ₹{spot.toLocaleString("en-IN")} · Swipe horizontally to pan
@@ -1436,7 +1444,7 @@ function mergeTimelineArrays(localArr = [], serverArr = []) {
   const nowMins = nowIst.getHours() * 60 + nowIst.getMinutes();
   const isSunday = isMuhuratSessionToday(); // the Muhurat session, not any calendar Sunday
   const openMins = isSunday ? 840 : 555;
-  const closeMins = isSunday ? 960 : 940;
+  const closeMins = isSunday ? 960 : fnoCloseMinsFor();
   const isLive = sessionStatus.isAutoActive;
 
   for (const item of (Array.isArray(localArr) ? localArr : [])) {

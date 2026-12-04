@@ -21,11 +21,9 @@ import { isFreshPushedSnapshot } from "../src/upstoxBundle.js";
 import { convertUpstoxBackfill } from "../src/upstoxBackfill.js";
 
 import { firstLiveIndexByVolume } from "../src/sessionOpen.js";
+import { fnoCloseMinsFor, fnoCloseTimeStrFor, weekdayClock, istIsoDate } from "../src/sessionClock.js";
 import {
-  SPOT_FREEZE_START_MINS,
-  SPOT_FREEZE_END_MINS,
-  FNO_CLOSE_MINS,
-  CLOSING_AUCTION_NOTE,
+  closingAuctionNote,
   isSpotFrozenAt,
   spotWindowTouchesAuction,
   decomposeWritingDelta,
@@ -373,7 +371,7 @@ export async function redisRestDel(key) {
 
 // ── EOD carry radar schedule ──
 // Scheduled alerts run 14:15–15:38 IST: 15-minute slots 14:15, 14:30, 14:45, 15:00, then
-// 5-minute slots 15:05 … 15:35 (15:35 = last scheduled update before the 15:40 close).
+// 5-minute slots 15:05 … 15:35 (15:35 = last scheduled update before the F&O close: 15:40, 15:45 from 7-Dec-2026).
 export const EOD_WINDOW_START_MINS = 855; // 14:15 IST
 export const EOD_WINDOW_END_MINS = 938; // 15:38 IST
 export const EOD_FIVE_MIN_SLOTS_FROM = 905; // 15:05 IST
@@ -785,10 +783,12 @@ export function getMarketSessionInfo(nowMs = Date.now()) {
       : isHoliday || day === 5 ? "Next Trading Day 09:15 IST" : "Monday 09:15 IST";
   } else {
     // Weekday (Mon - Fri)
-    isLiveMarket = (mins >= 555 && mins <= 940);
-    isPostMarketSettled = (mins > 940);
+    // F&O close by date (src/sessionClock.js): 15:40 until 4-Dec-2026, 15:45 from 7-Dec-2026.
+    const closeMins = fnoCloseMinsFor(ist.date, nowMs);
+    isLiveMarket = (mins >= 555 && mins <= closeMins);
+    isPostMarketSettled = (mins > closeMins);
     isPreMarket = (mins < 555);
-    tradingWindow = "09:15 - 15:40 IST";
+    tradingWindow = `09:15 - ${fnoCloseTimeStrFor(ist.date, nowMs)} IST`;
     nextOpenDescription = mins < 555 ? "Opens Today 09:15 IST" : "Next Trading Day 09:15 IST";
   }
 
@@ -1144,7 +1144,11 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
   // empty and the row is marked "open not recorded".
   let timelinesByDate = null;
   if (REDIS_URL && REDIS_TOKEN) {
-    const need = cashCheckDatesNeeded(sanitizeEodHistory(history), todayIso).slice(0, 10);
+    const clean = sanitizeEodHistory(history);
+    // Plus the day of a held-verdict row (7-Dec-2026 on) still IN_PROGRESS from an earlier session:
+    // its official close is read from that day's timeline (settleStaleProvisionalRows).
+    const heldDays = clean.filter(r => r && r.outcome === "IN_PROGRESS" && r.verdictLock && r.isoDate < todayIso).map(r => r.isoDate);
+    const need = [...new Set([...heldDays, ...cashCheckDatesNeeded(clean, todayIso)])].slice(0, 10);
     if (need.length) {
       const read = eodRepairTimelineReader(todayIso, timeline);
       timelinesByDate = {};
@@ -1349,8 +1353,8 @@ async function syncRedisHistory(today) {
   const sessionInfo = getMarketSessionInfo();
   const isSunday = sessionInfo.isSunday;
   const openMins = isSunday ? 840 : 555;
-  const closeMins = isSunday ? 960 : 940;
-  const closeTimeStr = isSunday ? "16:00" : "15:40";
+  const closeMins = isSunday ? 960 : fnoCloseMinsFor(getISTIsoDateStr());
+  const closeTimeStr = isSunday ? "16:00" : fnoCloseTimeStrFor(getISTIsoDateStr());
   const nowMins = getISTMinutes();
 
   // Only reset session for a brand new trading day once live market trading actually begins
@@ -1462,7 +1466,7 @@ export function computeBackfillTicks(minutesData, { prevCloseDay = null, dataDat
       spot: r.spot,
       isLiveTick: false,
       backfilled: true,
-      ...(isSpotFrozenAt(r.minutes) && !isSunday ? { spotFrozen: true } : {}),
+      ...(isSpotFrozenAt(r.minutes, getISTIsoDateStr()) && !isSunday ? { spotFrozen: true } : {}),
       ...timelineFutFields(fm),
       ...(m.floorStrike > 0 && m.roofStrike > 0 ? { floor: m.floorStrike, roof: m.roofStrike } : {}),
     });
@@ -1562,8 +1566,8 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
   const sessionInfo = getMarketSessionInfo();
   const isSunday = sessionInfo.isSunday;
   const openMins = isSunday ? 840 : 555;
-  const closeMins = isSunday ? 960 : 940;
-  const closeTimeStr = isSunday ? "16:00" : "15:40";
+  const closeMins = isSunday ? 960 : fnoCloseMinsFor(getISTIsoDateStr());
+  const closeTimeStr = isSunday ? "16:00" : fnoCloseTimeStrFor(getISTIsoDateStr());
 
   const fut = timelineFutFields(futuresMetrics);
   // Floor / roof strikes at this tick (used by the Turn Tracker for strike migration since an extreme).
@@ -1653,7 +1657,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
       netDiff: totPut - totCall,
       spot: spot,
       isLiveTick: true,
-      ...(isSpotFrozenAt(capMins) && !isSunday ? { spotFrozen: true } : {}),
+      ...(isSpotFrozenAt(capMins, getISTIsoDateStr()) && !isSunday ? { spotFrozen: true } : {}),
       ...fut,
       ...lv,
       ...nx,
@@ -1667,7 +1671,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
     last.time = tickTime;
     last.isLiveTick = true;
     delete last.backfilled; // a live reading replaces a rebuilt minute entirely
-    if (isSpotFrozenAt(capMins) && !isSunday) last.spotFrozen = true;
+    if (isSpotFrozenAt(capMins, getISTIsoDateStr()) && !isSunday) last.spotFrozen = true;
     if (fut.futPrice !== undefined) Object.assign(last, fut);
     Object.assign(last, lv);
     // A refresh whose next-chain fetch failed keeps the values an earlier refresh of this minute stored.
@@ -1720,7 +1724,7 @@ function fmtPts(n) {
 
 /**
  * 30-minute macro turn engine (2 × 15-minute clock candles).
- * - Candles never end after the current tick or after the 15:40 F&O close.
+ * - Candles never end after the current tick or after the F&O close (15:40; 15:45 from 7-Dec-2026).
  * - Each candle needs ≥ MACRO_MIN_TICKS_PER_CANDLE live ticks.
  * - If the 30-minute window touches the 15:15–15:30 closing-auction freeze (or straddles the
  *   15:30 auction print), price is measured with FUTURES (futPrice) instead of spot; if
@@ -1729,7 +1733,8 @@ function fmtPts(n) {
  *   for a bull trap, put writing up for a bear trap). Unwinding-driven or mixed flow is
  *   described honestly and does not trigger.
  */
-export function detectMacroTurn({ timeline = [], spot, floorStrike, roofStrike }) {
+export function detectMacroTurn({ timeline = [], spot, floorStrike, roofStrike, isoDate = null }) {
+  const sessionIso = isoDate || getISTIsoDateStr(); // the session's own clock (replays of older days pass theirs)
   const ticks = (Array.isArray(timeline) ? timeline : [])
     .filter(pt => pt && Number.isFinite(Number(pt.minutes)))
     .slice()
@@ -1743,7 +1748,8 @@ export function detectMacroTurn({ timeline = [], spot, floorStrike, roofStrike }
   }
 
   const tNow = ticks[ticks.length - 1];
-  const nowMins = Math.min(tNow.minutes || 0, FNO_CLOSE_MINS);
+  const fnoClose = fnoCloseMinsFor(sessionIso);
+  const nowMins = Math.min(tNow.minutes || 0, fnoClose);
 
   const currentSlotStart = Math.floor(nowMins / 15) * 15;
   const minsIntoSlot = nowMins - currentSlotStart;
@@ -1762,17 +1768,17 @@ export function detectMacroTurn({ timeline = [], spot, floorStrike, roofStrike }
     c2Start = currentSlotStart;
     c2End = currentSlotStart + 15;
   }
-  // Never build a candle that ends after the current tick or after the 15:40 close.
-  c2End = Math.min(c2End, nowMins, FNO_CLOSE_MINS);
+  // Never build a candle that ends after the current tick or after the F&O close.
+  c2End = Math.min(c2End, nowMins, fnoClose);
 
   const c1Label = `C1 (${toClockTimeStr(c1Start)}-${toClockTimeStr(c1End)})`;
   const c2Label = `C2 (${toClockTimeStr(c2Start)}-${toClockTimeStr(c2End)})`;
   const windowStr = `${toClockTimeStr(c1Start)}-${toClockTimeStr(c2End)}`;
 
-  const touchesAuction = spotWindowTouchesAuction(c1Start, c2End);
+  const touchesAuction = spotWindowTouchesAuction(c1Start, c2End, sessionIso);
   const priceKey = touchesAuction ? "futPrice" : "spot";
   const priceName = touchesAuction ? "Futures" : "Spot";
-  const auctionNote = touchesAuction ? ` (${CLOSING_AUCTION_NOTE}; price measured on NIFTY futures)` : "";
+  const auctionNote = touchesAuction ? ` (${closingAuctionNote(sessionIso)}; price measured on NIFTY futures)` : "";
 
   // Data coverage of THIS window first: never read a turn across a hole in the timeline.
   const coverage = windowCoverage(ticks, c1Start, c2End, { label: `the 30-min radar window ${windowStr}` });
@@ -2079,18 +2085,19 @@ function analyzeSmartMoney({ strikes, spot, floorStrike, roofStrike, intradayHis
 /**
  * Weekday EOD status label built from the schedule constants: EOD radar alerts
  * EOD_WINDOW_START_MINS–EOD_WINDOW_END_MINS (14:15–15:38), the carry instruction window
- * (CARRY_WINDOW_START/END, default 15:31–15:37) and the F&O close (FNO_CLOSE_MINS, 15:40).
+ * (CARRY_WINDOW_START/END, default 15:31–15:37) and the F&O close (15:40, or 15:45 from 7-Dec-2026).
  */
-export function eodScheduleLabel({ nowMins, env = process.env } = {}) {
+export function eodScheduleLabel({ nowMins, env = process.env, nowMs = Date.now(), isoDate = null } = {}) {
   const hh = (m) => minsToHHMM(m);
   const carry = getCarryConfig(env);
   const cs = carry.windowStartMins;
   const ce = carry.windowEndMins;
   const alerts = `EOD alerts ${hh(EOD_WINDOW_START_MINS)}–${hh(EOD_WINDOW_END_MINS)}`;
   const carryTxt = `carry instruction ${hh(cs)}–${hh(ce)}${carry.enabled ? "" : " (automation off)"}`;
-  const close = `close ${hh(FNO_CLOSE_MINS)}`;
+  const fnoClose = fnoCloseMinsFor(isoDate || istIsoDate(nowMs));
+  const close = `close ${hh(fnoClose)}`;
   if (nowMins >= 1380 || nowMins < 555) return `PRE-MARKET · AWAITING ${hh(555)} IST OPEN`;
-  if (nowMins > FNO_CLOSE_MINS) return `MARKET CLOSED · EOD DECISION SETTLED AT ${hh(FNO_CLOSE_MINS)} IST (Active until 23:00 IST)`;
+  if (nowMins > fnoClose) return `MARKET CLOSED · EOD DECISION SETTLED AT ${hh(fnoClose)} IST (Active until 23:00 IST)`;
   if (nowMins < EOD_WINDOW_START_MINS) return `MONITORING · ${alerts} · ${carryTxt} · ${close} IST`;
   if (nowMins < cs) return `EOD ALERT WINDOW (${hh(EOD_WINDOW_START_MINS)}–${hh(EOD_WINDOW_END_MINS)} IST) · ${carryTxt} · ${close}`;
   if (nowMins <= ce) return `CARRY INSTRUCTION WINDOW (${hh(cs)}–${hh(ce)} IST)${carry.enabled ? "" : " · automation off"} · EOD alerts until ${hh(EOD_WINDOW_END_MINS)} · ${close}`;
@@ -2180,7 +2187,10 @@ export function calculateEODDecision({
   // (src/marketCalendar.js). dayOfWeek must be calendar-gated by the caller: 0 = the Muhurat
   // session, 6 = a closed weekend day (Saturday or an ordinary Sunday).
   muhuratTomorrow = false,
+  // The session's ISO date (default today, IST): the F&O close and the closing-auction window are by date.
+  sessionIsoDate = null,
 }) {
+  const sessionIso = sessionIsoDate || getISTIsoDateStr();
   const audit = [];
   const detailAudit = [];
 
@@ -2199,15 +2209,15 @@ export function calculateEODDecision({
   const isSaturday = (dayOfWeek === 6);
   const isFriday = (dayOfWeek === 5);
   const openMins = isSunday ? 840 : 555;
-  const closeMins = isSunday ? 960 : 940;
-  const closeTimeStr = isSunday ? "16:00" : "15:40";
+  const closeMins = isSunday ? 960 : fnoCloseMinsFor(sessionIso);
+  const closeTimeStr = isSunday ? "16:00" : fnoCloseTimeStrFor(sessionIso);
   const anchorTargetMins = isSunday ? 860 : 855; // 14:20 IST on Sunday Muhurat, 14:15 IST on weekdays
   const flowActivateMins = isSunday ? 880 : 870; // 14:40 IST on Sunday Muhurat, 14:30 IST on weekdays
   const flowAnchorStr = isSunday ? "14:20" : "14:15";
   const flowLabel = isSunday ? "Diwali Muhurat Closing Flow (14:20+)" : "Closing Hour Flow (14:15+)";
   const isSettledReview = isSaturday || (isSunday && (nowMins < 840 || nowMins > 960)) || (nowMins > closeMins);
   // The weekday spot index is frozen 15:15–15:30 for the NSE closing auction.
-  const spotFrozenNow = !isSunday && isSpotFrozenAt(nowMins);
+  const spotFrozenNow = !isSunday && isSpotFrozenAt(nowMins, sessionIso);
 
   // ═════════════ GROUP A · Options positioning level ═════════════
   let rawA = 0;
@@ -2311,7 +2321,7 @@ export function calculateEODDecision({
     levelStatus = "BEARISH";
     levelDetail = `Spot pinned at Roof resistance (${roofStrike})`;
   }
-  if (spotFrozenNow) levelDetail += ` [${CLOSING_AUCTION_NOTE}: last pre-auction spot]`;
+  if (spotFrozenNow) levelDetail += ` [${closingAuctionNote(sessionIso)}: last pre-auction spot]`;
   rawA += levelPts;
   detailAudit.push({
     label: "Spot vs Levels",
@@ -2494,7 +2504,7 @@ export function calculateEODDecision({
   let basisDetail = "basis unavailable";
   if (futuresMetrics && Number.isFinite(Number(futuresMetrics.rawBasis))) {
     if (spotFrozenNow) {
-      basisDetail = `basis not scored (${CLOSING_AUCTION_NOTE}; futures − frozen spot is not a basis)`;
+      basisDetail = `basis not scored (${closingAuctionNote(sessionIso)}; futures − frozen spot is not a basis)`;
     } else {
       const adj = Number(futuresMetrics.adjustedBasisSpread ?? 0);
       // Since-open basis change: null when there is no valid session anchor → "unavailable",
@@ -2630,7 +2640,7 @@ export function calculateEODDecision({
 
   const isDecisionWindow = isSunday
     ? (nowMins >= 900 && nowMins <= 960) // 15:00 to 16:00 IST on Sunday Muhurat
-    : (nowMins >= 885 && nowMins <= 940); // 14:45 to 15:40 IST on weekdays
+    : (nowMins >= 885 && nowMins <= closeMins); // 14:45 to the F&O close (15:40; 15:45 from 7-Dec-2026) on weekdays
 
   let statusLabel = "EARLY MONITORING";
   if (isSaturday) {
@@ -2650,7 +2660,7 @@ export function calculateEODDecision({
   } else {
     // Weekday label derived from the real schedule constants (12-Nov: the old fixed text said
     // "ACTIVE EXECUTION WINDOW (15:00 - 15:25 IST)", which matched nothing that actually runs).
-    statusLabel = eodScheduleLabel({ nowMins });
+    statusLabel = eodScheduleLabel({ nowMins, isoDate: sessionIso });
   }
 
   let verdict;
@@ -2894,7 +2904,7 @@ export default async function handler(req, res) {
         const sessionInfo = getMarketSessionInfo();
         const isSunday = sessionInfo.isSunday;
         const openMins = isSunday ? 840 : 555;
-        const closeMins = isSunday ? 960 : 940;
+        const closeMins = isSunday ? 960 : fnoCloseMinsFor(getISTIsoDateStr());
         const nowMins = getISTMinutes();
 
         const filterFn = pt => {
@@ -3695,7 +3705,7 @@ async function refreshLiveSnapshotCore({
 
     // Rolling-window (default 30m) futures quadrant from the stored per-minute ticks plus the
     // current reading (the current tick is appended to the timeline only after this point).
-    const sessionCloseMins = sessionInfo.isSunday ? 960 : 940;
+    const sessionCloseMins = sessionInfo.isSunday ? 960 : fnoCloseMinsFor(getISTIsoDateStr());
     const currentTickMins = Math.min(getISTMinutes(), sessionCloseMins);
     const intradayQuadrant = futuresMetrics && !futuresMetrics.isStale
       ? classifyIntradayFuturesQuadrant(intradayHistory, {
@@ -3727,8 +3737,9 @@ async function refreshLiveSnapshotCore({
     // A floor/roof "shift" right after the 15:30 auction print is the corridor re-centring on
     // the auction close, not price action; say so.
     const prevTickMins = intradayHistory.length ? intradayHistory[intradayHistory.length - 1].minutes : null;
-    if (!sessionInfo.isSunday && prevTickMins !== null && prevTickMins < SPOT_FREEZE_END_MINS && currentTickMins >= SPOT_FREEZE_END_MINS) {
-      const note = " (reference moved with the 15:30 closing-auction print — not a price move)";
+    const auctionPrintMins = weekdayClock(getISTIsoDateStr()).spotFreezeEndMins;
+    if (!sessionInfo.isSunday && prevTickMins !== null && prevTickMins < auctionPrintMins && currentTickMins >= auctionPrintMins) {
+      const note = ` (reference moved with the ${toClockTimeStr(auctionPrintMins)} closing-auction print — not a price move)`;
       if (floorShift.startsWith("Floor moved")) floorShift += note;
       if (roofShift.startsWith("Roof moved")) roofShift += note;
     }
@@ -3789,6 +3800,7 @@ async function refreshLiveSnapshotCore({
       isSunday: sessionInfo.isSunday,
       isLive: sessionInfo.isLiveMarket,
       snapshotAgeSec: 0,
+      isoDate: getISTIsoDateStr(),
     });
     const { _gapMins: dqGapMins, ...dataQuality } = dqFull;
     const panel = (ok, text) => ({ ok, text: text || null });
@@ -3809,7 +3821,7 @@ async function refreshLiveSnapshotCore({
     // Turn Tracker (Part 4): swing-extreme futures + options legs, stages NO TURN / EARLY / LIKELY
     // TURN / CONFIRMED. DISPLAY AND TELEGRAM ONLY — computed after fusion, vetoes, EOD scoring and
     // the snapshot fields the webhook reads; nothing reads it back. Never sent to the Algo.
-    const turnTracker = computeTurnTracker({ timeline });
+    const turnTracker = computeTurnTracker({ timeline, isoDate: getISTIsoDateStr() });
     dataQuality.panels.turnTracker = turnTracker.status === "INSUFFICIENT_DATA"
       ? panel(false, turnTracker.coverage?.text)
       : turnTracker.status === "OK" ? panel(true) : panel(null, turnTracker.message);
@@ -3882,7 +3894,7 @@ async function refreshLiveSnapshotCore({
 
     // Daily scorecard (src/scorecard.js) — MEASUREMENT ONLY. Runs after every decision above has
     // been made, reads only values already computed, makes no NSE call, and swallows its errors.
-    // Weekday sessions only (the measurement windows assume the 09:15–15:40 schedule).
+    // Weekday sessions only (the measurement windows assume the weekday schedule; close by date).
     if (REDIS_URL && REDIS_TOKEN && !isEodTest && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday) {
       try {
         const scStore = scStoreFromCommand(redisRestCommand);
@@ -3905,7 +3917,7 @@ async function refreshLiveSnapshotCore({
             futuresExpiry: futuresMetrics?.expiryDate || null,
             deps: {
               getTimeline: async () => timeline,
-              computeDataQuality: (tl) => computeDataQuality({ timeline: tl, nowMins: Math.min(scMins, 940), isSunday: false, isLive: false }),
+              computeDataQuality: (tl) => computeDataQuality({ timeline: tl, nowMins: Math.min(scMins, fnoCloseMinsFor(scDate)), isSunday: false, isLive: false, isoDate: scDate }),
               settings: scorecardSettings(),
               send: scSend,
             },
@@ -4248,6 +4260,7 @@ function getFallbackData(requestedExpiry = null) {
     timeline,
     dayOfWeek: 5, // Friday settled session
     nowMins: 940, // 15:40 IST closing settlement
+    sessionIsoDate: "2026-11-06",
     fusion: fallbackFusion,
   });
 

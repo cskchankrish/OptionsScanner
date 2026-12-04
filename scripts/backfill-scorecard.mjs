@@ -33,7 +33,7 @@ export function backfillDay(fixture, date, { captureNote } = {}) {
   for (const tick of TL) {
     const m = tick.minutes;
     const upTo = TL.filter((p) => p.minutes <= m);
-    const { _gapMins, ...dq } = computeDataQuality({ timeline: upTo, nowMins: m, isLive: false });
+    const { _gapMins, ...dq } = computeDataQuality({ timeline: upTo, nowMins: m, isLive: false, isoDate: date });
     const reading = {
       t: Date.parse(`${date}T00:00:00+05:30`) + m * 60000,
       minutes: m,
@@ -42,8 +42,8 @@ export function backfillDay(fixture, date, { captureNote } = {}) {
       futuresExpiry: fixture.futures?.expiryDate || null,
       dq: { state: dq.state, coveragePct: dq.coveragePct },
       fusion: { quadrant: tick.futQuadrant || null, scenario: null },
-      turn: computeTurnTracker({ timeline: TL, nowMins: m }),
-      radar: detectMacroTurn({ timeline: upTo, spot: tick.spot, floorStrike: fixture.floor, roofStrike: fixture.roof }),
+      turn: computeTurnTracker({ timeline: TL, nowMins: m, isoDate: date }),
+      radar: detectMacroTurn({ timeline: upTo, spot: tick.spot, floorStrike: fixture.floor, roofStrike: fixture.roof, isoDate: date }),
       eod: null,
     };
     const r = captureEvents(state, reading);
@@ -63,7 +63,7 @@ export function backfillDay(fixture, date, { captureNote } = {}) {
     dq: { ok: !(eod.unverifiedGroups || []).length, text: null },
     futuresExpiry: fixture.futures?.expiryDate || null,
   } : null;
-  const { _gapMins, ...dayDq } = computeDataQuality({ timeline: TL, nowMins: 940, isLive: false });
+  const { _gapMins, ...dayDq } = computeDataQuality({ timeline: TL, nowMins: 940, isLive: false, isoDate: date });
   const doc = buildDayDoc({
     date, events, finalEvent: final, series: compactSeries(TL), settings: { ...scorecardSettings({}), note: "settings of the current code, not of the day" },
     dataQuality: dayDq, cfg: getScorecardConfig({}), backfilled: true, futuresExpiry: fixture.futures?.expiryDate || null,

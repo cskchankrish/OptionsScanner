@@ -161,14 +161,28 @@ test("webhook (opt-in intraday mode): futures.quadrant drives the veto and its s
 // ═════════════ 2. Closing auction ═════════════
 
 test("closing auction: spot frozen 15:15–15:30, windows touching it are flagged", () => {
-  assert.equal(isSpotFrozenAt(914), false);
-  assert.equal(isSpotFrozenAt(915), true);
-  assert.equal(isSpotFrozenAt(929), true);
-  assert.equal(isSpotFrozenAt(930), false);
-  assert.equal(spotWindowTouchesAuction(885, 915), false, "a window ending at 15:15 is clean");
-  assert.equal(spotWindowTouchesAuction(900, 920), true);
-  assert.equal(spotWindowTouchesAuction(925, 936), true, "straddling the 15:30 print");
-  assert.equal(spotWindowTouchesAuction(931, 940), false);
+  const D = "2026-11-12";
+  assert.equal(isSpotFrozenAt(914, D), false);
+  assert.equal(isSpotFrozenAt(915, D), true);
+  assert.equal(isSpotFrozenAt(929, D), true);
+  assert.equal(isSpotFrozenAt(930, D), false);
+  assert.equal(spotWindowTouchesAuction(885, 915, D), false, "a window ending at 15:15 is clean");
+  assert.equal(spotWindowTouchesAuction(900, 920, D), true);
+  assert.equal(spotWindowTouchesAuction(925, 936, D), true, "straddling the 15:30 print");
+  assert.equal(spotWindowTouchesAuction(931, 940, D), false);
+});
+
+test("closing auction from 7-Dec-2026: spot live to 15:30, stale 15:31–15:40, close printed from 15:41", () => {
+  const D = "2026-12-07";
+  assert.equal(isSpotFrozenAt(915, D), false, "no 15:15 freeze any more");
+  assert.equal(isSpotFrozenAt(930, D), false, "15:30 is the last continuous print");
+  assert.equal(isSpotFrozenAt(931, D), true);
+  assert.equal(isSpotFrozenAt(940, D), true);
+  assert.equal(isSpotFrozenAt(941, D), false);
+  assert.equal(spotWindowTouchesAuction(900, 930, D), false, "a window ending at 15:30 is clean");
+  assert.equal(spotWindowTouchesAuction(900, 920, D), false);
+  assert.equal(spotWindowTouchesAuction(925, 936, D), true);
+  assert.equal(spotWindowTouchesAuction(936, 945, D), true, "straddling the published close");
 });
 
 test("macro turn: the 15:30 auction jump in spot is not a price move (futures used instead)", () => {
@@ -258,7 +272,7 @@ test("decomposeWritingDelta: writing, unwinding, mixed, unknown", () => {
 const eodBase = {
   spot: 24200, floorStrike: 24100, roofStrike: 24350,
   totPutWriting: 100000, totCallWriting: 100000, pcr: 1.05, deltaPcr: 1.10,
-  dayOfWeek: 3, nowMins: 915,
+  dayOfWeek: 3, nowMins: 915, sessionIsoDate: "2026-11-12",
 };
 // One tick per minute 14:15–15:15 (a working poller), legs moving linearly from (put0, call0) to (put1, call1).
 const flowTicks = (put0, call0, put1, call1) => {

@@ -86,8 +86,10 @@ showRS     = input.bool(false, "Show R/S levels (daily, current day only)", grou
 GBT = "⑨ Concrete Base & Top Engine (125m Intraday / Pure 1D on Daily)"
 btEnabled     = input.bool(true,  "Enable Base & Top Engine", group=GBT)
 sessionType   = input.string("Standard 375m (125m HTF / 15m Exec)", "Session & HTF Alignment",
-     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 385m Futures (77m HTF / 11m Exec)", "Extended 385m Futures (55m HTF / 11m Exec)"], group=GBT,
-     tooltip="Standard 375m (09:15-15:30) uses 125m (3 bars/day). For 385m Futures (09:15-15:40) on an 11m chart, 77m (5 bars/day) or 55m (7 bars/day) divides 385 evenly. On the Daily chart, it ALWAYS uses pure 1D structure.")
+     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 390m Futures (65m HTF / 13m Exec)", "Extended 390m Futures (78m HTF / 13m Exec)", "Extended 385m Futures (77m HTF / 11m Exec)", "Extended 385m Futures (55m HTF / 11m Exec)"], group=GBT,
+     tooltip="Standard 375m (09:15-15:30, NIFTY spot) uses 125m (3 bars/day). NIFTY futures trade 09:15-15:45 (390m) from 7-Dec-2026: on a 13m chart use 65m (6 bars/day) or 78m (5 bars/day), both divide 390 evenly. The 385m (09:15-15:40) options are for futures history up to 4-Dec-2026. Note: NIFTY1! still ends at 15:30 on its monthly expiry day. On the Daily chart, it ALWAYS uses pure 1D structure.")
+scaleLbPerDay = input.bool(true,  "390m options: scale the 125m day-counted lookbacks to bars/day", group=GBT,
+     tooltip="The 125m lookback (9 = 3 days) and break bars (3 = 1 day) count 125m bars. With this ON, the 65m and 78m options scale them to the same number of DAYS (65m: x2 = 18 / 6; 78m: x5/3 = 15 / 5). The 77m and 55m options are never scaled (unchanged behaviour).")
 lookback125   = input.int(9,      "125m Lookback Bars (9 = 3 Trading Days)", minval=4, maxval=30, group=GBT)
 lookback1D    = input.int(7,      "Daily Lookback Bars (7 Trading Days)",    minval=4, maxval=20, group=GBT)
 pivLeft       = input.int(3,      "Pivot Left Bars (HTF Structure)",         minval=2, maxval=10, group=GBT)
@@ -187,14 +189,18 @@ isDontShow = displayMode == "Don't Show"
 isMinimal  = displayMode == "Minimal (125m Swing & OI)"
 isCompact  = displayMode == "Compact (14 Rows)"
 
-// Auto-route HTF: Pure "D" on Daily chart, "125" (or "77"/"55" for 385m Futures) on Intraday charts
+// Auto-route HTF: Pure "D" on Daily chart, "125" (or "65"/"78" for 390m Futures, "77"/"55" for 385m) on Intraday charts
 string evalHtf = isDailyChart ? "D" :
+     sessionType == "Extended 390m Futures (65m HTF / 13m Exec)" ? "65" :
+     sessionType == "Extended 390m Futures (78m HTF / 13m Exec)" ? "78" :
      sessionType == "Extended 385m Futures (77m HTF / 11m Exec)" ? "77" :
      sessionType == "Extended 385m Futures (55m HTF / 11m Exec)" ? "55" : "125"
 
 string evalHtfLabel = isDailyChart ? "1D" : evalHtf + "m"
-int    activeLb     = isDailyChart ? lookback1D   : lookback125
-int    activeBrk    = isDailyChart ? breakBars1D  : breakBars125
+// Bars/day relative to 125m (3/day): 65m = 6/day (x2), 78m = 5/day (x5/3). Only the 390m options scale.
+float  lbScale      = not scaleLbPerDay ? 1.0 : evalHtf == "65" ? 2.0 : evalHtf == "78" ? 5.0 / 3.0 : 1.0
+int    activeLb     = isDailyChart ? lookback1D   : int(math.round(lookback125  * lbScale))
+int    activeBrk    = isDailyChart ? breakBars1D  : int(math.round(breakBars125 * lbScale))
 
 
 // ───────────────────────────────────────────────────────────────────
@@ -1849,7 +1855,9 @@ casGapFix   = input.bool(false, "CAS: measure gap vs 15:15 close (OFF = use stan
 
 var float contCloseToday = na
 var float contClosePrev  = na
-bool isContBar = (hour(time, "Asia/Kolkata") * 100 + minute(time, "Asia/Kolkata")) < 1515
+// Continuous trading ends 15:15 (3-Aug..4-Dec-2026) and 15:30 from 7-Dec-2026 (NSE closing-session change).
+int  contEndHhmm = time >= timestamp("Asia/Kolkata", 2026, 12, 7, 0, 0) ? 1530 : 1515
+bool isContBar = (hour(time, "Asia/Kolkata") * 100 + minute(time, "Asia/Kolkata")) < contEndHhmm
 
 if session.isfirstbar_regular
     contClosePrev := contCloseToday

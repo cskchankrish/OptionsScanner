@@ -79,8 +79,10 @@ showRS     = input.bool(false, "Show R/S levels (daily, current day only)", grou
 GBT = "⑨ Concrete Base & Top Engine (125m Intraday / Pure 1D on Daily)"
 btEnabled     = input.bool(true,  "Enable Base & Top Engine", group=GBT)
 sessionType   = input.string("Standard 375m (125m HTF / 15m Exec)", "Session & HTF Alignment",
-     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 385m Futures (77m HTF / 11m Exec)", "Extended 385m Futures (55m HTF / 11m Exec)"], group=GBT,
-     tooltip="Standard 375m (09:15-15:30) uses 125m (3 bars/day). For 385m Futures (09:15-15:40) on an 11m chart, 77m (5 bars/day) or 55m (7 bars/day) divides 385 evenly. On the Daily chart, it ALWAYS uses pure 1D structure.")
+     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 390m Futures (65m HTF / 13m Exec)", "Extended 390m Futures (78m HTF / 13m Exec)", "Extended 385m Futures (77m HTF / 11m Exec)", "Extended 385m Futures (55m HTF / 11m Exec)"], group=GBT,
+     tooltip="Standard 375m (09:15-15:30, NIFTY spot) uses 125m (3 bars/day). NIFTY futures trade 09:15-15:45 (390m) from 7-Dec-2026: on a 13m chart use 65m (6 bars/day) or 78m (5 bars/day), both divide 390 evenly. The 385m (09:15-15:40) options are for futures history up to 4-Dec-2026. Note: NIFTY1! still ends at 15:30 on its monthly expiry day. On the Daily chart, it ALWAYS uses pure 1D structure.")
+scaleLbPerDay = input.bool(true,  "390m options: scale the 125m day-counted lookbacks to bars/day", group=GBT,
+     tooltip="The 125m lookback (9 = 3 days) and break bars (3 = 1 day) count 125m bars. With this ON, the 65m and 78m options scale them to the same number of DAYS (65m: x2 = 18 / 6; 78m: x5/3 = 15 / 5). The 77m and 55m options are never scaled (unchanged behaviour).")
 lookback125   = input.int(9,      "125m Lookback Bars (9 = 3 Trading Days)", minval=4, maxval=30, group=GBT)
 lookback1D    = input.int(7,      "Daily Lookback Bars (7 Trading Days)",    minval=4, maxval=20, group=GBT)
 pivLeft       = input.int(3,      "Pivot Left Bars (HTF Structure)",         minval=2, maxval=10, group=GBT)
@@ -133,8 +135,8 @@ dteInput      = input.int(12,     "Fallback Manual DTE (Used only if Auto-DTE un
 // trading day when that Tuesday is an exchange holiday (list below; keep it current).
 nseHolidays   = input.string("2026-11-24,2026-12-25,2027-01-26", "NSE Weekday Holidays (YYYY-MM-DD, comma-separated) for expiry shifts", group=GFU,
      tooltip="A monthly expiry falling on one of these dates moves to the previous trading day (e.g. 24-Nov-2026 Guru Nanak Jayanti → 23-Nov). Add the NSE holidays that land on a last Tuesday.")
-freezeGuard   = input.bool(true,  "Ignore Basis During the 15:15–15:30 Closing-Auction Spot Freeze", group=GFU,
-     tooltip="The NIFTY 50 spot index stops updating at 15:15 IST for the closing auction while futures keep trading, so futures − spot is not a real basis until 15:30. On 23-Nov-2026 this produced a late SYNERGY_BEAR at 15:22.")
+freezeGuard   = input.bool(true,  "Ignore Basis During the Closing-Auction Spot Freeze", group=GFU,
+     tooltip="Up to 4-Dec-2026 the NIFTY 50 spot index stopped updating 15:15–15:30 IST for the closing auction while futures kept trading, so futures − spot was not a real basis (23-Nov-2026: a late SYNERGY_BEAR at 15:22). From 7-Dec-2026 spot is live to 15:30 and futures trade to 15:45, so 15:30–15:45 is the stale window.")
 volParticMult = input.float(1.50, "Fallback Proxy Volume Participation Multiplier (x 20-SMA)", minval=1.05, maxval=3.0, step=0.05, group=GFU,
      tooltip="Audit recommendation: 1.50x 20-bar SMA ensures genuine institutional participation when falling back to volume proxy.")
 trapLb15m     = input.int(24,     "15m Trap Lookback Bars (24 = 1 Full Trading Day)", minval=6, maxval=125, group=GFU,
@@ -193,14 +195,18 @@ isDontShow = displayMode == "Don't Show"
 isMinimal  = displayMode == "Minimal (125m Swing & OI)"
 isCompact  = displayMode == "Compact (14 Rows)"
 
-// Auto-route HTF: Pure "D" on Daily chart, "125" (or "77"/"55" for 385m Futures) on Intraday charts
+// Auto-route HTF: Pure "D" on Daily chart, "125" (or "65"/"78" for 390m Futures, "77"/"55" for 385m) on Intraday charts
 string evalHtf = isDailyChart ? "D" :
+     sessionType == "Extended 390m Futures (65m HTF / 13m Exec)" ? "65" :
+     sessionType == "Extended 390m Futures (78m HTF / 13m Exec)" ? "78" :
      sessionType == "Extended 385m Futures (77m HTF / 11m Exec)" ? "77" :
      sessionType == "Extended 385m Futures (55m HTF / 11m Exec)" ? "55" : "125"
 
 string evalHtfLabel = isDailyChart ? "1D" : evalHtf + "m"
-int    activeLb     = isDailyChart ? lookback1D   : lookback125
-int    activeBrk    = isDailyChart ? breakBars1D  : breakBars125
+// Bars/day relative to 125m (3/day): 65m = 6/day (x2), 78m = 5/day (x5/3). Only the 390m options scale.
+float  lbScale      = not scaleLbPerDay ? 1.0 : evalHtf == "65" ? 2.0 : evalHtf == "78" ? 5.0 / 3.0 : 1.0
+int    activeLb     = isDailyChart ? lookback1D   : int(math.round(lookback125  * lbScale))
+int    activeBrk    = isDailyChart ? breakBars1D  : int(math.round(breakBars125 * lbScale))
 
 
 // ───────────────────────────────────────────────────────────────────
@@ -945,8 +951,13 @@ else
 //     is only frozen for evaluations after 15:15, not from its 13:25/14:15 open.
 int  barOpenMinsIst  = hour(time, "Asia/Kolkata") * 60 + minute(time, "Asia/Kolkata")
 int  nowMinsIst      = hour(timenow, "Asia/Kolkata") * 60 + minute(timenow, "Asia/Kolkata")
+// From 7-Dec-2026 (NSE closing-session change) spot trades continuously to 15:30 and futures to 15:45:
+// the stale window moves to 15:30–15:45 (bars opening 15:30–15:44; live evaluations 15:31–15:45).
+bool casV2           = time >= timestamp("Asia/Kolkata", 2026, 12, 7, 0, 0)
+int  frzBarFrom      = casV2 ? 930 : 915
+int  frzBarTo        = casV2 ? 945 : 930
 bool inAuctionFreeze = freezeGuard and timeframe.isintraday and
-     ((barOpenMinsIst >= 915 and barOpenMinsIst < 930) or (barstate.isrealtime and nowMinsIst >= 916 and nowMinsIst < 931))
+     ((barOpenMinsIst >= frzBarFrom and barOpenMinsIst < frzBarTo) or (barstate.isrealtime and nowMinsIst >= frzBarFrom + 1 and nowMinsIst < frzBarTo + 1))
 
 // 1. Fair-Value Cost-of-Carry Basis Math (r = 6.5% benchmark minus ~1.3% NIFTY dividend yield = 5.2% net carry)
 bool  hasDistinctFut      = hasFutFeed and math.abs(fLast - refSpotC) > 0.05
@@ -1893,7 +1904,9 @@ casGapFix   = input.bool(false, "CAS: measure gap vs 15:15 close (OFF = use stan
 
 var float contCloseToday = na
 var float contClosePrev  = na
-bool isContBar = (hour(time, "Asia/Kolkata") * 100 + minute(time, "Asia/Kolkata")) < 1515
+// Continuous trading ends 15:15 (3-Aug..4-Dec-2026) and 15:30 from 7-Dec-2026 (NSE closing-session change).
+int  contEndHhmm = time >= timestamp("Asia/Kolkata", 2026, 12, 7, 0, 0) ? 1530 : 1515
+bool isContBar = (hour(time, "Asia/Kolkata") * 100 + minute(time, "Asia/Kolkata")) < contEndHhmm
 
 if session.isfirstbar_regular
     contClosePrev := contCloseToday

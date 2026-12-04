@@ -15,6 +15,7 @@ import { authorizeRequest, extractRequestSecret } from "../src/webhookAuth.js";
 import { computeDataQuality } from "../src/dataQuality.js";
 import { POLLER_DOWN_KEY } from "../src/collectorAlerts.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
+import { fnoCloseMinsFor } from "../src/sessionClock.js";
 
 const SOURCES = ["vm-push", "vm", "qstash", "github-actions", "secret"];
 const HEARTBEAT_KEY = "nifty:poller:last_ok";
@@ -46,14 +47,14 @@ async function defaultDeps() {
 }
 
 /**
- * Live session by IST clock: Mon–Fri 09:15–15:40; 14:00–16:00 only on a weekend date in the
+ * Live session by IST clock: Mon–Fri 09:15 to the F&O close (15:40; 15:45 from 7-Dec-2026); 14:00–16:00 only on a weekend date in the
  * Muhurat list (src/marketCalendar.js); every other Saturday/Sunday is closed.
  */
 export function isLiveAt(p) {
   const kind = getSessionKindForDate(p.date);
   if (kind === "MUHURAT") return p.minutes >= 840 && p.minutes <= 960;
   if (kind === "CLOSED") return false;
-  return p.minutes >= 555 && p.minutes <= 940;
+  return p.minutes >= 555 && p.minutes <= fnoCloseMinsFor(p.date);
 }
 
 export function createCollectorStatusHandler(overrides = {}) {
@@ -83,7 +84,7 @@ export function createCollectorStatusHandler(overrides = {}) {
     const kind = getSessionKindForDate(now.date);
     const dq = kind === "CLOSED"
       ? { state: "CLOSED", lastTickTime: null, ticksToday: 0, expectedTicks: 0, coveragePct: null, maxGapMin: 0, gaps: [], summary: "market closed (weekend; not a Muhurat date)" }
-      : computeDataQuality({ timeline, nowMins: now.minutes, isSunday: kind === "MUHURAT", isLive, snapshotAgeSec });
+      : computeDataQuality({ timeline, nowMins: now.minutes, isSunday: kind === "MUHURAT", isLive, snapshotAgeSec, isoDate: now.date });
 
     const sourceOk = {};
     const sourceFail = {};

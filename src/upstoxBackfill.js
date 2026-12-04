@@ -23,6 +23,7 @@
  *   OI and volume are as Upstox sends them (shares); the unit is detected, never assumed.
  */
 import { detectOiUnit, isoToNseExpiry } from "./upstoxBundle.js";
+import { fnoCloseMinsFor } from "./sessionClock.js";
 
 export const BACKFILL_VERSION = 1;
 export const MIN_BACKFILL_STRIKES = 10;
@@ -153,8 +154,10 @@ export function convertUpstoxBackfill(raw, { nowMs } = {}) {
   const nowMin = istMinutes(nowMs);
   const fromMin = Math.max(555, Number.isInteger(num(raw.fromMin)) ? num(raw.fromMin) : 555);
   const expiryDay = expiryIso === todayIso;
-  const toMin = Math.min(940, nowMin - 1, Number.isInteger(num(raw.toMin)) ? num(raw.toMin) : 940,
-    expiryDay ? EXPIRY_DAY_ROLL_MIN - 1 : 940);
+  // The date's F&O close: 15:40 until 4-Dec-2026, 15:45 from 7-Dec-2026 (src/sessionClock.js).
+  const closeMin = fnoCloseMinsFor(todayIso);
+  const toMin = Math.min(closeMin, nowMin - 1, Number.isInteger(num(raw.toMin)) ? num(raw.toMin) : closeMin,
+    expiryDay ? EXPIRY_DAY_ROLL_MIN - 1 : closeMin);
 
   const out = [];
   let skipped = 0;

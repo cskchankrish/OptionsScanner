@@ -162,9 +162,12 @@ test("no stage across a gap, in the auction window, or for options across the 15
   assert.equal(g.stage, null);
   assert.match(g.message, /not enough data since 10:00/);
   const auction = walk([P(880, 25000, 200000, 300000, 300000), P(920, 24900, 201200, 300000, 380000)]);
-  assert.equal(tt.computeTurnTracker({ timeline: auction }).status, "AUCTION_WINDOW");
+  assert.equal(tt.computeTurnTracker({ timeline: auction, isoDate: "2026-11-12" }).status, "AUCTION_WINDOW");
+  assert.notEqual(tt.computeTurnTracker({ timeline: auction, isoDate: "2026-12-07" }).status, "AUCTION_WINDOW", "15:20 is continuous trading from 7-Dec-2026");
+  const late = walk([P(880, 25000, 200000, 300000, 300000), P(935, 24900, 201200, 300000, 380000)]);
+  assert.equal(tt.computeTurnTracker({ timeline: late, isoDate: "2026-12-07" }).status, "AUCTION_WINDOW", "15:35 is inside the 7-Dec auction");
   const straddle = walk([P(900, 25000, 200000, 300000, 300000), P(935, 24900, 201200, 300000, 380000)]);
-  const s = tt.computeTurnTracker({ timeline: straddle });
+  const s = tt.computeTurnTracker({ timeline: straddle, isoDate: "2026-11-12" });
   assert.equal(s.optionsLeg.comparable, false);
   assert.equal(s.stage, "EARLY", "futures leg only — options are not compared across the auction print");
 });

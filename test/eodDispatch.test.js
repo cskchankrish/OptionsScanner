@@ -205,8 +205,8 @@ test("phase2: slot boundaries — 15:00 is a 15-min slot, 15:05…15:35 fire onc
   assert.equal((await d(939, bull)).status, "OUTSIDE_WINDOW");
   assert.equal(telegramSends, 8);
   const last = telegramTexts[telegramTexts.length - 1];
-  assert.match(last, /LAST SCHEDULED UPDATE BEFORE 15:40 CLOSE/);
-  assert.match(last, /LAST SCHEDULED UPDATE before the 15:40 IST close/);
+  assert.match(last, /LAST SCHEDULED UPDATE BEFORE 15:4[05] CLOSE/); // 15:45 from 7-Dec-2026
+  assert.match(last, /LAST SCHEDULED UPDATE before the 15:4[05] IST close/);
   assert.doesNotMatch(telegramTexts[0], /LAST SCHEDULED/);
 });
 

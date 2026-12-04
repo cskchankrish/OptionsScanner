@@ -28,7 +28,8 @@
 
 import { Redis } from "@upstash/redis";
 import { authorizeRequest } from "../src/webhookAuth.js";
-import { isSpotFrozenAt } from "../src/flowCalc.js";
+import { isSpotFrozenAt, closingAuctionNote } from "../src/flowCalc.js";
+import { fnoCloseTimeStrFor } from "../src/sessionClock.js";
 import {
   getFlowBridgeConfig,
   shouldDispatch,
@@ -1213,7 +1214,7 @@ const fmtEodScore = (s) => (Number.isFinite(Number(s)) && s !== null ? (Number(s
 /**
  * @param {object} [opts]
  * @param {boolean} [opts.isScheduledSlot=true] false for an immediate flip alert sent between slots
- * @param {boolean} [opts.isLastScheduled] the 15:35 slot: last scheduled update before the 15:40 close
+ * @param {boolean} [opts.isLastScheduled] the 15:35 slot: last scheduled update before the F&O close (15:40; 15:45 from 7-Dec-2026)
  * @param {object|null} [opts.flip] { fromCategory, toCategory, fromScore, toScore, fromTime, toTime }
  */
 export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofStrike, slotTimeStr = "15:15", opts = {}) {
@@ -1243,7 +1244,7 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
   }
 
   if (opts?.isLastScheduled && isScheduledSlot) {
-    header = header.replace(`(${slotTimeStr} IST UPDATE)`, `(${slotTimeStr} IST · LAST SCHEDULED UPDATE BEFORE 15:40 CLOSE)`);
+    header = header.replace(`(${slotTimeStr} IST UPDATE)`, `(${slotTimeStr} IST · LAST SCHEDULED UPDATE BEFORE ${fnoCloseTimeStrFor()} CLOSE)`);
   }
 
   const lines = [];
@@ -1265,7 +1266,7 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
       ? `• *Score vs thresholds:* ${eodDecision.thresholdDistance?.text || `Score ${eodDecision.score}`} (no carry: no agreement figure)`
       : `• *Bias & Agreement:* ${eodDecision.bias} (Score: \`${eodDecision.score >= 0 ? "+" + eodDecision.score : eodDecision.score}\` | Agreement: \`${eodDecision.conviction}/100\` — rule-based, not a probability${eodDecision.agreement ? `; ${eodDecision.agreement.groupsAgreeing.length}/3 evidence groups agree` : ""})`,
     `• *Recommended Sizing:* \`${eodDecision.sizing}\``,
-    `• *Spot Index:* \`₹${Math.round(spot)}\`${isSpotFrozenAt(slotClockMins(slotTimeStr)) ? " ❄ _(frozen 15:15–15:30 for the NSE closing auction)_" : ""} | *Corridor:* Floor \`${floorStrike}\` ↔ Roof \`${roofStrike}\``,
+    `• *Spot Index:* \`₹${Math.round(spot)}\`${isSpotFrozenAt(slotClockMins(slotTimeStr)) ? ` ❄ _(${closingAuctionNote()})_` : ""} | *Corridor:* Floor \`${floorStrike}\` ↔ Roof \`${roofStrike}\``,
   );
 
   if (eodDecision.targetContract) {
@@ -1292,12 +1293,12 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
   }
 
   if (!isScheduledSlot) {
-    lines.push(`• *Notice:* ⚡ *Immediate flip alert (between scheduled slots). Decision can keep changing until the 15:40 IST close.*`);
+    lines.push(`• *Notice:* ⚡ *Immediate flip alert (between scheduled slots). Decision can keep changing until the ${fnoCloseTimeStrFor()} IST close.*`);
   } else if (opts?.isLastScheduled) {
-    lines.push(`• *Notice:* 🔔 *LAST SCHEDULED UPDATE before the 15:40 IST close. Only a decision flip will trigger another alert.*`);
+    lines.push(`• *Notice:* 🔔 *LAST SCHEDULED UPDATE before the ${fnoCloseTimeStrFor()} IST close. Only a decision flip will trigger another alert.*`);
   } else if (!isFinalDirective) {
     if (slotTimeStr > "15:15") {
-      lines.push(`• *Notice:* ⏳ *Post-directive 5-min pulse. Flow can still flip the carry until the 15:40 IST close; flips are alerted immediately.*`);
+      lines.push(`• *Notice:* ⏳ *Post-directive 5-min pulse. Flow can still flip the carry until the ${fnoCloseTimeStrFor()} IST close; flips are alerted immediately.*`);
     } else if (slotTimeStr >= "15:05") {
       lines.push(`• *Notice:* ⏳ *Evolving 5-min pulse. Final carry directive finalized at 15:15 IST.*`);
     } else {

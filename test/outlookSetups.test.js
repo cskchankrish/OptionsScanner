@@ -442,15 +442,26 @@ test("futures close: 15:10–15:40 volume-weighted average (NSE's method), tradi
   const tk = (m, f, v) => ({ minutes: m, futPrice: f, futVolume: v });
   // 20-Nov-like tail: prices rise then dip in the last minutes; the VWAP is not the last trade
   const ticks = [tk(900, 25700, 1000), tk(911, 25780, 1100), tk(912, 25790, 1400), tk(925, 25780, 1700), tk(936, 25770, 1800), tk(938, 25763, 1850), tk(941, 25900, 1900)];
-  const c = futuresClose(ticks);
+  const c = futuresClose(ticks, "2026-11-20");
   // increments in the window: 912 (+300 @25790), 925 (+300 @25780), 936 (+100 @25770), 938 (+50 @25763); 911's previous tick (900) is outside; 941 is after the close
   assert.equal(c.close, Math.round(((25790 * 300 + 25780 * 300 + 25770 * 100 + 25763 * 50) / 750) * 100) / 100);
   assert.equal(c.last, 25763, "last trade up to 15:40, the 15:41 print excluded");
   assert.equal(c.closeBasis, "vwap-15:10-15:40");
   // no volume increments → time-weighted average of the window
-  const flat = futuresClose([tk(911, 100, 5), tk(920, 110, 5), tk(930, 120, 5)]);
+  const flat = futuresClose([tk(911, 100, 5), tk(920, 110, 5), tk(930, 120, 5)], "2026-11-20");
   assert.equal(flat.close, 110);
   assert.equal(flat.closeBasis, "twap-15:10-15:40");
   // nothing in the window → the last tick
-  assert.deepEqual(futuresClose([tk(600, 25000, 10), tk(700, 25010, 20)]), { close: 25010, last: 25010, closeBasis: "last-tick" });
+  assert.deepEqual(futuresClose([tk(600, 25000, 10), tk(700, 25010, 20)], "2026-11-20"), { close: 25010, last: 25010, closeBasis: "last-tick" });
+});
+
+test("futures close from 7-Dec-2026: 15:15–15:45 volume-weighted average, trading until 15:45", () => {
+  const tk = (m, f, v) => ({ minutes: m, futPrice: f, futVolume: v });
+  const ticks = [tk(912, 25700, 1000), tk(916, 25780, 1100), tk(940, 25790, 1400), tk(945, 25760, 1500), tk(946, 25999, 1600)];
+  const c = futuresClose(ticks, "2026-12-07");
+  // window increments: 940 (+300 @25790), 945 (+100 @25760); 916's previous tick (912) is outside the
+  // 15:15 window, and 946 is after the close
+  assert.equal(c.close, Math.round(((25790 * 300 + 25760 * 100) / 400) * 100) / 100);
+  assert.equal(c.last, 25760);
+  assert.equal(c.closeBasis, "vwap-15:15-15:45");
 });

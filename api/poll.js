@@ -45,6 +45,7 @@ import { sendTelegramText } from "./tv-webhook.js";
 import { notePollerSuccess } from "../src/collectorAlerts.js";
 import { takePreOpenPlanSnapshot, recordPlanEventsOnce } from "../src/planDocShadow.js";
 import { istParts } from "../src/marketCalendar.js";
+import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { scStoreFromCommand, buildPlanEvents, recordEvent as scRecordEvent } from "../src/scorecard.js";
 import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 
@@ -107,11 +108,13 @@ export function getPollMinIntervalSec(env = process.env) {
 
 /**
  * The IST minute a refresh run now would stamp its tick with: capped at the session close
- * (16:00 = 960 on the Muhurat session, else 15:40 = 940), as the tick stamping in nifty-oi.js does.
+ * (16:00 = 960 on the Muhurat session, else the F&O close by date: 15:40 = 940 until 4-Dec-2026,
+ * 15:45 = 945 from 7-Dec-2026), as the tick stamping in nifty-oi.js does.
  */
 export function currentTickMinute(nowMs, sessionInfo) {
-  const closeMins = sessionInfo?.isSunday || sessionInfo?.isMuhuratSession ? 960 : 940;
-  return Math.min(istParts(nowMs).minutes, closeMins);
+  const p = istParts(nowMs);
+  const closeMins = sessionInfo?.isSunday || sessionInfo?.isMuhuratSession ? 960 : fnoCloseMinsFor(p.date);
+  return Math.min(p.minutes, closeMins);
 }
 
 /** True when the stored snapshot's latest timeline tick (max `minutes`) is at or past `minute`. */

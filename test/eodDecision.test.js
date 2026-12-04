@@ -412,6 +412,7 @@ test("calculateEODDecision sets evening review status active until 23:00 IST and
     timeline: baseTimeline,
     dayOfWeek: 3,
     nowMins: 1170, // 19:30 IST
+    sessionIsoDate: "2026-11-11",
   });
 
   assert.ok(eveningResult.statusLabel.includes("MARKET CLOSED · EOD DECISION SETTLED AT 15:40 IST"));
@@ -430,6 +431,7 @@ test("calculateEODDecision sets evening review status active until 23:00 IST and
     timeline: baseTimeline,
     dayOfWeek: 3,
     nowMins: 1395, // 23:15 IST
+    sessionIsoDate: "2026-11-11",
   });
 
   assert.equal(overnightResult.statusLabel, "PRE-MARKET · AWAITING 09:15 IST OPEN");

@@ -9,31 +9,44 @@
  */
 
 // ── 1. Closing auction ────────────────────────────────────────────────────────
-// NSE's Closing Auction Session (live since Aug 2026): the NIFTY 50 *spot index* stops
-// updating at 15:15 IST and the auction close is published at ~15:30 IST. Index futures
-// and options keep trading until 15:40. So between 15:15 and 15:30 the spot value is a
-// stale print, and the first value after 15:30 is a jump to the auction close — neither is
-// a price path. Minutes are IST minutes since midnight (915 = 15:15, 930 = 15:30).
+// NSE's Closing Auction Session. The timings depend on the date (src/sessionClock.js):
+//   until 4-Dec-2026: the NIFTY 50 *spot index* stops updating at 15:15 IST, the auction close is
+//     published at ~15:30 and F&O trade to 15:40 — spot is a stale print 15:15–15:29;
+//   from 7-Dec-2026: spot is live to 15:30, the auction runs 15:30–15:40 and F&O trade to 15:45 —
+//     spot is a stale print 15:31–15:40 and the official close appears after that.
+// Either way the stale minutes and the jump to the auction close are not a price path.
+// Minutes are IST minutes since midnight (915 = 15:15, 930 = 15:30). Every helper takes the
+// session's ISO date; without one it uses today's (IST) regime.
+import { weekdayClock } from "./sessionClock.js";
+
+// The 3-Aug..4-Dec-2026 values, kept for callers and tests that name them.
 export const SPOT_FREEZE_START_MINS = 915;
 export const SPOT_FREEZE_END_MINS = 930;
-export const FNO_CLOSE_MINS = 940; // 15:40 IST: index futures/options stop trading
+export const FNO_CLOSE_MINS = 940; // 15:40 IST until 4-Dec-2026; use fnoCloseMinsFor(date)
 
-/** True when the spot index is frozen for the closing auction at this minute. */
-export function isSpotFrozenAt(minutes) {
+/** True when the spot index is a stale closing-auction print at this minute of `isoDate`. */
+export function isSpotFrozenAt(minutes, isoDate) {
   const m = Number(minutes);
-  return Number.isFinite(m) && m >= SPOT_FREEZE_START_MINS && m < SPOT_FREEZE_END_MINS;
+  const c = weekdayClock(isoDate);
+  return Number.isFinite(m) && m >= c.spotFreezeStartMins && m < c.spotFreezeEndMins;
 }
 
 /**
  * True when a spot move measured from startMins to endMins is contaminated by the
- * closing auction: the window overlaps the frozen interval or straddles the 15:30 jump.
- * A window that merely ends at 15:15 (the last real print) is clean.
+ * closing auction: the window overlaps the stale interval or straddles the jump to the close.
+ * A window that merely ends at the last live print (15:15, or 15:30 from 7-Dec) is clean.
  */
-export function spotWindowTouchesAuction(startMins, endMins) {
+export function spotWindowTouchesAuction(startMins, endMins, isoDate) {
   const s = Number(startMins);
   const e = Number(endMins);
   if (!Number.isFinite(s) || !Number.isFinite(e)) return false;
-  return s < SPOT_FREEZE_END_MINS && e > SPOT_FREEZE_START_MINS;
+  const c = weekdayClock(isoDate);
+  return s < c.spotFreezeEndMins && e > c.spotLastLiveMins;
+}
+
+/** Text naming the stale-spot window of `isoDate`'s regime. */
+export function closingAuctionNote(isoDate) {
+  return weekdayClock(isoDate).freezeNote;
 }
 
 export const CLOSING_AUCTION_NOTE = "spot frozen 15:15–15:30 IST for the NSE closing auction";

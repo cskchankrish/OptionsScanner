@@ -32,8 +32,12 @@ export const DQ_BUILDING_MIN_TICKS = 5;
 // scanner-blind watchdog (FLOW_BLIND_ALERT_SEC).
 export const DQ_STALE_AFTER_SEC = 180;
 
+import { fnoCloseMinsFor } from "./sessionClock.js";
+
+// weekday.close is the 3-Aug..4-Dec-2026 F&O close; computeDataQuality reads the close of the
+// session's own date (15:45 from 7-Dec-2026, src/sessionClock.js).
 export const SESSION = {
-  weekday: { open: 555, close: 940 }, // 09:15–15:40 IST (F&O close)
+  weekday: { open: 555, close: 940 }, // 09:15–15:40 IST (F&O close until 4-Dec-2026)
   sunday: { open: 840, close: 960 }, // Diwali Muhurat 14:00–16:00 IST
 };
 
@@ -101,11 +105,12 @@ export function windowCoverage(timeline, startMins, endMins, {
  * @param {boolean} [p.isSunday]
  * @param {boolean} [p.isLive]     live session (affects STALE)
  * @param {number|null} [p.snapshotAgeSec]
+ * @param {string} [p.isoDate]     the session's date (weekday close by date); default today (IST)
  * @returns {{ state: "OK"|"GAPS"|"STALE"|"BUILDING", sessionStart, evaluatedTo, ticksToday, expectedTicks,
  *   coveragePct, gaps, maxGapMin, lastTickTime, snapshotAgeSec, windows, thresholds, summary }}
  */
-export function computeDataQuality({ timeline = [], nowMins, isSunday = false, isLive = true, snapshotAgeSec = null, staleAfterSec = DQ_STALE_AFTER_SEC } = {}) {
-  const { open, close } = isSunday ? SESSION.sunday : SESSION.weekday;
+export function computeDataQuality({ timeline = [], nowMins, isSunday = false, isLive = true, snapshotAgeSec = null, staleAfterSec = DQ_STALE_AFTER_SEC, isoDate = null } = {}) {
+  const { open, close } = isSunday ? SESSION.sunday : { open: SESSION.weekday.open, close: fnoCloseMinsFor(isoDate) };
   const now = Math.round(Number(nowMins));
   const end = Math.min(Number.isFinite(now) ? now : close, close);
   const thresholds = {

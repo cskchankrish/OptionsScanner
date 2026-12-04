@@ -457,7 +457,7 @@ test("closing-print picker: only freeze-window ticks → null; synthetic / isLiv
     tick("15:45", 4), // after the 15:40 close
   ];
   assert.equal(sessionClosingPrint(noise, "2026-11-12").spot, 25040);
-  assert.equal(frozenWindowSpot(noise), 25000);
+  assert.equal(frozenWindowSpot(noise, "2026-11-12"), 25000);
 });
 
 // ── Repair ───────────────────────────────────────────────────────────────────

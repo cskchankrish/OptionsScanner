@@ -14,7 +14,7 @@ name: Market Hours OI Pulse
 on:
   schedule:
     # Every 10 minutes on off-peak minutes (:07, :17, ... :57), Mon-Fri only:
-    # 03:07 - 10:57 UTC = 08:37 - 16:27 IST; polled only 09:15 - 15:40 IST (gate below).
+    # 03:07 - 10:57 UTC = 08:37 - 16:27 IST; polled only 09:15 - 15:45 IST (gate below; the F&O close is 15:45 from 7-Dec-2026, the endpoint gates the exact minute by date).
     # Weekends are closed. The once-a-year Diwali Muhurat session (a weekend date in the Muhurat
     # list, src/marketCalendar.js / env MUHURAT_DATES) is covered by a one-off QStash schedule or a
     # manual authenticated call to /api/poll; the endpoint itself gates by that date list and returns
@@ -36,9 +36,9 @@ jobs:
           echo "Current IST DOW: $IST_DOW (0=Sun..6=Sat), IST Time: $IST_TIME"
 
           IS_ACTIVE=false
-          # Regular weekday market (Mon-Fri 1-5): 09:15 to 15:40 IST
+          # Regular weekday market (Mon-Fri 1-5): 09:15 to 15:45 IST (15:40 before 7-Dec-2026; /api/poll gates by date)
           if [ "$IST_DOW" -ge 1 ] && [ "$IST_DOW" -le 5 ]; then
-            if [ "$IST_TIME" -ge "0915" ] && [ "$IST_TIME" -le "1540" ]; then
+            if [ "$IST_TIME" -ge "0915" ] && [ "$IST_TIME" -le "1545" ]; then
               IS_ACTIVE=true
             fi
           fi

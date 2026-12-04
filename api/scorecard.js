@@ -24,6 +24,7 @@ import {
   isEmptyDayDoc, isSessionDayDoc, NO_SESSION_REASON_WEEKEND, NO_SESSION_REASON_EMPTY,
 } from "../src/scorecard.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
+import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { planKeys } from "../src/planDocShadow.js";
 import { evaluateDayExitRules, aggregateExitRules } from "../src/exitRuleShadow.js";
 import { buildCandidatePaper } from "../src/candidatePaper.js";
@@ -129,7 +130,7 @@ export function createScorecardHandler(overrides = {}) {
           store, date,
           deps: {
             getTimeline: deps.getTimeline,
-            computeDataQuality: (tl) => computeDataQuality({ timeline: tl, nowMins: 940, isSunday: false, isLive: false }),
+            computeDataQuality: (tl) => computeDataQuality({ timeline: tl, nowMins: fnoCloseMinsFor(date), isSunday: false, isLive: false, isoDate: date }),
             settings: deps.settings(),
             send: deps.send,
             now: deps.now,
@@ -149,7 +150,7 @@ export function createScorecardHandler(overrides = {}) {
           v: 1, date, provisional: true, finalisedAt: null, events, series,
           outcomes: Object.fromEntries(events.map((e) => [e.id, measureEvent(e, series, cfg)])),
           eodFinal: finalEodEvent(state), eodOutcome: null,
-          dataQuality: timeline.length ? (() => { const { _gapMins, ...dq } = computeDataQuality({ timeline, nowMins: today.minutes, isLive: true }); return dq; })() : null,
+          dataQuality: timeline.length ? (() => { const { _gapMins, ...dq } = computeDataQuality({ timeline, nowMins: today.minutes, isLive: true, isoDate: today.date }); return dq; })() : null,
         };
       }
       // PLAN_DOC outcomes are re-measured from the document's own series on read (no write).

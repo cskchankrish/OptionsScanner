@@ -97,7 +97,7 @@ export function createSwingHandler(overrides = {}) {
           const docs = (await deps.mget(needVp.map((d) => scKeys.day(d.date)))) || [];
           needVp.forEach((d, i) => {
             const doc = docs[i];
-            if (doc && doc.date === d.date && doc.series) d.volProfile = profileFromSeries(doc.series);
+            if (doc && doc.date === d.date && doc.series) d.volProfile = profileFromSeries(doc.series, { isoDate: d.date });
           });
         } catch (e) { /* ladder works without volume levels */ }
       }
