@@ -236,13 +236,13 @@ test("CSV: NetPnL holds paper points only; Algo rows carry PnlInr/PnlKnown/fills
   const csv = (await get({ export: "csv" })).body;
   const [header, ...rows] = csv.split("\n");
   const cols = header.split(",");
-  for (const c of ["PnlBasis", "PnlInr", "PnlKnown", "EntryFill", "ExitFill", "Qty", "IndexMovePtsNotPnl", "Accounts"]) assert.ok(cols.includes(c), c);
+  for (const c of ["PnlBasis", "PnlInr", "PnlKnown", "EntryFill", "ExitFill", "Qty", "IndexMovePtsNotPnl", "Accounts", "Pcr"]) assert.ok(cols.includes(c), c);
   const algoRow = rows.find((r) => r.includes("ALGO_INR"));
   const paperRow = rows.find((r) => r.includes("PAPER_INDEX_POINTS"));
-  assert.match(algoRow, /,ALGO_INR,1070,true,112\.4,126\.7,75,-5\.85,"ACC-A:1070\(broker_tradebook\)"$/);
+  assert.match(algoRow, /,ALGO_INR,1070,true,112\.4,126\.7,75,-5\.85,"ACC-A:1070\(broker_tradebook\)",$/); // trailing Pcr column, empty on exit rows
   assert.match(algoRow, /,25016\.25,,/, "NetPnL empty right after ExitPrice for the Algo row");
   assert.match(paperRow, /,25080,-73\.6,/);
-  assert.match(paperRow, /,PAPER_INDEX_POINTS,,,,,,,""$/);
+  assert.match(paperRow, /,PAPER_INDEX_POINTS,,,,,,,"",$/);
 }));
 
 // ── Carry ──

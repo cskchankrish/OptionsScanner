@@ -479,6 +479,30 @@ export function getIstDateString() {
 }
 
 /**
+ * Extreme-PCR veto for Synergy signals (owner 8-Dec-2026, after the 11:30 SYNERGY_BULL stopped out
+ * with the whole-expiry PCR read at 1.65). `pcr` here is the snapshot's whole-expiry put OI / call OI
+ * — NOT ΔPCR (the writing ratio the confirmations below use). Defaults are the two "historical
+ * extreme" tiers of the EOD card (api/nifty-oi.js): a Bull Synergy is vetoed at PCR ≥ 1.65, a Bear
+ * Synergy at PCR ≤ 0.52. Not backtested: PCR was never stored at signal time before this change.
+ *   SYNERGY_PCR_VETO=false       turns it off (read on every request)
+ *   SYNERGY_PCR_VETO_HIGH / _LOW override the levels; a value that is not a positive number, or a
+ *   LOW that is not below HIGH, falls back to the defaults.
+ */
+export const DEFAULT_SYNERGY_PCR_VETO = { high: 1.65, low: 0.52 };
+export function getSynergyPcrVetoConfig(env = process.env) {
+  const num = (v) => {
+    if (v === undefined || v === null || String(v).trim() === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  let high = num(env?.SYNERGY_PCR_VETO_HIGH) ?? DEFAULT_SYNERGY_PCR_VETO.high;
+  let low = num(env?.SYNERGY_PCR_VETO_LOW) ?? DEFAULT_SYNERGY_PCR_VETO.low;
+  if (!(low < high)) ({ high, low } = DEFAULT_SYNERGY_PCR_VETO);
+  const enabled = String(env?.SYNERGY_PCR_VETO ?? "true").trim().toLowerCase() !== "false";
+  return { enabled, high, low };
+}
+
+/**
  * Core Webhook Bridge Fusion Evaluator
  * Combines TradingView v4.3 payload + Live OptionsScanner 22-Strike Option Chain
  */
@@ -516,6 +540,15 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
       ? Number(rawDeltaPCR)
       : null;
   const hasDeltaPCR = deltaPCR !== null;
+  // Whole-expiry PCR and near-strike PCR as published in the snapshot. Missing/non-numeric => null
+  // (never fabricated); null matches no veto below.
+  const posNum = (v) =>
+    v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
+  const totalPcr = hasLiveOptions ? posNum(liveScanner.pcr) : null;
+  const nearPcr = hasLiveOptions ? posNum(liveScanner.nearPcr) : null;
+  const pcrVeto = getSynergyPcrVetoConfig();
+  const extremeHighPcr = pcrVeto.enabled && totalPcr !== null && totalPcr >= pcrVeto.high;
+  const extremeLowPcr = pcrVeto.enabled && totalPcr !== null && totalPcr <= pcrVeto.low;
   const snapshotAt = Number.isFinite(Number(liveScanner?.snapshotAt)) && Number(liveScanner?.snapshotAt) > 0
     ? Number(liveScanner.snapshotAt)
     : null;
@@ -643,6 +676,13 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
         reason.push(
           `VETOED: Chart flagged Bull Synergy, but real 22-strike Option Chain shows Call Writing resistance (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}) or Futures Short Buildup${liveFutQuadSourceLabel ? ` [quadrant: ${liveFutQuadSourceLabel}]` : ""}. Fake bull flow.`
         );
+      } else if (extremeHighPcr) {
+        decision = "VETO_EXTREME_PCR";
+        recommendedLots = 0;
+        tier = "VETOED_EXTREME_PCR";
+        reason.push(
+          `VETOED: Bull Synergy with whole-expiry PCR at an extreme (PCR=${totalPcr.toFixed(2)} ≥ ${pcrVeto.high.toFixed(2)}): put writing is crowded, so the long is not taken (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}).`
+        );
       } else {
         // No "approaching the Call Roof → DOWNGRADE_TO_SCALP" step (owner 27-Nov-2026): the walls move
         // intraday, the rule was never backtested, and for the Algo (hard 1 lot) a downgrade was simply a
@@ -676,6 +716,13 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
         tier = "VETOED_DIVERGENT";
         reason.push(
           `VETOED: Chart flagged Bear Synergy, but real 22-strike Option Chain shows aggressive Put Writing (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}) or Floor defense near ${floorStrike}${liveFutQuad === "LONG_BUILDUP" ? ` or Futures Long Buildup${liveFutQuadSourceLabel ? ` [quadrant: ${liveFutQuadSourceLabel}]` : ""}` : ""}. High risk of bounce.`
+        );
+      } else if (extremeLowPcr) {
+        decision = "VETO_EXTREME_PCR";
+        recommendedLots = 0;
+        tier = "VETOED_EXTREME_PCR";
+        reason.push(
+          `VETOED: Bear Synergy with whole-expiry PCR at an extreme (PCR=${totalPcr.toFixed(2)} ≤ ${pcrVeto.low.toFixed(2)}): call writing is crowded, so the short is not taken (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}).`
         );
       } else {
         // No "approaching the Put Floor → DOWNGRADE_TO_SCALP" step (owner 27-Nov-2026, see the bull
@@ -847,6 +894,8 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
     liveOptionChainMetrics: {
       connected: hasLiveOptions,
       deltaPCR,
+      pcr: totalPcr,
+      nearPcr,
       floorStrike,
       roofStrike,
       scannerScenario,
@@ -951,6 +1000,7 @@ export function formatTelegramAlert(fused) {
   const icon =
     fused.decision === "VETO_SIGNAL" ||
     fused.decision === "VETO_DIVERGENT_SYNERGY" ||
+    fused.decision === "VETO_EXTREME_PCR" ||
     fused.decision === "VETO_STALE_OPTION_CHAIN" ||
     fused.decision === "BLOCKED_BY_ACTIVE_TRADE"
       ? "🚫"
@@ -979,6 +1029,17 @@ export function formatTelegramAlert(fused) {
       `• *Chart Price:* \`${fused.entryPrice}\``,
       `• *Verdict:* ${mdEscape(fused.reasoning)}`,
       `• *Directive:* 🚫 *DO NOT TRADE (0 Lots)*. The signal could not be verified against a fresh option chain.`,
+    ].filter(Boolean);
+  } else if (fused.decision === "VETO_EXTREME_PCR") {
+    lines = [
+      `🚫 *VETOED · PCR AT AN EXTREME*`,
+      `• *Chart Signal:* \`${fused.grade}\`${kindBadge} (${fused.direction})`,
+      `• *Symbol / TF:* ${mdEscape(fused.symbol)} (${fused.timeframe}m | Swing: ${fused.swingTimeframe})`,
+      `• *Chart Price:* \`${fused.entryPrice}\``,
+      fused.stopLoss ? `• *Reference SL:* \`${fused.stopLoss}\` (${fused.riskPoints ?? "--"} pts)` : null,
+      `• *Option Chain:* PCR \`${fused.liveOptionChainMetrics.pcr ?? "N/A"}\` | ΔPCR \`${fused.liveOptionChainMetrics.deltaPCR ?? "N/A"}\` | Floor \`${fused.liveOptionChainMetrics.floorStrike}\` | Roof \`${fused.liveOptionChainMetrics.roofStrike}\``,
+      `• *Verdict:* ${mdEscape(fused.reasoning)}`,
+      `• *Directive:* 🚫 *DO NOT TRADE (0 Lots)*. Owner rule of 8-Dec-2026; not sent to the Algo. The signal is still measured in the scorecard.`,
     ].filter(Boolean);
   } else if (fused.decision === "VETO_DIVERGENT_SYNERGY" || fused.decision === "VETO_SIGNAL") {
     lines = [
@@ -1033,7 +1094,7 @@ export function formatTelegramAlert(fused) {
       fused.tradeId ? `• *Trade ID:* \`${fused.tradeId}\`` : null,
       fused.execution ? `• *Algo Execution:* ${describeExecution(fused.execution)}` : null,
       `• *Real Fut OI:* \`${fused.chartMetrics.futQuad}\` (${fused.chartMetrics.futOiPct}% · ${fused.chartMetrics.futOiSrc}) | *Basis:* \`${fused.chartMetrics.basis}\``,
-      `• *22-Strike Option Chain:* ΔPCR \`${fused.liveOptionChainMetrics.deltaPCR ?? "N/A"}\` | Floor \`${fused.liveOptionChainMetrics.floorStrike}\` | Roof \`${fused.liveOptionChainMetrics.roofStrike}\``,
+      `• *22-Strike Option Chain:* ΔPCR \`${fused.liveOptionChainMetrics.deltaPCR ?? "N/A"}\` | Floor \`${fused.liveOptionChainMetrics.floorStrike}\` | Roof \`${fused.liveOptionChainMetrics.roofStrike}\`${fused.liveOptionChainMetrics.pcr != null ? ` | PCR \`${fused.liveOptionChainMetrics.pcr}\`` : ""}`,
       `• *Verdict:* ${mdEscape(fused.reasoning)}`,
     ].filter(Boolean);
 
@@ -2199,7 +2260,7 @@ export default async function handler(req, res) {
         res.setHeader("Content-Disposition", `attachment; filename=nifty_signals_${istDate}.csv`);
         // NetPnL holds PAPER index points only. Algo-owned rows leave it empty and carry the Algo's
         // rupees in PnlInr (with PnlKnown); IndexMovePtsNotPnl is context, never P&L.
-        const header = "Timestamp,IST Time,Grade,Direction,Decision,Lots,Entry,StopLoss,RiskPts,T1,T2,ExitPrice,NetPnL,DeltaPCR,Floor,Roof,FutQuad,FutOI%,Reasoning,PnlBasis,PnlInr,PnlKnown,EntryFill,ExitFill,Qty,IndexMovePtsNotPnl,Accounts\n";
+        const header = "Timestamp,IST Time,Grade,Direction,Decision,Lots,Entry,StopLoss,RiskPts,T1,T2,ExitPrice,NetPnL,DeltaPCR,Floor,Roof,FutQuad,FutOI%,Reasoning,PnlBasis,PnlInr,PnlKnown,EntryFill,ExitFill,Qty,IndexMovePtsNotPnl,Accounts,Pcr\n";
         const csvCell = (v) => (v === null || v === undefined ? "" : v);
         const rows = allSignals.map(s => {
           const cleanReason = (s.reasoning || s.exitReason || "").replace(/"/g, '""');
@@ -2208,7 +2269,7 @@ export default async function handler(req, res) {
           const pnlVal = s.algoOwned ? "" : csvCell(s.netPnl);
           const p = s.algoPnl || null;
           const accts = (p?.accounts || []).map(a => `${a.account ?? "?"}:${a.pnlInr ?? "?"}${a.exitFillSource ? `(${a.exitFillSource})` : ""}`).join("; ").replace(/"/g, '""');
-          return `"${s.timestamp}","${s.istTime}","${t.grade || s.grade || s.type || ""}","${t.direction || s.direction || ""}","${s.decision || s.exitReason || s.type || ""}",${s.recommendedLots ?? 0},${t.entryPrice || ""},${t.stopLoss || ""},${t.riskPoints || ""},${t.target1Price || ""},${t.target2Price || ""},${exitP},${pnlVal},${s.liveOptionChainMetrics?.deltaPCR ?? ""},${s.liveOptionChainMetrics?.floorStrike ?? ""},${s.liveOptionChainMetrics?.roofStrike ?? ""},"${s.chartMetrics?.futQuad ?? ""}","${s.chartMetrics?.futOiPct ?? ""}","${cleanReason}",${csvCell(s.pnlBasis)},${p?.reported ? p.pnlInr : ""},${p && p.pnlKnown !== null ? p.pnlKnown : ""},${csvCell(p?.entryFill)},${csvCell(p?.exitFill)},${csvCell(p?.qty)},${s.algoOwned ? csvCell(s.indexMovePts) : ""},"${accts}"`;
+          return `"${s.timestamp}","${s.istTime}","${t.grade || s.grade || s.type || ""}","${t.direction || s.direction || ""}","${s.decision || s.exitReason || s.type || ""}",${s.recommendedLots ?? 0},${t.entryPrice || ""},${t.stopLoss || ""},${t.riskPoints || ""},${t.target1Price || ""},${t.target2Price || ""},${exitP},${pnlVal},${s.liveOptionChainMetrics?.deltaPCR ?? ""},${s.liveOptionChainMetrics?.floorStrike ?? ""},${s.liveOptionChainMetrics?.roofStrike ?? ""},"${s.chartMetrics?.futQuad ?? ""}","${s.chartMetrics?.futOiPct ?? ""}","${cleanReason}",${csvCell(s.pnlBasis)},${p?.reported ? p.pnlInr : ""},${p && p.pnlKnown !== null ? p.pnlKnown : ""},${csvCell(p?.entryFill)},${csvCell(p?.exitFill)},${csvCell(p?.qty)},${s.algoOwned ? csvCell(s.indexMovePts) : ""},"${accts}",${s.liveOptionChainMetrics?.pcr ?? ""}`;
         }).join("\n");
         return res.status(200).send(header + rows);
       }

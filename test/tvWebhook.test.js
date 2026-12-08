@@ -526,3 +526,109 @@ test("evaluateActiveTradeLifecycle: Long trade hits initial SL before T1", async
   assert.equal(res?.exitRecord.exitReason, "STOP_LOSS_HIT");
   assert.equal(store["nifty:tv:active_trade"], undefined);
 });
+
+// ── Extreme-PCR veto for Synergy (owner 8-Dec-2026) ──
+// The 11:30 SYNERGY_BULL of 8-Dec-2026 (ΔPCR 2.01 → "high conviction") stopped out; the owner read the
+// whole-expiry PCR at 1.65. `pcr` is put OI / call OI for the expiry, not ΔPCR.
+import { getSynergyPcrVetoConfig, formatTelegramAlert } from "../api/tv-webhook.js";
+import { buildSignalEvent } from "../src/scorecard.js";
+import { getFlowBridgeConfig, shouldDispatch } from "../src/flowBridge.js";
+
+const PCR_ENV = ["SYNERGY_PCR_VETO", "SYNERGY_PCR_VETO_HIGH", "SYNERGY_PCR_VETO_LOW"];
+function withPcrEnv(vals, fn) {
+  const prev = Object.fromEntries(PCR_ENV.map((k) => [k, process.env[k]]));
+  for (const k of PCR_ENV) delete process.env[k];
+  Object.assign(process.env, vals);
+  try { return fn(); } finally {
+    for (const k of PCR_ENV) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+const bullTv = { dir: "LONG", grade: "SYNERGY_BULL", close: 26129.65, sl: 26045.33, cappedSl: 26045.33, rDist: 84.32, actRoof: 26400 };
+const bearTv = { dir: "SHORT", grade: "SYNERGY_BEAR", close: 25663.2, sl: 25758.9, cappedSl: 25758.9, rDist: 95.7, actFloor: 25300 };
+const bullSnap = (pcr, extra = {}) => ({ pcr, nearPcr: 1.4, corridor: { deltaPCR: 2.01, floorStrike: 26000, roofStrike: 26400 }, futures: { quadrant: "LONG_BUILDUP" }, ...extra });
+const bearSnap = (pcr, extra = {}) => ({ pcr, corridor: { deltaPCR: 0.37, floorStrike: 25300, roofStrike: 25800 }, futures: { quadrant: "SHORT_BUILDUP" }, ...extra });
+
+test("extreme-PCR veto: the 8-Dec SYNERGY_BULL is vetoed at PCR 1.65 and executes below it", () => withPcrEnv({}, () => {
+  const veto = fuseChartWithOptionChain(bullTv, bullSnap(1.65));
+  assert.equal(veto.decision, "VETO_EXTREME_PCR");
+  assert.equal(veto.recommendedLots, 0);
+  assert.equal(veto.tier, "VETOED_EXTREME_PCR");
+  assert.match(veto.reasoning, /PCR=1\.65 ≥ 1\.65/);
+  assert.equal(veto.liveOptionChainMetrics.pcr, 1.65);
+  assert.equal(veto.liveOptionChainMetrics.nearPcr, 1.4);
+  assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(2.3)).decision, "VETO_EXTREME_PCR");
+  const ok = fuseChartWithOptionChain(bullTv, bullSnap(1.64));
+  assert.equal(ok.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+  assert.equal(ok.liveOptionChainMetrics.pcr, 1.64);
+}));
+
+test("extreme-PCR veto: SYNERGY_BEAR is vetoed at PCR ≤ 0.52 and executes above it", () => withPcrEnv({}, () => {
+  const veto = fuseChartWithOptionChain(bearTv, bearSnap(0.52));
+  assert.equal(veto.decision, "VETO_EXTREME_PCR");
+  assert.equal(veto.recommendedLots, 0);
+  assert.match(veto.reasoning, /PCR=0\.52 ≤ 0\.52/);
+  assert.equal(fuseChartWithOptionChain(bearTv, bearSnap(0.53)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+}));
+
+test("extreme-PCR veto is one-sided: a high PCR does not veto a bear, a low PCR does not veto a bull", () => withPcrEnv({}, () => {
+  assert.equal(fuseChartWithOptionChain(bearTv, bearSnap(1.9)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+  assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(0.4)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+}));
+
+test("extreme-PCR veto: a missing or unusable PCR never vetoes, and is stored as null", () => withPcrEnv({}, () => {
+  for (const pcr of [undefined, null, "", "abc", 0, -1, NaN]) {
+    const r = fuseChartWithOptionChain(bullTv, bullSnap(pcr));
+    assert.equal(r.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY", String(pcr));
+    assert.equal(r.liveOptionChainMetrics.pcr, null, String(pcr));
+  }
+  assert.equal(fuseChartWithOptionChain(bullTv, bullSnap("1.70")).decision, "VETO_EXTREME_PCR"); // numeric string
+  assert.equal(fuseChartWithOptionChain(bullTv, null).liveOptionChainMetrics.pcr, null);
+}));
+
+test("extreme-PCR veto: the existing divergence veto still wins, and traps are untouched", () => withPcrEnv({}, () => {
+  const div = fuseChartWithOptionChain(bullTv, bullSnap(1.8, { futures: { quadrant: "SHORT_BUILDUP" } }));
+  assert.equal(div.decision, "VETO_DIVERGENT_SYNERGY");
+  const trap = fuseChartWithOptionChain({ dir: "LONG", grade: "BEAR_TRAP_BUY", close: 26015, sl: 25965, actFloor: 26000 }, bullSnap(1.9));
+  assert.equal(trap.decision, "EXECUTE_TIER1_SCOUT");
+  const trapS = fuseChartWithOptionChain({ dir: "SHORT", grade: "BULL_TRAP_SELL", close: 25790, sl: 25850, actRoof: 25800 }, bearSnap(0.4));
+  assert.equal(trapS.decision, "EXECUTE_TIER1_SCOUT");
+}));
+
+test("extreme-PCR veto: env switch and levels", () => {
+  assert.deepEqual(getSynergyPcrVetoConfig({}), { enabled: true, high: 1.65, low: 0.52 });
+  assert.equal(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO: " False " }).enabled, false);
+  assert.equal(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO: "0" }).enabled, true); // only "false" turns it off
+  assert.deepEqual(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO_HIGH: "1.5", SYNERGY_PCR_VETO_LOW: "0.6" }), { enabled: true, high: 1.5, low: 0.6 });
+  for (const bad of [{ SYNERGY_PCR_VETO_HIGH: "abc" }, { SYNERGY_PCR_VETO_HIGH: "-2" }, { SYNERGY_PCR_VETO_HIGH: "" }, { SYNERGY_PCR_VETO_LOW: "0" }, { SYNERGY_PCR_VETO_HIGH: "0.4" }, { SYNERGY_PCR_VETO_LOW: "1.65" }, { SYNERGY_PCR_VETO_HIGH: "0.5", SYNERGY_PCR_VETO_LOW: "0.9" }]) {
+    const c = getSynergyPcrVetoConfig(bad);
+    assert.deepEqual({ high: c.high, low: c.low }, { high: 1.65, low: 0.52 }, JSON.stringify(bad));
+  }
+  withPcrEnv({ SYNERGY_PCR_VETO: "false" }, () => {
+    const r = fuseChartWithOptionChain(bullTv, bullSnap(1.9));
+    assert.equal(r.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+    assert.equal(r.liveOptionChainMetrics.pcr, 1.9); // still recorded when the rule is off
+  });
+  withPcrEnv({ SYNERGY_PCR_VETO_HIGH: "1.5" }, () => {
+    assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(1.5)).decision, "VETO_EXTREME_PCR");
+    assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(1.49)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+  });
+});
+
+test("extreme-PCR veto: never dispatched to the Algo, shown as a veto, measured in the scorecard", () => withPcrEnv({}, () => {
+  const veto = fuseChartWithOptionChain(bullTv, bullSnap(1.65));
+  const cfg = { ...getFlowBridgeConfig(), enabled: true };
+  assert.equal(shouldDispatch(cfg, veto), false);
+  assert.equal(shouldDispatch(cfg, { grade: "SYNERGY_BULL", decision: "EXECUTE_HIGH_CONVICTION_SYNERGY" }), true); // the check is live
+  const txt = formatTelegramAlert(veto);
+  assert.ok(txt.startsWith("🚫 *VETOED · PCR AT AN EXTREME*"), txt);
+  assert.match(txt, /PCR `1\.65` \| ΔPCR `2\.01`/);
+  assert.match(txt, /DO NOT TRADE \(0 Lots\)/);
+  const ev = buildSignalEvent(veto, Date.UTC(2026, 11, 8, 6, 0, 0));
+  assert.equal(ev.data.category, "VETOED");
+  assert.equal(ev.data.pcr, 1.65);
+  assert.equal(ev.data.deltaPcr, 2.01);
+  assert.equal(ev.data.entry, 26129.65);
+  assert.equal(ev.data.t1 > ev.data.entry && ev.data.sl < ev.data.entry, true); // levels kept, so the outcome is measurable
+  const okTxt = formatTelegramAlert(fuseChartWithOptionChain(bullTv, bullSnap(1.2)));
+  assert.match(okTxt, /Roof `26400` \| PCR `1\.2`/);
+}));

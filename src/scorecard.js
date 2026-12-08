@@ -316,6 +316,8 @@ export function buildSignalEvent(fused, nowMs) {
       grade: fused?.grade, decision: dec, category, reason, tradeId: fused?.tradeId || null,
       execution: fused?.execution?.status || null, entry: r2(fused?.entryPrice), sl: r2(fused?.stopLoss), t1: r2(fused?.target1Price), t2: r2(fused?.target2Price),
       snapshotAgeSec: fused?.liveOptionChainMetrics?.snapshotAgeSec ?? null,
+      // Chain ratios at signal time (measurement; pcr drives the VETO_EXTREME_PCR rule of 8-Dec-2026).
+      pcr: fused?.liveOptionChainMetrics?.pcr ?? null, deltaPcr: fused?.liveOptionChainMetrics?.deltaPCR ?? null,
       iv: fused?.ivShadow ?? null, // IV shadow (src/ivShadow.js), measurement only
     },
     dq: { ok: fused?.decision !== "VETO_STALE_OPTION_CHAIN", text: fused?.snapshotProvenance || null },

@@ -70,7 +70,7 @@ test("18-Nov BLOCKED message (the one that never arrived) is now valid legacy Ma
 
 test("every alert branch stays valid with underscores, asterisks, backticks and brackets in free text", () => {
   const nasty = "SYNERGY_BEAR vs BULL_TRAP_SELL *odd [bracket `tick";
-  for (const decision of ["VETO_STALE_OPTION_CHAIN", "VETO_DIVERGENT_SYNERGY", "VETO_SIGNAL", "LOG_ONLY", "BLOCKED_BY_ACTIVE_TRADE", "EXECUTE_TIER1_SCOUT", "EXECUTE_HIGH_CONVICTION_SYNERGY"]) {
+  for (const decision of ["VETO_STALE_OPTION_CHAIN", "VETO_DIVERGENT_SYNERGY", "VETO_EXTREME_PCR", "VETO_SIGNAL", "LOG_ONLY", "BLOCKED_BY_ACTIVE_TRADE", "EXECUTE_TIER1_SCOUT", "EXECUTE_HIGH_CONVICTION_SYNERGY"]) {
     const txt = webhook.formatTelegramAlert(fusedWith({ decision, reasoning: nasty, symbol: "NSE:NIFTY_FUT", snapshotProvenance: "poller_v2 (age 18s)" }));
     assert.equal(legacyMarkdownError(txt), null, `${decision}:\n${txt}`);
   }

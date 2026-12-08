@@ -74,6 +74,15 @@ The bridge is enabled only when the flag is `true` **and** both the URL and the 
   - the single-position lock was claimed;
   - `entry`, `sl`, `t1`, `t2` are positive numbers and `dir` is LONG or SHORT. Otherwise the
     trade is recorded as `NOT_EXECUTED` ("missing/invalid …") and the lock is released.
+- **Extreme-PCR veto (owner rule, 8-Dec-2026).** A Synergy that would otherwise execute becomes
+  `VETO_EXTREME_PCR` (0 lots, no dispatch) when the snapshot's whole-expiry PCR (`pcr`, put OI /
+  call OI — not ΔPCR) is at an extreme: `SYNERGY_BULL` at PCR ≥ 1.65, `SYNERGY_BEAR` at PCR ≤ 0.52.
+  - It is one-sided, and a missing PCR never vetoes. Traps are not affected.
+  - `SYNERGY_PCR_VETO=false` turns it off; `SYNERGY_PCR_VETO_HIGH` / `SYNERGY_PCR_VETO_LOW` change
+    the levels. All three are read on every request.
+  - The rule is **not backtested**: PCR was not stored at signal time before this change. From now
+    on every signal stores `pcr` (archive, CSV column `Pcr`, scorecard event `data.pcr`), and a
+    vetoed signal is still measured by the scorecard, so the rule can be judged later.
 - The scanner **never retries automatically**. A manual resend with the same `id` is safe because
   the Algo answers `duplicate`.
 
