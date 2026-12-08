@@ -76,7 +76,7 @@ The bridge is enabled only when the flag is `true` **and** both the URL and the 
     trade is recorded as `NOT_EXECUTED` ("missing/invalid …") and the lock is released.
 - **Extreme-PCR veto (owner rule, 8-Dec-2026).** A Synergy that would otherwise execute becomes
   `VETO_EXTREME_PCR` (0 lots, no dispatch) when the snapshot's whole-expiry PCR (`pcr`, put OI /
-  call OI — not ΔPCR) is at an extreme: `SYNERGY_BULL` at PCR ≥ 1.65, `SYNERGY_BEAR` at PCR ≤ 0.52.
+  call OI — not ΔPCR) is at an extreme: `SYNERGY_BULL` at PCR ≥ 1.63, `SYNERGY_BEAR` at PCR ≤ 0.55.
   - It is one-sided, and a missing PCR never vetoes. Traps are not affected.
   - `SYNERGY_PCR_VETO=false` turns it off; `SYNERGY_PCR_VETO_HIGH` / `SYNERGY_PCR_VETO_LOW` change
     the levels. All three are read on every request.

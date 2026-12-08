@@ -481,14 +481,14 @@ export function getIstDateString() {
 /**
  * Extreme-PCR veto for Synergy signals (owner 8-Dec-2026, after the 11:30 SYNERGY_BULL stopped out
  * with the whole-expiry PCR read at 1.65). `pcr` here is the snapshot's whole-expiry put OI / call OI
- * — NOT ΔPCR (the writing ratio the confirmations below use). Defaults are the two "historical
- * extreme" tiers of the EOD card (api/nifty-oi.js): a Bull Synergy is vetoed at PCR ≥ 1.65, a Bear
- * Synergy at PCR ≤ 0.52. Not backtested: PCR was never stored at signal time before this change.
+ * — NOT ΔPCR (the writing ratio the confirmations below use). Levels set by the owner
+ * (8-Dec-2026, just inside the EOD card's 1.65 / 0.52 "historical extreme" tiers in api/nifty-oi.js): a
+ * Bull Synergy is vetoed at PCR ≥ 1.63, a Bear Synergy at PCR ≤ 0.55. Not backtested: PCR was never stored at signal time before this change.
  *   SYNERGY_PCR_VETO=false       turns it off (read on every request)
  *   SYNERGY_PCR_VETO_HIGH / _LOW override the levels; a value that is not a positive number, or a
  *   LOW that is not below HIGH, falls back to the defaults.
  */
-export const DEFAULT_SYNERGY_PCR_VETO = { high: 1.65, low: 0.52 };
+export const DEFAULT_SYNERGY_PCR_VETO = { high: 1.63, low: 0.55 };
 export function getSynergyPcrVetoConfig(env = process.env) {
   const num = (v) => {
     if (v === undefined || v === null || String(v).trim() === "") return null;

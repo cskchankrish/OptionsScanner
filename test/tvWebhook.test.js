@@ -548,26 +548,27 @@ const bearTv = { dir: "SHORT", grade: "SYNERGY_BEAR", close: 25663.2, sl: 25758.
 const bullSnap = (pcr, extra = {}) => ({ pcr, nearPcr: 1.4, corridor: { deltaPCR: 2.01, floorStrike: 26000, roofStrike: 26400 }, futures: { quadrant: "LONG_BUILDUP" }, ...extra });
 const bearSnap = (pcr, extra = {}) => ({ pcr, corridor: { deltaPCR: 0.37, floorStrike: 25300, roofStrike: 25800 }, futures: { quadrant: "SHORT_BUILDUP" }, ...extra });
 
-test("extreme-PCR veto: the 8-Dec SYNERGY_BULL is vetoed at PCR 1.65 and executes below it", () => withPcrEnv({}, () => {
-  const veto = fuseChartWithOptionChain(bullTv, bullSnap(1.65));
+test("extreme-PCR veto: the 8-Dec SYNERGY_BULL is vetoed at PCR 1.63 and executes below it", () => withPcrEnv({}, () => {
+  const veto = fuseChartWithOptionChain(bullTv, bullSnap(1.63));
   assert.equal(veto.decision, "VETO_EXTREME_PCR");
   assert.equal(veto.recommendedLots, 0);
   assert.equal(veto.tier, "VETOED_EXTREME_PCR");
-  assert.match(veto.reasoning, /PCR=1\.65 ≥ 1\.65/);
-  assert.equal(veto.liveOptionChainMetrics.pcr, 1.65);
+  assert.match(veto.reasoning, /PCR=1\.63 ≥ 1\.63/);
+  assert.equal(veto.liveOptionChainMetrics.pcr, 1.63);
+  assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(1.65)).decision, "VETO_EXTREME_PCR"); // the 8-Dec reading
   assert.equal(veto.liveOptionChainMetrics.nearPcr, 1.4);
   assert.equal(fuseChartWithOptionChain(bullTv, bullSnap(2.3)).decision, "VETO_EXTREME_PCR");
-  const ok = fuseChartWithOptionChain(bullTv, bullSnap(1.64));
+  const ok = fuseChartWithOptionChain(bullTv, bullSnap(1.62));
   assert.equal(ok.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
-  assert.equal(ok.liveOptionChainMetrics.pcr, 1.64);
+  assert.equal(ok.liveOptionChainMetrics.pcr, 1.62);
 }));
 
-test("extreme-PCR veto: SYNERGY_BEAR is vetoed at PCR ≤ 0.52 and executes above it", () => withPcrEnv({}, () => {
-  const veto = fuseChartWithOptionChain(bearTv, bearSnap(0.52));
+test("extreme-PCR veto: SYNERGY_BEAR is vetoed at PCR ≤ 0.55 and executes above it", () => withPcrEnv({}, () => {
+  const veto = fuseChartWithOptionChain(bearTv, bearSnap(0.55));
   assert.equal(veto.decision, "VETO_EXTREME_PCR");
   assert.equal(veto.recommendedLots, 0);
-  assert.match(veto.reasoning, /PCR=0\.52 ≤ 0\.52/);
-  assert.equal(fuseChartWithOptionChain(bearTv, bearSnap(0.53)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+  assert.match(veto.reasoning, /PCR=0\.55 ≤ 0\.55/);
+  assert.equal(fuseChartWithOptionChain(bearTv, bearSnap(0.56)).decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
 }));
 
 test("extreme-PCR veto is one-sided: a high PCR does not veto a bear, a low PCR does not veto a bull", () => withPcrEnv({}, () => {
@@ -595,13 +596,13 @@ test("extreme-PCR veto: the existing divergence veto still wins, and traps are u
 }));
 
 test("extreme-PCR veto: env switch and levels", () => {
-  assert.deepEqual(getSynergyPcrVetoConfig({}), { enabled: true, high: 1.65, low: 0.52 });
+  assert.deepEqual(getSynergyPcrVetoConfig({}), { enabled: true, high: 1.63, low: 0.55 });
   assert.equal(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO: " False " }).enabled, false);
   assert.equal(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO: "0" }).enabled, true); // only "false" turns it off
   assert.deepEqual(getSynergyPcrVetoConfig({ SYNERGY_PCR_VETO_HIGH: "1.5", SYNERGY_PCR_VETO_LOW: "0.6" }), { enabled: true, high: 1.5, low: 0.6 });
   for (const bad of [{ SYNERGY_PCR_VETO_HIGH: "abc" }, { SYNERGY_PCR_VETO_HIGH: "-2" }, { SYNERGY_PCR_VETO_HIGH: "" }, { SYNERGY_PCR_VETO_LOW: "0" }, { SYNERGY_PCR_VETO_HIGH: "0.4" }, { SYNERGY_PCR_VETO_LOW: "1.65" }, { SYNERGY_PCR_VETO_HIGH: "0.5", SYNERGY_PCR_VETO_LOW: "0.9" }]) {
     const c = getSynergyPcrVetoConfig(bad);
-    assert.deepEqual({ high: c.high, low: c.low }, { high: 1.65, low: 0.52 }, JSON.stringify(bad));
+    assert.deepEqual({ high: c.high, low: c.low }, { high: 1.63, low: 0.55 }, JSON.stringify(bad));
   }
   withPcrEnv({ SYNERGY_PCR_VETO: "false" }, () => {
     const r = fuseChartWithOptionChain(bullTv, bullSnap(1.9));
