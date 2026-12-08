@@ -28,6 +28,7 @@
  */
 
 import { weekdayClock } from "./sessionClock.js";
+import { normalizeMacro } from "./macroPanel.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const BUNDLE_VERSION = 1;
@@ -302,6 +303,7 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
   const l = pos(idx?.ohlc?.low);
   if (o > 0 && h > 0 && l > 0 && h >= l) allIndices = { data: [{ index: "NIFTY 50", open: o, high: h, low: l, last: spot }] };
 
+  const macro = normalizeMacro(raw.macro);
   return {
     ok: true,
     bundle: {
@@ -310,8 +312,11 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
       futures: { data: futuresOut },
       allIndices,
       fetchedAt,
+      // Crude oil + USDINR quotes for the dashboard header (display only, src/macroPanel.js).
+      // Optional: a bundle without them, or with unusable ones, converts exactly as before.
+      ...(macro ? { macro: { ...macro, at: fetchedAt } } : {}),
     },
-    meta: { unit, divisor: div, ivScale, ageSec: Math.round(ageSec), chains: Object.keys(chains).length, futures: futuresOut.length, dataTime: timestamp },
+    meta: { ...(macro ? { macro: Object.keys(macro) } : {}), unit, divisor: div, ivScale, ageSec: Math.round(ageSec), chains: Object.keys(chains).length, futures: futuresOut.length, dataTime: timestamp },
   };
 }
 

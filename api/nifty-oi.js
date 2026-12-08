@@ -46,6 +46,7 @@ import { istParts, getSessionKindForDate, isMuhuratTomorrow, getSessionDayOfWeek
 import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory } from "../src/swingSummary.js";
 import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
 import { summariseAtmIv } from "../src/ivShadow.js";
+import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
 
 let cache = {
   data: null,
@@ -1558,7 +1559,7 @@ function timelineFutFields(futuresMetrics) {
   } : {};
 }
 
-function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nextChain = null) {
+function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nextChain = null, macro = null) {
   const today = getISTDateStr();
   const now = Date.now();
   const nowMins = getISTMinutes();
@@ -1570,6 +1571,8 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
   const closeTimeStr = isSunday ? "16:00" : fnoCloseTimeStrFor(getISTIsoDateStr());
 
   const fut = timelineFutFields(futuresMetrics);
+  // Crude oil / USDINR at this tick (display only, src/macroPanel.js); {} when the push had none.
+  const mx = macroTickFields(macro);
   // Floor / roof strikes at this tick (used by the Turn Tracker for strike migration since an extreme).
   const lv = levels && Number(levels.floor) > 0 && Number(levels.roof) > 0 ? { floor: Number(levels.floor), roof: Number(levels.roof) } : {};
   // Expiry-day afternoon: the NEXT expiry's corridor writing totals at this tick. The expiring
@@ -1661,6 +1664,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
       ...fut,
       ...lv,
       ...nx,
+      ...mx,
     });
     didUpdate = true;
   } else if (last) {
@@ -1676,6 +1680,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
     Object.assign(last, lv);
     // A refresh whose next-chain fetch failed keeps the values an earlier refresh of this minute stored.
     Object.assign(last, nx);
+    Object.assign(last, mx);
     didUpdate = true;
   }
 
@@ -2978,6 +2983,15 @@ export default async function handler(req, res) {
     });
   }
 
+  // Crude oil + USDINR for the dashboard header: a small read of the stored snapshot, never NSE.
+  if (req.query?.macro === "1" || req.query?.macro === "true") {
+    let snap = null;
+    try { snap = REDIS_URL ? await redisRestGet("nifty:flow:latest") : null; } catch (e) { snap = null; }
+    if (!snap?.macro) { try { snap = (await getRedisSessionPayload()) || snap; } catch (e) { /* keep what we have */ } }
+    const view = buildMacroView(snap || cache.data);
+    return res.status(200).json(view ? { success: true, ...view } : { success: false, reason: "NO_MACRO_DATA" });
+  }
+
   // `force=true` (bypass market-hours/caches) and `test=eod_alert` (sends Telegram) require the secret.
   if (req.query?.force === "true" || req.query?.test === "eod_alert") {
     const auth = authorizeRequest(req);
@@ -3751,7 +3765,7 @@ async function refreshLiveSnapshotCore({
       ? { putWriting: nextMetrics.totPutWriting, callWriting: nextMetrics.totCallWriting, expiry: nextExpiry }
       : null;
     const timeline = (targetExpiry === nearExpiry)
-      ? buildTimeline(totPutWriting, totCallWriting, spot, futuresMetrics, { floor: floorStrike, roof: roofStrike }, nextChainForTick)
+      ? buildTimeline(totPutWriting, totCallWriting, spot, futuresMetrics, { floor: floorStrike, roof: roofStrike }, nextChainForTick, nseBundle?.macro || null)
       : (Array.isArray(intradayHistory) ? intradayHistory.map(pt => ({ ...pt })) : []);
 
     // Compute Smart Money / Institutional Analysis
@@ -4033,6 +4047,8 @@ async function refreshLiveSnapshotCore({
       eodDecision,
       eodHistory,
       intradayTimeline: timeline,
+      // Crude oil + USDINR (display only). Present only when this refresh's VM push carried them.
+      ...(nseBundle?.macro ? { macro: nseBundle.macro } : {}),
       dataQuality,
       turnTracker,
       trapShadow: compactTrapShadow(trapShadow), // display only — nothing server-side reads it
