@@ -105,8 +105,25 @@ function Rate({ s, t }) {
       <strong>{s.hits}/{s.measurable}</strong>{" "}
       {s.measurable ? <span>({pct(s.hitRate)}, 95% {pct(s.wilson95.lo)}–{pct(s.wilson95.hi)})</span> : null}
       {s.tooFewToJudge && <span style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 800, color: "#b45309" }}>too few to judge (n={s.measurable})</span>}
+      <Comparators s={s} t={t} />
     </span>
   );
+}
+
+/** Same-day random-entry baseline, independent calls and late-unresolved count (12-Dec-2026). */
+function Comparators({ s, t }) {
+  const b = s?.baseline;
+  const ind = s?.independent;
+  const parts = [];
+  if (b?.matched > 0 && b.expectedRate !== null) {
+    parts.push(`random same-day entries ${pct(b.expectedRate)} → edge ${b.edgePp > 0 ? "+" : ""}${b.edgePp} pp (n=${b.matched})`);
+  }
+  if (ind?.n > 0 && ind.n !== s.measurable) {
+    parts.push(`directional independent calls ${ind.hits}/${ind.n} (${pct(ind.hitRate)}, ${ind.days} day(s))${ind.sameBarDuplicates ? ` · ${ind.sameBarDuplicates} same-bar duplicate(s)` : ""}`);
+  }
+  if (s?.lateUnresolved > 0) parts.push(`${s.lateUnresolved} late unresolved → ${pct(s.hitRateLateAsMiss)} if counted as misses`);
+  if (!parts.length) return null;
+  return <div style={{ fontSize: 10.5, color: t?.textMuted, marginTop: 2 }}>{parts.join(" · ")}</div>;
 }
 
 export function ScorecardView({ t, isDark }) {

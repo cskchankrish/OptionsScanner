@@ -24,6 +24,7 @@ import {
   isEmptyDayDoc, isSessionDayDoc, NO_SESSION_REASON_WEEKEND, NO_SESSION_REASON_EMPTY,
 } from "../src/scorecard.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
+import { withCorrectedEodOutcome } from "../src/scorecardBaseline.js";
 import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { planKeys } from "../src/planDocShadow.js";
 import { evaluateDayExitRules, aggregateExitRules } from "../src/exitRuleShadow.js";
@@ -154,7 +155,8 @@ export function createScorecardHandler(overrides = {}) {
         };
       }
       // PLAN_DOC outcomes are re-measured from the document's own series on read (no write).
-      const view = authed ? withRemeasuredPlanDoc(doc) : publicDayView(doc);
+      // EOD outcomes measured on a closed date are corrected on read for every viewer (12-Dec-2026).
+      const view = authed ? withCorrectedEodOutcome(withRemeasuredPlanDoc(doc)) : publicDayView(doc);
       if (csv) {
         res.setHeader("Content-Type", "text/csv");
         return res.status(200).send(dayToCsv(view, { authed }));

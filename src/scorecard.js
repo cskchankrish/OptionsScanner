@@ -28,6 +28,7 @@ import { ivCuts, ivBandOf, IV_BANDS } from "./ivShadow.js";
 import { evaluateDayExitRules, formatExitRuleLines } from "./exitRuleShadow.js";
 import { formatCandidatePaperLines, getCandidatePaperConfig } from "./candidatePaper.js";
 import { evaluateDayOverrides, formatOverrideLines } from "./overrideCost.js";
+import { baselineForEvent, baselineStats, independentCalls, lateUnresolved, withCorrectedEodOutcome, isStaleNextWindow, SC_BASELINE_SECTIONS, ticksOf } from "./scorecardBaseline.js";
 
 export const SC_TTL_SEC = 180 * 86400;
 export const SC_MAX_EVENTS_PER_DAY = 300; // worst-case day document ≈ 300 × ~1.4 KB + ~30 KB series < 0.5 MB
@@ -637,6 +638,9 @@ export function measureEodNext(final, nextSeries, { nextDate, noCarryBandPct = S
   const open = ticks.find((t) => t.minutes >= SC_OPEN_MINS && t.minutes <= SC_OPEN_MINS + DQ_WINDOW_MAX_GAP_MIN);
   const c = windowCoverage(ticks, SC_OPEN_MINS, SC_EOD_CHECK_MINS, { label: "the next session's 09:15–09:20 window" });
   if (!open || !c.ok) return { status: "UNMEASURABLE", reason: !open ? "no futures tick in the first minutes of the next session" : c.text, nextDate };
+  // Stale feed (holiday or frozen quote): every 09:15–09:20 tick equals the reference and volume never
+  // rises. Not a session, so not an outcome (12-Dec-2026 audit: 23-Nov was scored on the 24-Nov holiday).
+  if (isStaleNextWindow(nextSeries, ref)) return { status: "UNMEASURABLE", reason: "the next session's 09:15–09:20 futures quotes never moved from the reference (stale feed or holiday)", nextDate };
   // The 09:20 price is the last tick AT OR BEFORE 09:20; when 09:20 itself is missing that is an
   // earlier minute, and the outcome says which (price0920At) instead of calling it 09:20.
   const t920 = lastAtOrBefore(ticks, SC_EOD_CHECK_MINS);
@@ -725,6 +729,11 @@ export function statsFor(rows, { minSample = SC_MIN_SAMPLE } = {}) {
     },
     meanSignedMove0920Pts: mean(measurable.map((r) => r.outcome.signedMove0920Pts).filter((x) => Number.isFinite(x))),
     meanPnlInr: mean(measurable.map((r) => r.outcome.pnlInr).filter((x) => Number.isFinite(x))),
+    // Comparators (12-Dec-2026, src/scorecardBaseline.js): same-day same-direction random entries,
+    // one call per date and direction, and late-unresolved events counted as misses.
+    baseline: baselineStats(rows),
+    independent: independentCalls(rows, wilson),
+    ...lateUnresolved(rows),
   };
 }
 
@@ -835,8 +844,13 @@ export function withRemeasuredPlanDoc(doc) {
 export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = true } = {}) {
   const rows = [];
   for (const raw of days) {
-    const d = withRemeasuredPlanDoc(raw);
-    for (const ev of d?.events || []) rows.push({ date: d.date, event: ev, outcome: d.outcomes?.[ev.id] || null });
+    const d = withCorrectedEodOutcome(withRemeasuredPlanDoc(raw));
+    const dayTicks = d?.series ? ticksOf(d.series) : null; // once per day (review 12-Dec-2026: cost)
+    for (const ev of d?.events || []) {
+      const outcome = d.outcomes?.[ev.id] || null;
+      const baseline = SC_BASELINE_SECTIONS.includes(ev.section) && dayTicks ? baselineForEvent(ev, outcome, d.series, { ticks: dayTicks }) : null;
+      rows.push({ date: d.date, event: ev, outcome, baseline });
+    }
     if (d?.eodFinal) rows.push({ date: d.date, event: d.eodFinal, outcome: d.eodOutcome || { status: "PENDING" } });
   }
   const out = { sessions: days.length, backfilledSessions: days.filter((d) => d.backfilled).length, minSample, sections: {} };
@@ -920,7 +934,7 @@ export function buildDayDoc({ date, events, finalEvent, series, settings, dataQu
 /** Removes rupee results and the settings snapshot (public view). */
 export function publicDayView(raw) {
   if (!raw) return null;
-  const doc = withRemeasuredPlanDoc(raw);
+  const doc = withCorrectedEodOutcome(withRemeasuredPlanDoc(raw));
   const { settings, ...rest } = doc;
   return {
     ...rest,
@@ -1019,8 +1033,8 @@ export function dayToCsv(doc, { authed = false } = {}) {
 }
 
 export function aggregateToCsv(agg) {
-  const head = ["section", "split", "sessions", "events", "measurable", "excludedUnmeasurable", "pending", "hits", "hitRate", "wilsonLo", "wilsonHi", "tooFewToJudge", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts"];
-  const line = (sec, split, s) => [sec, split, s.sessions, s.events, s.measurable, s.excludedUnmeasurable, s.pending, s.hits, s.hitRate, s.wilson95.lo, s.wilson95.hi, s.tooFewToJudge, s.meanForward.m15.pts, s.meanForward.m30.pts, s.meanForward.m60.pts, s.meanForward.close.pts, s.meanExcursion60.mfePts, s.meanExcursion60.maePts];
+  const head = ["section", "split", "sessions", "events", "measurable", "excludedUnmeasurable", "pending", "hits", "hitRate", "wilsonLo", "wilsonHi", "tooFewToJudge", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts", "baseline_matched", "baseline_expected_rate", "edge_pp", "independent_n", "independent_hits", "independent_rate", "same_bar_duplicates", "late_unresolved", "hit_rate_late_as_miss"];
+  const line = (sec, split, s) => [sec, split, s.sessions, s.events, s.measurable, s.excludedUnmeasurable, s.pending, s.hits, s.hitRate, s.wilson95.lo, s.wilson95.hi, s.tooFewToJudge, s.meanForward.m15.pts, s.meanForward.m30.pts, s.meanForward.m60.pts, s.meanForward.close.pts, s.meanExcursion60.mfePts, s.meanExcursion60.maePts, s.baseline?.matched ?? "", s.baseline?.expectedRate ?? "", s.baseline?.edgePp ?? "", s.independent?.n ?? "", s.independent?.hits ?? "", s.independent?.hitRate ?? "", s.independent?.sameBarDuplicates ?? "", s.lateUnresolved ?? "", s.hitRateLateAsMiss ?? ""];
   const out = [head.join(",")];
   for (const [sec, s] of Object.entries(agg.sections)) {
     out.push(line(sec, "all", s).map(csvEsc).join(","));
@@ -1185,6 +1199,8 @@ export async function completePendingEod({ store, today, timeline, nowMins, futu
     if (!store || nowMins < SC_EOD_CHECK_MINS) return { status: "NOT_YET" };
     const pending = await store.get(keys.eodPending);
     if (!pending?.date || pending.date >= today) return { status: "NOTHING_PENDING" };
+    // A holiday or closed weekend day is never the "next session": keep the verdict pending.
+    if (getSessionKindForDate(today) === "CLOSED") return { status: "NOT_A_SESSION", date: pending.date };
     const outcome = measureEodNext(pending.final, compactSeries(timeline), { nextDate: today, noCarryBandPct: getScorecardConfig(env).noCarryBandPct, nextFuturesExpiry: futuresExpiry });
     const doc = await store.get(keys.day(pending.date));
     if (doc) {

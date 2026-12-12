@@ -108,6 +108,12 @@ cut R risk but cost points. With stop or 15:25 exit the 18 signals averaged +1.0
 before the stop 8, stop first 5, neither 5, median risk ~74 pts. n = 18 (~14 independent): a
 description of this sample, not a proven edge.
 
+**Live result (12-Dec-2026 audit, research/signal_audit_dec):** on the 16 LIKELY TURN signals
+measured live from 2-Dec to 11-Dec the stop rule averaged **+0.27R** (median about +0.34R, 6 of 16
+stopped, CI about −0.06 to +0.74R; −0.03R without the two best). That is about a quarter of the
+study figure above, and the CI includes 0. The LIKELY TURN hit rate fell from 10/15 (13–27 Nov) to
+8/19 (30 Nov–11 Dec), level with same-day random entries. Read +1.05R as the in-sample figure only.
+
 `measureTurnStop` (src/scorecard.js) measures it on the futures series: entry = the event's futures
 price, R = |entry − stop|; every tick after the entry minute up to 15:25; the stop is hit at/beyond
 the level (filled at that tick, so a gap costs the gap), else closed at 15:25. It records
@@ -127,7 +133,15 @@ with the final reading's futures reference.
   Monday's live open was 25275 (+106). The 09:20 price and the hit rule are unchanged. Outcomes stored
   before this fix keep their stored open figures.
 - The outcome stays `PENDING` until a later session has ticks up to 09:20. Weekends and holidays
-  are handled by using the next session that has data.
+  are handled by using the next session that has data. A date the market calendar marks closed
+  (weekend or exchange holiday, src/marketCalendar.js) is never used as the next session: the
+  verdict stays pending (12-Dec-2026).
+- If the 09:15–09:20 futures quotes never move from the reference and futures volume never rises,
+  the feed is stale (holiday or frozen quote) and the outcome is `UNMEASURABLE`.
+- An outcome stored before these guards and measured on a closed date is corrected **on read**
+  (`withCorrectedEodOutcome`, nothing written): it becomes `UNMEASURABLE` with `corrected: true`
+  and the stored hit kept as `storedHit`. Example: 23-Nov's NO CARRY was scored on the 24-Nov holiday
+  from a stale quote (+1.1 pts, "hit"); the real next-session gap was about +309 spot pts.
 - If the futures contract rolled in between, the outcome is `UNMEASURABLE`.
 
 ### TradingView signals
@@ -157,6 +171,31 @@ Why these rules:
 
 The raw numbers (every horizon, the excursions, open and 09:20) are stored, so any other rule can
 be evaluated later without re-recording.
+
+## Comparators (since 12-Dec-2026)
+
+Raw hit rates cannot tell a signal's skill from the day's direction: in the 20-session audit
+(research/signal_audit_dec/RESULTS.md) every family's result sat on a few trend days, and no signal
+type beat entries taken at random near it in the same direction. Every section and split in the
+rolling aggregate now carries three comparators (src/scorecardBaseline.js; measurement only):
+
+- `baseline`: a **same-day random-entry** comparison. For each measured Fusion, Turn, radar, trap
+  shadow, signal and candidate event, entries are taken at every futures tick within ±30 minutes of
+  it (its own minute excluded), on the same day and in the same direction, and scored with the event's
+  own rule: the ±band first within 60 minutes for directional events, the signal's own T1 and stop
+  distances (first touch to 15:38, stop first on a tie) for signals and candidates. `expectedRate` is
+  the mean of those per-event rates; `edgePp` = hit rate − expected, in percentage points. At least
+  10 entries are needed per event. The window includes entries before the event, so on a trend day the
+  comparator rides the trend too: an edge near 0 means "no better than being in that direction around
+  that time of that day".
+- `independent`: one call per date and direction (the first by minute), with its own hit rate and
+  Wilson interval; `sameBarDuplicates` counts events on the same bar and direction as an earlier one
+  (e.g. BEAR_TRAP_BUY and SYNERGY_BULL firing together).
+- `lateUnresolved` / `hitRateLateAsMiss`: directional events whose 60-minute window was cut by the
+  15:38 close before either band was reached are unmeasurable and stay out of the hit rate; they are
+  counted, and the alternative rate counts them as misses.
+
+The Scorecard page shows them under each hit rate; the rolling CSV has them as extra columns.
 
 ## Trap rules — current vs tighter (shadow)
 
