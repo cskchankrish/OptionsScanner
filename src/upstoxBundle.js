@@ -304,6 +304,8 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
   if (o > 0 && h > 0 && l > 0 && h >= l) allIndices = { data: [{ index: "NIFTY 50", open: o, high: h, low: l, last: spot }] };
 
   const macro = normalizeMacro(raw.macro);
+  // India VIX for the day-range display (src/dayTypeModel.js). Optional; absent or odd = left out.
+  const vix = num(raw.vix?.last_price);
   return {
     ok: true,
     bundle: {
@@ -312,6 +314,8 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
       futures: { data: futuresOut },
       allIndices,
       fetchedAt,
+      lotSize,
+      ...(vix >= 5 && vix <= 100 ? { vix } : {}),
       // Crude oil + USDINR quotes for the dashboard header (display only, src/macroPanel.js).
       // Optional: a bundle without them, or with unusable ones, converts exactly as before.
       ...(macro ? { macro: { ...macro, at: fetchedAt } } : {}),

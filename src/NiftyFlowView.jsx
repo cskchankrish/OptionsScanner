@@ -26,6 +26,7 @@ import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
 import { OfficialClosePanel } from "./OfficialClosePanel.jsx";
+import { PositioningPanel } from "./PositioningPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
 import { WeeklyOutlookCard, primeWeeklyOutlook } from "./WeeklyOutlookCard.jsx";
 import { getSessionKind, getSessionKindForDate, isMuhuratTomorrow } from "./marketCalendar.js";
@@ -2106,6 +2107,9 @@ export function NiftyFlowView({ t, isDark }) {
             {/* TURN TRACKER — primary reading (display only; nothing here drives fusion, vetoes, sizing, EOD or carry) */}
             <TurnTrackerPanel tracker={oiData?.turnTracker} t={t} isDark={isDark} isMobile={isMobile} />
             <PanelDataMarker panel={oiData?.dataQuality?.panels?.turnTracker} isDark={isDark} isMobile={isMobile} />
+
+            {/* Puts against calls by strike + trend/range odds and likely range (display only) */}
+            <PositioningPanel positioning={oiData?.positioning} dayType={oiData?.dayType} t={t} isDark={isDark} isMobile={isMobile} />
 
             {/* Whole-day reading — small reference line (still what fusion, vetoes, sizing and EOD use) */}
             <div style={{ fontSize: isMobile ? 10 : 11, color: t.textSub, lineHeight: 1.45, marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${t.border}` }}

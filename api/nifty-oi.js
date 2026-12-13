@@ -47,6 +47,8 @@ import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory }
 import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
+import { stepPositioning, positioningKey } from "../src/optionPositioning.js";
+import { computeDayType } from "../src/dayTypeModel.js";
 
 let cache = {
   data: null,
@@ -3308,6 +3310,44 @@ export async function refreshLiveSnapshot(opts = {}) {
   return result;
 }
 
+/**
+ * Option positioning since the open + day type / likely range (src/optionPositioning.js,
+ * src/dayTypeModel.js). DISPLAY ONLY: called after every decision, read back by nothing, never
+ * throws. Needs a VM push (lot size, VIX). One GET + one SET a minute on its own key.
+ */
+export async function buildPositioning({ nseBundle, rows, spot, expiry, date, minutes, nowMs, command, budgetMs = 2000 }) {
+  const out = {};
+  try {
+    const q = nseBundle?.allIndices?.data?.[0] || {};
+    out.dayType = { ...computeDayType({ minutes, price: spot, open: q.open, high: q.high, low: q.low, vix: nseBundle?.vix }), date };
+  } catch (e) { /* display only */ }
+  if (!command || !(budgetMs >= 400)) return out;
+  let timer;
+  try {
+    const work = (async () => {
+      const key = positioningKey(date, expiry);
+      // A failed read must not look like "no document": that would replace the opening snapshot.
+      const stored = await command(["GET", key]);
+      let doc = stored || null;
+      if (typeof stored === "string") {
+        try { doc = JSON.parse(stored); } catch (e) { doc = null; } // unreadable: start again, labelled as a late start
+      }
+      const step = stepPositioning({ doc, date, minutes, rows, spot, lotSize: nseBundle?.lotSize, expiry, nowMs });
+      if (step.doc) await command(["SET", key, JSON.stringify(step.doc), "EX", 259200]);
+      return step.view;
+    })();
+    work.catch(() => {});
+    const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("timeout")), budgetMs); });
+    out.positioning = await Promise.race([work, timeout]);
+  } catch (e) {
+    out.positioning = { status: "WAIT", message: "Storage was slow this minute, so positioning was skipped. It retries next minute." };
+    console.warn("Positioning skipped:", e?.message);
+  } finally {
+    clearTimeout(timer);
+  }
+  return out;
+}
+
 async function refreshLiveSnapshotCore({
   now = Date.now(),
   sessionInfo = getMarketSessionInfo(),
@@ -4013,6 +4053,21 @@ async function refreshLiveSnapshotCore({
       }
     }
 
+    // Positioning + day range for the Fusion section (display only, after every decision above).
+    const posView = nseBundle && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday
+      ? await buildPositioning({
+          nseBundle,
+          rows: records,
+          spot,
+          expiry: expiryDate,
+          date: getISTIsoDateStr(),
+          minutes: getISTMinutes(),
+          nowMs: Date.now(),
+          command: REDIS_URL && REDIS_TOKEN ? redisRestCommand : null,
+          budgetMs: fetchDeadline === null ? 2000 : Math.min(2000, fetchDeadline - Date.now()),
+        })
+      : {};
+
     payload = {
       success: true,
       isLive: true,
@@ -4049,6 +4104,7 @@ async function refreshLiveSnapshotCore({
       intradayTimeline: timeline,
       // Crude oil + USDINR (display only). Present only when this refresh's VM push carried them.
       ...(nseBundle?.macro ? { macro: nseBundle.macro } : {}),
+      ...posView, // { positioning, dayType } — display only
       dataQuality,
       turnTracker,
       trapShadow: compactTrapShadow(trapShadow), // display only — nothing server-side reads it
