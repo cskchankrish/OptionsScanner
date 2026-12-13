@@ -1,5 +1,7 @@
 /**
  * Crude oil + USDINR context panel (8-Dec-2026, owner request).
+ * Since 13-Dec-2026 the header shows Brent in dollars (src/brentQuote.js) instead of MCX crude in
+ * rupees. The MCX price is still pushed and stored on each tick, but is no longer displayed.
  *
  * The VM adds `macro` to its minute bundle (nifty-algo live/chain_collector.py): the Upstox quote
  * of the active MCX crude-oil future and the active NSE USDINR future. This module turns that into
@@ -13,6 +15,8 @@
  * Pure: no I/O, no clock reads. Every function returns null / {} rather than throwing, so a bad
  * macro block can never fail a push.
  */
+
+import { BRENT_QUIET_MS } from "./brentQuote.js";
 
 /** Sanity bands: a value outside these is a bad quote, not a price. */
 export const MACRO_BOUNDS = {
@@ -123,7 +127,7 @@ const dirOf = (name, changePct) => {
 
 /**
  * The plain reading of the two daily moves. Textbook mapping, untested here:
- * crude DOWN / USDINR DOWN (rupee firmer) = supportive; UP = pressure.
+ * crude (Brent) DOWN / USDINR DOWN (rupee firmer) = supportive; UP = pressure.
  * @returns {{ tone, crudeDir, usdinrDir, text } | null}
  */
 export function macroRead(macro) {
@@ -139,7 +143,7 @@ export function macroRead(macro) {
   if (plus && minus) tone = "MIXED";
   else if (plus) tone = plus === 2 ? "TAILWIND" : "MILD_TAILWIND";
   else if (minus) tone = minus === 2 ? "HEADWIND" : "MILD_HEADWIND";
-  const crudeTxt = { DOWN: "crude falling", UP: "crude rising", FLAT: "crude flat" }[crudeDir] || null;
+  const crudeTxt = { DOWN: "Brent falling", UP: "Brent rising", FLAT: "Brent flat" }[crudeDir] || null;
   const inrTxt = { DOWN: "rupee firmer", UP: "rupee weaker", FLAT: "rupee flat" }[usdinrDir] || null;
   return { tone, crudeDir, usdinrDir, text: [crudeTxt, inrTxt].filter(Boolean).join(" · ") };
 }
@@ -178,36 +182,36 @@ export function seriesMovePct(series) {
 
 /**
  * The light answer of GET /api/nifty-oi?macro=1, built from the stored snapshot.
- * @returns {{ macro, read, series, sessionPct, asOf } | null} null when the snapshot has no macro
+ * Brent trades nearly round the clock, so it is dated by its own last trade, not by the snapshot.
+ * @param {object|null} snapshot the stored Nifty snapshot (rupee, Nifty path)
+ * @param {object|null} brent    parseBrentChart's quote
+ * @returns {{ brent, macro, read, series, sessionPct, since, asOf } | null} null when there is neither
  */
-export function buildMacroView(snapshot) {
+export function buildMacroView(snapshot, brent = null, nowMs = NaN) {
   try {
-    const macro = snapshot?.macro;
-    if (!macro || typeof macro !== "object" || !NAMES.some((n) => macro[n])) return null;
-    const all = macroSeries(snapshot.intradayTimeline);
-    // Nifty only over the minutes that also carry a macro price, so the three moves are comparable.
-    // (Latest of the two starts: after a contract change the shorter path sets the window.)
-    const starts = [all.crude[0]?.[0], all.usdinr[0]?.[0]].filter((x) => Number.isFinite(x));
-    const firstMacroMin = starts.length ? Math.max(...starts) : Infinity;
-    const nifty = Number.isFinite(firstMacroMin) ? all.nifty.filter((p) => p[0] >= firstMacroMin) : [];
-    const series = { crude: all.crude, usdinr: all.usdinr, nifty };
-    const asOf = Number(macro.at) > 0 ? Number(macro.at) : Number(snapshot.snapshotAt) > 0 ? Number(snapshot.snapshotAt) : null;
-    // A name whose last trade is well behind the snapshot is not trading now: it is shown as
-    // such and left out of the reading (it would otherwise call a direction from an old price).
-    const shown = {};
-    for (const name of NAMES) {
-      if (!macro[name]) continue;
-      const quiet = asOf > 0 && macro[name].tradedAt > 0 && asOf - macro[name].tradedAt > MACRO_QUIET_MS;
-      shown[name] = quiet ? { ...macro[name], quiet: true } : macro[name];
-    }
-    const active = Object.fromEntries(Object.entries(shown).filter(([, q]) => !q.quiet));
+    const usdinr = snapshot?.macro?.usdinr || null;
+    const oil = brent && Number.isFinite(brent.last) ? brent : null;
+    if (!usdinr && !oil) return null;
+    const macro = snapshot?.macro || {};
+    const all = macroSeries(snapshot?.intradayTimeline);
+    // Nifty only over the minutes that also carry a rupee price, so the two moves are comparable.
+    const firstMacroMin = all.usdinr[0]?.[0] ?? Infinity;
+    const nifty = all.nifty.filter((p) => p[0] >= firstMacroMin);
+    const series = { usdinr: all.usdinr, nifty };
+    const asOf = Number(macro.at) > 0 ? Number(macro.at) : Number(snapshot?.snapshotAt) > 0 ? Number(snapshot.snapshotAt) : null;
+    // A rupee future whose last trade is well behind the snapshot is not trading now: it is shown
+    // as such and left out of the reading (it would otherwise call a direction from an old price).
+    const quiet = usdinr && asOf > 0 && usdinr.tradedAt > 0 && asOf - usdinr.tradedAt > MACRO_QUIET_MS;
+    // The reading is about one moment: Brent joins it only when traded around the snapshot time.
+    const together = oil && asOf > 0 && Math.abs(asOf - oil.tradedAt) <= BRENT_QUIET_MS;
     return {
-      macro: shown,
-      read: macroRead(active),
+      brent: oil ? { ...oil, ...(nowMs - oil.tradedAt > BRENT_QUIET_MS ? { quiet: true } : {}) } : null,
+      macro: usdinr ? { usdinr: quiet ? { ...usdinr, quiet: true } : usdinr } : {},
+      read: macroRead({ ...(together ? { crude: oil } : {}), ...(usdinr && !quiet ? { usdinr } : {}) }),
       series,
-      sessionPct: { crude: seriesMovePct(series.crude), usdinr: seriesMovePct(series.usdinr), nifty: seriesMovePct(series.nifty) },
+      sessionPct: { usdinr: seriesMovePct(series.usdinr), nifty: seriesMovePct(series.nifty) },
       // First minute (IST minutes of day) each move above is measured from; null when no path.
-      since: { crude: series.crude[0]?.[0] ?? null, usdinr: series.usdinr[0]?.[0] ?? null, nifty: series.nifty[0]?.[0] ?? null },
+      since: { usdinr: series.usdinr[0]?.[0] ?? null, nifty: series.nifty[0]?.[0] ?? null },
       asOf,
     };
   } catch (e) {

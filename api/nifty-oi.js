@@ -47,8 +47,51 @@ import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory }
 import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
+import { brentContract, brentUrl, parseBrentChart } from "../src/brentQuote.js";
 import { stepPositioning, positioningKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
+
+// Brent for the header tile: at most one outside read a minute, shared through Redis.
+const BRENT_KEY = "macro:brent";
+const BRENT_TTL_MS = 60 * 1000;
+let brentMemo = { at: 0, quote: null };
+let brentInFlight = null;
+export function __resetBrentForTests() { brentMemo = { at: 0, quote: null }; brentInFlight = null; }
+
+/** The current Brent quote, else the last good one (it carries its own trade time), else null. Never throws. */
+function loadBrent(nowMs) {
+  if (!brentInFlight) brentInFlight = readBrent(nowMs).finally(() => { brentInFlight = null; });
+  return brentInFlight;
+}
+
+async function readBrent(nowMs) {
+  try {
+    if (nowMs - brentMemo.at < BRENT_TTL_MS) return brentMemo.quote;
+    const stored = REDIS_URL ? await redisRestGet(BRENT_KEY) : null;
+    const kept = stored?.quote || brentMemo.quote || null;
+    if (stored && nowMs - Number(stored.at) < BRENT_TTL_MS) {
+      brentMemo = { at: Number(stored.at), quote: kept };
+      return kept;
+    }
+    const contract = brentContract(nowMs);
+    let fresh = null;
+    try {
+      const r = await fetch(brentUrl(contract.symbol), {
+        headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(3500),
+      });
+      if (r.ok) fresh = parseBrentChart(await r.json(), contract);
+      if (!fresh) console.warn(`[Brent] no usable quote for ${contract.symbol} (HTTP ${r.status})`);
+    } catch (e) {
+      console.warn("[Brent] read failed:", e.message);
+    }
+    const quote = fresh || kept;
+    brentMemo = { at: nowMs, quote }; // a failure also waits a minute before the next try
+    if (REDIS_URL) await redisRestSet(BRENT_KEY, { at: nowMs, quote }, 4 * 86400);
+    return quote;
+  } catch (e) {
+    return brentMemo.quote;
+  }
+}
 
 let cache = {
   data: null,
@@ -2985,12 +3028,14 @@ export default async function handler(req, res) {
     });
   }
 
-  // Crude oil + USDINR for the dashboard header: a small read of the stored snapshot, never NSE.
+  // Brent + USDINR for the dashboard header: the stored snapshot plus one Brent quote, never NSE.
   if (req.query?.macro === "1" || req.query?.macro === "true") {
+    const nowMs = Date.now();
+    const brentRead = loadBrent(nowMs); // alongside the snapshot read
     let snap = null;
     try { snap = REDIS_URL ? await redisRestGet("nifty:flow:latest") : null; } catch (e) { snap = null; }
     if (!snap?.macro) { try { snap = (await getRedisSessionPayload()) || snap; } catch (e) { /* keep what we have */ } }
-    const view = buildMacroView(snap || cache.data);
+    const view = buildMacroView(snap || cache.data, await brentRead, nowMs);
     return res.status(200).json(view ? { success: true, ...view } : { success: false, reason: "NO_MACRO_DATA" });
   }
 

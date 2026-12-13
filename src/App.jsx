@@ -194,7 +194,7 @@ function StatBox({ label, val, color, t }) {
   );
 }
 
-// ── Crude oil + USDINR in the header (display only; numbers from /api/nifty-oi?macro=1) ──
+// ── Brent + USDINR in the header (display only; numbers from /api/nifty-oi?macro=1) ──
 const MACRO_TONES = {
   TAILWIND:      { label:"Tailwind",      color:"#16a34a" },
   MILD_TAILWIND: { label:"Mild tailwind", color:"#65a30d" },
@@ -208,7 +208,7 @@ const moveColor = v => (!Number.isFinite(v) || v === 0 ? "#64748b" : v > 0 ? "#1
 const minsToClock = m => (Number.isFinite(m) ? `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}` : null);
 const istClock = ms => new Date(ms).toLocaleTimeString("en-IN", { timeZone:"Asia/Kolkata", hour:"2-digit", minute:"2-digit", hour12:false });
 const istDayMonth = ms => new Date(ms).toLocaleDateString("en-IN", { timeZone:"Asia/Kolkata", day:"numeric", month:"short" });
-// Crude and USDINR numbers use one neutral colour: a rise is not "good" here, so green/red would
+// Brent and USDINR numbers use one neutral colour: a rise is not "good" here, so green/red would
 // contradict the reading beside them. Only the reading tile and the Nifty move carry colour.
 const MACRO_NEUTRAL = "#60a5fa";
 
@@ -251,6 +251,36 @@ function MacroBox({ label, q, digits, note, series, sessionPct, sinceMin, old, t
   );
 }
 
+// Brent in dollars. It trades nearly round the clock, so it is dated by its own last trade and is
+// never greyed just because the Nifty session is over.
+function BrentBox({ q, t }) {
+  if (!q || !Number.isFinite(q.last)) return null;
+  const arrow = !Number.isFinite(q.changePct) || q.changePct === 0 ? "•" : q.changePct > 0 ? "▲" : "▼";
+  const path = (q.path || []).map((v, i) => [i, v]); // by position, so a weekend does not stretch the line
+  const from = q.pathFrom > 0 ? istDayMonth(q.pathFrom) : null;
+  const tip = [`Brent crude future${q.contract ? `, ${q.contract}` : ""}, US dollars a barrel`,
+    Number.isFinite(q.prevClose) ? `previous close $${q.prevClose.toFixed(2)}` : null,
+    Number.isFinite(q.low) && Number.isFinite(q.high) ? `day $${q.low.toFixed(2)} to $${q.high.toFixed(2)}` : null,
+    `last trade ${istDayMonth(q.tradedAt)} ${istClock(q.tradedAt)} IST (about 10 min delayed)`,
+    from ? `the line runs from ${from}` : null].filter(Boolean).join(" · ");
+  return (
+    <div title={tip} style={{ background:t.statBg, border:`1px solid ${t.border}`, borderRadius:8,
+      padding:"6px 12px", flexShrink:0, display:"flex", alignItems:"center", gap:10, opacity: q.quiet ? 0.7 : 1 }}>
+      <div style={{ textAlign:"center" }}>
+        <div style={{ fontSize:9, color:t.textMuted, textTransform:"uppercase", letterSpacing:1, whiteSpace:"nowrap" }}>
+          Brent $/bbl{q.quiet ? ` · last ${istDayMonth(q.tradedAt)} ${istClock(q.tradedAt)}` : ""}
+        </div>
+        <div style={{ fontSize:18, fontWeight:900, color:t.text, fontFamily:"monospace", lineHeight:1.15 }}>{q.last.toFixed(2)}</div>
+        <div style={{ fontSize:10, fontWeight:800, color:MACRO_NEUTRAL, fontFamily:"monospace", whiteSpace:"nowrap" }}>
+          {arrow} {fmtPct(q.changePct)}
+          {Number.isFinite(q.pathPct) && from ? <span style={{ color:t.textMuted, fontWeight:600, fontFamily:"inherit" }}> · {fmtPct(q.pathPct)} since {from}</span> : null}
+        </div>
+      </div>
+      <Sparkline points={path} color={MACRO_NEUTRAL} />
+    </div>
+  );
+}
+
 function MacroRead({ view, fresh, t }) {
   const old = fresh?.state === "OLD";
   const tone = MACRO_TONES[view?.read?.tone];
@@ -263,10 +293,10 @@ function MacroRead({ view, fresh, t }) {
     : ` · as of ${istClock(view.asOf)}`;
   const color = old || !tone ? "#64748b" : tone.color;
   return (
-    <div title="Textbook reading of today's crude and rupee moves versus yesterday's close (cheaper crude and a firmer rupee are usually counted as helpful for Indian shares). Context only: it has not been tested against Nifty here and feeds no signal."
+    <div title="Textbook reading of today's Brent and rupee moves versus the previous close (cheaper crude and a firmer rupee are usually counted as helpful for Indian shares). Context only: it has not been tested against Nifty here and feeds no signal."
       style={{ background:t.statBg, border:`1px solid ${t.border}`, borderLeft:`3px solid ${color}`, borderRadius:8,
         padding:"6px 12px", flexShrink:0, opacity: old ? 0.6 : 1 }}>
-      <div style={{ fontSize:9, color:t.textMuted, textTransform:"uppercase", letterSpacing:1, whiteSpace:"nowrap" }}>Crude + Rupee{when}</div>
+      <div style={{ fontSize:9, color:t.textMuted, textTransform:"uppercase", letterSpacing:1, whiteSpace:"nowrap" }}>{!view.read || (view.read.crudeDir && view.read.usdinrDir) ? "Brent + Rupee" : view.read.crudeDir ? "Brent" : "Rupee"}{when}</div>
       <div style={{ fontSize:15, fontWeight:900, color, lineHeight:1.3, whiteSpace:"nowrap" }}>
         {tone ? tone.label : "—"} <span style={{ fontSize:9, fontWeight:600, color:t.textMuted }}>context, not a signal</span>
       </div>
@@ -1071,7 +1101,7 @@ export default function App() {
     return () => clearInterval(id);
   }, [fetchLive]);
 
-  // Crude oil + USDINR for the header row. A failed or empty read keeps the last good values.
+  // Brent + USDINR for the header row. A failed or empty read keeps the last good values.
   const [macroView, setMacroView] = useState(null);
   const [macroNow, setMacroNow] = useState(() => Date.now());
   useEffect(() => {
@@ -1082,7 +1112,7 @@ export default function App() {
         const res = await fetch("/api/nifty-oi?macro=1");
         if (!res.ok) return;
         const j = await res.json();
-        if (alive && j?.success && j.macro) setMacroView(j);
+        if (alive && j?.success && (j.macro || j.brent)) setMacroView(j);
       } catch (e) { /* header extra only */ }
     };
     load();
@@ -1191,8 +1221,7 @@ export default function App() {
             const old = fresh.state === "OLD";
             return (
               <>
-                <MacroBox label="Crude ₹/bbl" q={macroView.macro?.crude} digits={0} t={t} old={old}
-                  series={macroView.series?.crude} sessionPct={macroView.sessionPct?.crude} sinceMin={macroView.since?.crude} />
+                <BrentBox q={macroView.brent} t={t} />
                 <MacroBox label="USD/INR" q={macroView.macro?.usdinr} digits={2} t={t} old={old}
                   note={{ DOWN:"₹ firmer", UP:"₹ weaker" }[macroView.read?.usdinrDir]}
                   series={macroView.series?.usdinr} sessionPct={macroView.sessionPct?.usdinr} sinceMin={macroView.since?.usdinr} />

@@ -17,6 +17,7 @@ process.env.UPSTASH_REDIS_REST_URL = FAKE_REDIS;
 process.env.UPSTASH_REDIS_REST_TOKEN = "fake-token";
 
 const { normalizeMacro, macroTickFields, macroRead, macroSeries, seriesMovePct, buildMacroView, macroFreshness, MACRO_QUIET_MS } = await import("../src/macroPanel.js");
+const { brentContract, brentUrl, parseBrentChart, BRENT_QUIET_MS } = await import("../src/brentQuote.js");
 const { convertUpstoxBundle, PUSH_SOURCE } = await import("../src/upstoxBundle.js");
 const mod = await import("../api/nifty-oi.js");
 
@@ -29,6 +30,11 @@ const CRUDE = { symbol: "CRUDEOIL FUT 18 DEC 26", expiry: "2026-12-18", instrume
   oi: 8089, volume: 7188, last_trade_time: "1796718764000", ohlc: { open: 7548, high: 7645, low: 7514, close: 7608 } };
 const USD = { symbol: "USDINR FUT 29 DEC 26", expiry: "2026-12-29", instrument_key: "NCD_FO|1255", last_price: 92.79, net_change: -0.2,
   oi: 944353, volume: 113651, last_trade_time: "1796718740168", ohlc: { open: 92.97, high: 92.97, low: 92.72, close: 92.79 } };
+
+// The real Yahoo answer read on Sunday 13-Dec-2026 for the Feb 2027 contract.
+const CHART = JSON.parse(fs.readFileSync(new URL("./fixtures/brent-chart-2026-12-11.json", import.meta.url), "utf8"));
+const FEB = { symbol: "BZG27.NYM", label: "Feb 2027" };
+const oil = (tradedAt, changePct = -1) => ({ last: 85, changePct, tradedAt });
 
 test("normalizeMacro: previous close is last minus net change, never ohlc.close", () => {
   const m = normalizeMacro({ crude: CRUDE, usdinr: USD });
@@ -71,9 +77,9 @@ test("macroTickFields: only in-range prices become tick fields", () => {
 
 test("macroRead: textbook mapping of the two daily moves", () => {
   const mk = (c, u) => ({ ...(c === undefined ? {} : { crude: { changePct: c } }), ...(u === undefined ? {} : { usdinr: { changePct: u } }) });
-  assert.deepEqual(macroRead(normalizeMacro({ crude: CRUDE, usdinr: USD })), { tone: "TAILWIND", crudeDir: "DOWN", usdinrDir: "DOWN", text: "crude falling · rupee firmer" });
+  assert.deepEqual(macroRead(normalizeMacro({ crude: CRUDE, usdinr: USD })), { tone: "TAILWIND", crudeDir: "DOWN", usdinrDir: "DOWN", text: "Brent falling · rupee firmer" });
   assert.equal(macroRead(mk(1.2, 0.3)).tone, "HEADWIND");
-  assert.equal(macroRead(mk(1.2, 0.3)).text, "crude rising · rupee weaker");
+  assert.equal(macroRead(mk(1.2, 0.3)).text, "Brent rising · rupee weaker");
   assert.equal(macroRead(mk(-1.2, 0.3)).tone, "MIXED");
   assert.equal(macroRead(mk(-1.2, 0.01)).tone, "MILD_TAILWIND");
   assert.equal(macroRead(mk(0.1, 0.2)).tone, "MILD_HEADWIND");
@@ -105,19 +111,21 @@ test("macroSeries / seriesMovePct / buildMacroView", () => {
   const macro = { ...normalizeMacro({ crude: CRUDE, usdinr: USD }), at: 1796718770000 };
   const v = buildMacroView({ macro, intradayTimeline: tl, snapshotAt: 1 });
   assert.equal(v.asOf, 1796718770000);
-  assert.equal(v.read.tone, "TAILWIND");
-  assert.deepEqual(v.sessionPct, { crude: -1, usdinr: -0.1, nifty: 0.5 }); // Nifty from 556, not 555
+  assert.deepEqual(v.read, { tone: "MILD_TAILWIND", crudeDir: null, usdinrDir: "DOWN", text: "rupee firmer" }, "MCX crude is no longer read");
+  assert.equal(v.brent, null);
+  assert.equal("crude" in v.macro, false);
+  assert.deepEqual(v.sessionPct, { usdinr: -0.1, nifty: 0.5 }); // Nifty from 556, not 555
   assert.equal(v.series.nifty[0][0], 556);
-  assert.deepEqual(v.since, { crude: 556, usdinr: 556, nifty: 556 }); // what "since HH:MM" is built from
+  assert.deepEqual(v.since, { usdinr: 556, nifty: 556 }); // what "since HH:MM" is built from
   assert.equal("at" in v.macro, false);
   assert.equal(buildMacroView({ intradayTimeline: tl }), null);
   assert.equal(buildMacroView({ macro: {} }), null);
   assert.equal(buildMacroView(null), null);
   // No ticks yet: the quotes still show.
   const early = buildMacroView({ macro, snapshotAt: 99 });
-  assert.equal(early.macro.crude.last, 7608);
-  assert.deepEqual(early.sessionPct, { crude: null, usdinr: null, nifty: null });
-  assert.deepEqual(early.since, { crude: null, usdinr: null, nifty: null });
+  assert.equal(early.macro.usdinr.last, 92.79);
+  assert.deepEqual(early.sessionPct, { usdinr: null, nifty: null });
+  assert.deepEqual(early.since, { usdinr: null, nifty: null });
 });
 
 test("a path never runs across a change of contract, and the moves say where they start", () => {
@@ -132,26 +140,27 @@ test("a path never runs across a change of contract, and the moves say where the
   assert.equal(s.crude.length, 4);
   const macro = { ...normalizeMacro({ crude: CRUDE, usdinr: USD }), at: 1796718770000 };
   const v = buildMacroView({ macro, intradayTimeline: tl });
-  assert.deepEqual(v.since, { crude: 555, usdinr: 760, nifty: 760 });
-  assert.deepEqual(v.sessionPct, { crude: -0.39, usdinr: -0.05, nifty: 0.5 });
+  assert.deepEqual(v.since, { usdinr: 760, nifty: 760 });
+  assert.deepEqual(v.sessionPct, { usdinr: -0.05, nifty: 0.5 });
   // Collector started late: nothing claims a 09:15 start.
   const late = buildMacroView({ macro, intradayTimeline: [{ minutes: 555, spot: 26000 }, { minutes: 780, spot: 26100, crude: 7600, usdinr: 92.8 }, { minutes: 790, spot: 26110, crude: 7610, usdinr: 92.8 }] });
-  assert.deepEqual(late.since, { crude: 780, usdinr: 780, nifty: 780 });
+  assert.deepEqual(late.since, { usdinr: 780, nifty: 780 });
 });
 
 test("a contract that is not trading is marked quiet and left out of the reading", () => {
   const at = 1796718770000;
   const m = normalizeMacro({ crude: CRUDE, usdinr: { ...USD, last_trade_time: String(at - MACRO_QUIET_MS - 1000) } });
-  const v = buildMacroView({ macro: { ...m, at } });
+  const v = buildMacroView({ macro: { ...m, at } }, oil(at - 60_000), at);
   assert.equal(v.macro.usdinr.quiet, true);
-  assert.equal("quiet" in v.macro.crude, false);
-  assert.deepEqual(v.read, { tone: "MILD_TAILWIND", crudeDir: "DOWN", usdinrDir: null, text: "crude falling" });
+  assert.equal("quiet" in v.brent, false);
+  assert.deepEqual(v.read, { tone: "MILD_TAILWIND", crudeDir: "DOWN", usdinrDir: null, text: "Brent falling" });
   const edge = buildMacroView({ macro: { ...normalizeMacro({ crude: CRUDE, usdinr: { ...USD, last_trade_time: String(at - MACRO_QUIET_MS) } }), at } });
   assert.equal("quiet" in edge.macro.usdinr, false);
   // Both quiet: the prices show, there is no reading at all.
-  const both = buildMacroView({ macro: { ...normalizeMacro({ crude: { ...CRUDE, last_trade_time: "1796000000000" }, usdinr: { ...USD, last_trade_time: "1796000000000" } }), at } });
+  const both = buildMacroView({ macro: { ...normalizeMacro({ crude: { ...CRUDE, last_trade_time: "1796000000000" }, usdinr: { ...USD, last_trade_time: "1796000000000" } }), at } }, oil(1796000000000), at);
   assert.equal(both.read, null);
-  assert.equal(both.macro.crude.last, 7608);
+  assert.equal(both.brent.quiet, true);
+  assert.equal(both.macro.usdinr.last, 92.79);
   // Unknown trade time is not called quiet.
   const { last_trade_time: _t, ...noTime } = USD;
   assert.equal("quiet" in buildMacroView({ macro: { ...normalizeMacro({ usdinr: noTime }), at } }).macro.usdinr, false);
@@ -273,24 +282,53 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
   mock.timers.enable({ apis: ["Date"], now: NOW });
   try {
     let nse = 0;
-    const wrap = (f) => async (url, init) => { if (String(url).includes("nseindia")) nse += 1; return f.fn(url, init); };
+    let yahoo = 0;
+    const chart = clone(CHART);
+    chart.chart.result[0].meta.symbol = brentContract(NOW).symbol;
+    chart.chart.result[0].meta.regularMarketTime = Math.floor(NOW / 1000) - 600;
+    let yahooUp = true;
+    const wrap = (f) => async (url, init) => {
+      if (String(url).includes("yahoo")) { yahoo += 1; return yahooUp ? new Response(JSON.stringify(chart)) : new Response("no", { status: 429 }); }
+      if (String(url).includes("nseindia")) nse += 1;
+      return f.fn(url, init);
+    };
+    mod.__resetBrentForTests();
     globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": snap }));
     mod.__resetSessionStateForTests();
     let res = mkRes();
     await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.success, true);
-    assert.equal(res.body.macro.crude.last, 7608);
+    assert.equal(res.body.brent.last, 84.77);
+    assert.equal("crude" in res.body.macro, false);
+    assert.equal(yahoo, 1);
     assert.equal(res.body.read.tone, "TAILWIND");
     assert.equal(res.body.asOf, NOW - 20_000);
-    assert.deepEqual(res.body.series.crude, [[555, 7650], [600, 7608]]);
-    assert.deepEqual(res.body.sessionPct, { crude: -0.55, usdinr: -0.12, nifty: 0.5 });
-    assert.deepEqual(res.body.since, { crude: 555, usdinr: 555, nifty: 555 });
+    assert.deepEqual(res.body.sessionPct, { usdinr: -0.12, nifty: 0.5 });
+    assert.deepEqual(res.body.since, { usdinr: 555, nifty: 555 });
     assert.equal("strikes" in res.body, false);
     assert.equal("intradayTimeline" in res.body, false);
 
     globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": { snapshotAt: NOW, spotPrice: 26140 } }));
     mod.__resetSessionStateForTests();
+    res = mkRes();
+    await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
+    assert.equal(res.body.success, true, "Brent shows even when the snapshot has no rupee");
+    assert.equal(res.body.read.text, "Brent falling");
+    assert.equal(yahoo, 1, "within a minute the same quote is reused");
+
+    // The source refuses: the last good quote stays, and it is not asked again within the minute.
+    yahooUp = false;
+    mock.timers.setTime(NOW + 61_000);
+    for (let i = 0; i < 2; i += 1) {
+      res = mkRes();
+      await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
+      assert.equal(res.body.brent.last, 84.77);
+    }
+    assert.equal(yahoo, 2);
+
+    // Nothing was ever read: no tile, no error.
+    mod.__resetBrentForTests();
     res = mkRes();
     await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
     assert.equal(res.statusCode, 200);
@@ -301,4 +339,102 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
     globalThis.fetch = realFetch;
     mod.__resetSessionStateForTests();
   }
+});
+
+test("Brent: the front contract rolls before it expires, across a year end", () => {
+  const sym = (d) => brentContract(Date.parse(d)).symbol;
+  assert.equal(sym("2026-12-14"), "BZG27.NYM");
+  assert.equal(sym("2026-12-28"), "BZG27.NYM");
+  assert.equal(sym("2026-12-29"), "BZH27.NYM"); // Feb 2027 stops trading on 30 Dec
+  assert.equal(sym("2027-01-04"), "BZH27.NYM");
+  assert.equal(sym("2027-10-29"), "BZF28.NYM");
+  assert.equal(brentContract(Date.parse("2026-12-14")).label, "Feb 2027");
+  assert.match(brentUrl("BZG27.NYM"), /\/BZG27\.NYM\?/);
+});
+
+test("Brent: the real answer reads as Friday's settlement against Thursday's", () => {
+  const q = parseBrentChart(CHART, FEB);
+  assert.equal(q.last, 84.77);
+  assert.equal(q.prevClose, 90.18);
+  assert.equal(q.changePct, -6);
+  assert.equal(q.contract, "Feb 2027");
+  assert.equal(q.path.at(-1), 84.77);
+  assert.ok(q.path.length > 100 && q.path.length < 260);
+  assert.equal(q.pathPct, -5.52);
+});
+
+test("Brent: a previous close from the wrong day is replaced by the settlement seen in the prices", () => {
+  // 05:00 IST: the new trading day is open in New York's evening, but the feed still quotes the day before.
+  const c = clone(CHART);
+  const r = c.chart.result[0];
+  const cut = r.timestamp.findIndex((t) => t >= Date.parse("2026-12-10T23:30:00Z") / 1000);
+  r.meta.regularMarketTime = r.timestamp[cut];
+  r.meta.regularMarketPrice = 89.5;
+  r.meta.previousClose = 89.7; // Wednesday's
+  const q = parseBrentChart(c, FEB);
+  assert.ok(Math.abs(q.prevClose - 90.18) < 0.2, String(q.prevClose)); // Thursday's settlement
+  assert.ok(q.changePct < -0.5);
+  // Before the New York evening open it is still Thursday: measured from Wednesday.
+  r.meta.regularMarketTime = Date.parse("2026-12-10T21:00:00Z") / 1000;
+  assert.equal(parseBrentChart(c, FEB).prevClose, 89.7);
+});
+
+test("Brent: after a holiday or half day the feed's previous close is kept", () => {
+  const c = clone(CHART);
+  const r = c.chart.result[0];
+  // Drop Thursday 10-Dec from 18:00 London on: an early close, well away from the settlement.
+  const from = Date.parse("2026-12-10T18:00:00Z") / 1000;
+  const to = Date.parse("2026-12-10T23:00:00Z") / 1000;
+  const keep = r.timestamp.map((t) => t < from || t >= to);
+  const q0 = r.indicators.quote[0];
+  q0.close = q0.close.filter((_, i) => keep[i]);
+  r.timestamp = r.timestamp.filter((_, i) => keep[i]);
+  r.meta.previousClose = 91.5;
+  assert.equal(parseBrentChart(c, FEB).prevClose, 91.5);
+});
+
+test("Brent: callers arriving together share one outside read", async () => {
+  const realFetch = globalThis.fetch;
+  let yahoo = 0;
+  const f = makeFetch();
+  globalThis.fetch = async (u, i) => {
+    if (!String(u).includes("yahoo")) return f.fn(u, i);
+    yahoo += 1;
+    await new Promise((r) => setTimeout(r, 30));
+    return new Response(JSON.stringify(CHART));
+  };
+  mod.__resetBrentForTests();
+  try {
+    await Promise.all(Array.from({ length: 10 }, () => mod.default(
+      { method: "GET", query: { macro: "1" }, headers: {} },
+      { setHeader() { return this; }, status() { return this; }, json() { return this; }, end() { return this; } })));
+    assert.equal(yahoo, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+    mod.__resetBrentForTests();
+  }
+});
+
+test("Brent: wrong contract, currency or price gives null, never a throw", () => {
+  const bad = (f) => { const c = clone(CHART); f(c.chart.result[0]); return parseBrentChart(c, FEB); };
+  assert.equal(bad((r) => { r.meta.symbol = "BZH27.NYM"; }), null);
+  assert.equal(bad((r) => { r.meta.currency = "INR"; }), null);
+  assert.equal(bad((r) => { r.meta.regularMarketPrice = 0; }), null);
+  assert.equal(bad((r) => { delete r.meta.regularMarketTime; }), null);
+  for (const x of [null, {}, { chart: { result: null } }, "x"]) assert.equal(parseBrentChart(x, FEB), null);
+  const noBars = bad((r) => { delete r.timestamp; r.indicators = { quote: [{}] }; });
+  assert.equal(noBars.last, 84.77);
+  assert.equal(noBars.changePct, -6);
+  assert.deepEqual(noBars.path, []);
+  assert.equal(noBars.pathPct, null);
+});
+
+test("Brent joins the reading only when traded around the snapshot time", () => {
+  const at = 1796718770000;
+  const snap = { macro: { ...normalizeMacro({ usdinr: USD }), at } };
+  assert.equal(buildMacroView(snap, oil(at + BRENT_QUIET_MS), at + BRENT_QUIET_MS).read.tone, "TAILWIND");
+  const evening = buildMacroView(snap, oil(at + 4 * 3600e3), at + 4 * 3600e3);
+  assert.equal(evening.read.crudeDir, null);
+  assert.equal("quiet" in evening.brent, false, "still live on its own clock");
+  assert.equal(buildMacroView(null, oil(at), at).brent.last, 85);
 });
