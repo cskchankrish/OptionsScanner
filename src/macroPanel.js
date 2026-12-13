@@ -184,7 +184,7 @@ export function seriesMovePct(series) {
  * The light answer of GET /api/nifty-oi?macro=1, built from the stored snapshot.
  * Brent trades nearly round the clock, so it is dated by its own last trade, not by the snapshot.
  * @param {object|null} snapshot the stored Nifty snapshot (rupee, Nifty path)
- * @param {object|null} brent    parseBrentChart's quote
+ * @param {object|null} brent    the stored quote (src/brentQuote.js)
  * @returns {{ brent, macro, read, series, sessionPct, since, asOf } | null} null when there is neither
  */
 export function buildMacroView(snapshot, brent = null, nowMs = NaN) {

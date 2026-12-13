@@ -17,7 +17,7 @@ process.env.UPSTASH_REDIS_REST_URL = FAKE_REDIS;
 process.env.UPSTASH_REDIS_REST_TOKEN = "fake-token";
 
 const { normalizeMacro, macroTickFields, macroRead, macroSeries, seriesMovePct, buildMacroView, macroFreshness, MACRO_QUIET_MS } = await import("../src/macroPanel.js");
-const { brentContract, brentUrl, parseBrentChart, BRENT_QUIET_MS } = await import("../src/brentQuote.js");
+const { quoteFromPush, ingestBrent, BRENT_KEY, BRENT_QUIET_MS } = await import("../src/brentQuote.js");
 const { convertUpstoxBundle, PUSH_SOURCE } = await import("../src/upstoxBundle.js");
 const mod = await import("../api/nifty-oi.js");
 
@@ -31,9 +31,16 @@ const CRUDE = { symbol: "CRUDEOIL FUT 18 DEC 26", expiry: "2026-12-18", instrume
 const USD = { symbol: "USDINR FUT 29 DEC 26", expiry: "2026-12-29", instrument_key: "NCD_FO|1255", last_price: 92.79, net_change: -0.2,
   oi: 944353, volume: 113651, last_trade_time: "1796718740168", ohlc: { open: 92.97, high: 92.97, low: 92.72, close: 92.79 } };
 
-// The real Yahoo answer read on Sunday 13-Dec-2026 for the Feb 2027 contract.
-const CHART = JSON.parse(fs.readFileSync(new URL("./fixtures/brent-chart-2026-12-11.json", import.meta.url), "utf8"));
-const FEB = { symbol: "BZG27.NYM", label: "Feb 2027" };
+// Real Upstox 15-minute Brent closes: `week` 4-11 Dec, `roll` 19-27 Nov 2026 (contract change on 26 Nov),
+// `sept` 24-29 Sep 2026 (contract change on 29 Sep).
+const BARS = JSON.parse(fs.readFileSync(new URL("./fixtures/brent-upstox-bars.json", import.meta.url), "utf8"));
+const IST = (s) => Date.parse(`${s}:00+05:30`);
+/** What the VM would push at that IST moment. */
+const pushAt = (bars, s) => {
+  const b = bars.filter(([t]) => t < IST(s));
+  return { v: 1, source: "upstox", last: b.at(-1)[1], tradedAt: IST(s), bars: b };
+};
+const quoteAt = (bars, s) => quoteFromPush(pushAt(bars, s), IST(s) + 5000);
 const oil = (tradedAt, changePct = -1) => ({ last: 85, changePct, tradedAt });
 
 test("normalizeMacro: previous close is last minus net change, never ohlc.close", () => {
@@ -282,18 +289,14 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
   mock.timers.enable({ apis: ["Date"], now: NOW });
   try {
     let nse = 0;
-    let yahoo = 0;
-    const chart = clone(CHART);
-    chart.chart.result[0].meta.symbol = brentContract(NOW).symbol;
-    chart.chart.result[0].meta.regularMarketTime = Math.floor(NOW / 1000) - 600;
-    let yahooUp = true;
+    let outside = 0;
     const wrap = (f) => async (url, init) => {
-      if (String(url).includes("yahoo")) { yahoo += 1; return yahooUp ? new Response(JSON.stringify(chart)) : new Response("no", { status: 429 }); }
       if (String(url).includes("nseindia")) nse += 1;
+      if (!String(url).startsWith(FAKE_REDIS)) outside += 1;
       return f.fn(url, init);
     };
-    mod.__resetBrentForTests();
-    globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": snap }));
+    const brent = { at: NOW - 30_000, quote: { last: 84.77, changePct: -6, tradedAt: NOW - 40_000, path: [], pathPct: null } };
+    globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": snap, [BRENT_KEY]: brent }));
     mod.__resetSessionStateForTests();
     let res = mkRes();
     await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
@@ -301,7 +304,7 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
     assert.equal(res.body.success, true);
     assert.equal(res.body.brent.last, 84.77);
     assert.equal("crude" in res.body.macro, false);
-    assert.equal(yahoo, 1);
+    assert.equal(outside, 0, "the dashboard asks nobody but its own store");
     assert.equal(res.body.read.tone, "TAILWIND");
     assert.equal(res.body.asOf, NOW - 20_000);
     assert.deepEqual(res.body.sessionPct, { usdinr: -0.12, nifty: 0.5 });
@@ -309,31 +312,22 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
     assert.equal("strikes" in res.body, false);
     assert.equal("intradayTimeline" in res.body, false);
 
-    globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": { snapshotAt: NOW, spotPrice: 26140 } }));
+    globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": { snapshotAt: NOW, spotPrice: 26140 }, [BRENT_KEY]: brent }));
     mod.__resetSessionStateForTests();
     res = mkRes();
     await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
     assert.equal(res.body.success, true, "Brent shows even when the snapshot has no rupee");
     assert.equal(res.body.read.text, "Brent falling");
-    assert.equal(yahoo, 1, "within a minute the same quote is reused");
 
-    // The source refuses: the last good quote stays, and it is not asked again within the minute.
-    yahooUp = false;
-    mock.timers.setTime(NOW + 61_000);
-    for (let i = 0; i < 2; i += 1) {
-      res = mkRes();
-      await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
-      assert.equal(res.body.brent.last, 84.77);
-    }
-    assert.equal(yahoo, 2);
-
-    // Nothing was ever read: no tile, no error.
-    mod.__resetBrentForTests();
+    // Nothing was ever pushed: no tile, no error.
+    globalThis.fetch = wrap(makeFetch({ "nifty:flow:latest": { snapshotAt: NOW, spotPrice: 26140 } }));
+    mod.__resetSessionStateForTests();
     res = mkRes();
     await mod.default({ method: "GET", query: { macro: "1" }, headers: { "user-agent": "Mozilla/5.0" } }, res);
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, { success: false, reason: "NO_MACRO_DATA" });
     assert.equal(nse, 0);
+    assert.equal(outside, 0);
   } finally {
     mock.timers.reset();
     globalThis.fetch = realFetch;
@@ -341,92 +335,105 @@ test("GET ?macro=1 answers from the stored snapshot without touching NSE", async
   }
 });
 
-test("Brent: the front contract rolls before it expires, across a year end", () => {
-  const sym = (d) => brentContract(Date.parse(d)).symbol;
-  assert.equal(sym("2026-12-14"), "BZG27.NYM");
-  assert.equal(sym("2026-12-28"), "BZG27.NYM");
-  assert.equal(sym("2026-12-29"), "BZH27.NYM"); // Feb 2027 stops trading on 30 Dec
-  assert.equal(sym("2027-01-04"), "BZH27.NYM");
-  assert.equal(sym("2027-10-29"), "BZF28.NYM");
-  assert.equal(brentContract(Date.parse("2026-12-14")).label, "Feb 2027");
-  assert.match(brentUrl("BZG27.NYM"), /\/BZG27\.NYM\?/);
+test("Brent: the day's change is measured from the previous London settlement", () => {
+  const near = (v, official) => assert.ok(Math.abs(v / official - 1) < 0.002, `${v} vs ${official}`);
+  near(quoteAt(BARS.week, "2026-12-09T10:00").prevClose, 90.75); // official closes of ICE Brent
+  near(quoteAt(BARS.week, "2026-12-10T10:00").prevClose, 89.70);
+  const fri = quoteAt(BARS.week, "2026-12-11T20:00");
+  near(fri.prevClose, 90.18);
+  assert.ok(fri.changePct < -5.5 && fri.changePct > -7, String(fri.changePct));
+  assert.ok(fri.low < 85 && fri.high > 89, `${fri.low} ${fri.high}`);
+  assert.equal(fri.newContract, false);
+  assert.ok(fri.path.length > 100 && fri.path.length < 300);
+  // The trading day turns at 18:00 New York (04:30 IST), not at midnight.
+  assert.equal(quoteAt(BARS.week, "2026-12-08T01:30").prevClose, 91.38); // still Monday: Friday's last price
+  near(quoteAt(BARS.week, "2026-12-08T05:00").prevClose, 89.89);
 });
 
-test("Brent: the real answer reads as Friday's settlement against Thursday's", () => {
-  const q = parseBrentChart(CHART, FEB);
-  assert.equal(q.last, 84.77);
-  assert.equal(q.prevClose, 90.18);
-  assert.equal(q.changePct, -6);
-  assert.equal(q.contract, "Feb 2027");
-  assert.equal(q.path.at(-1), 84.77);
-  assert.ok(q.path.length > 100 && q.path.length < 260);
-  assert.equal(q.pathPct, -5.52);
+test("Brent: after a weekend the last Friday price stands in when the settlement is missing", () => {
+  const q = quoteAt(BARS.week, "2026-12-07T10:00");
+  assert.equal(q.prevClose, 91.38); // Upstox's history stops at 23:45 IST on Friday
+  // Seen live by the VM on Saturday 00:45 IST, the settlement itself is used.
+  const withSat = [...BARS.week, [IST("2026-12-05T00:45"), 91.63]].sort((a, b) => a[0] - b[0]);
+  assert.equal(quoteAt(withSat, "2026-12-07T10:00").prevClose, 91.63);
 });
 
-test("Brent: a previous close from the wrong day is replaced by the settlement seen in the prices", () => {
-  // 05:00 IST: the new trading day is open in New York's evening, but the feed still quotes the day before.
-  const c = clone(CHART);
-  const r = c.chart.result[0];
-  const cut = r.timestamp.findIndex((t) => t >= Date.parse("2026-12-10T23:30:00Z") / 1000);
-  r.meta.regularMarketTime = r.timestamp[cut];
-  r.meta.regularMarketPrice = 89.5;
-  r.meta.previousClose = 89.7; // Wednesday's
-  const q = parseBrentChart(c, FEB);
-  assert.ok(Math.abs(q.prevClose - 90.18) < 0.2, String(q.prevClose)); // Thursday's settlement
-  assert.ok(q.changePct < -0.5);
-  // Before the New York evening open it is still Thursday: measured from Wednesday.
-  r.meta.regularMarketTime = Date.parse("2026-12-10T21:00:00Z") / 1000;
-  assert.equal(parseBrentChart(c, FEB).prevClose, 89.7);
+test("Brent: a holiday with only overnight trade is passed over", () => {
+  const bars = BARS.week.filter(([t]) => t < IST("2026-12-10T10:00") || t >= IST("2026-12-11T04:30"));
+  const q = quoteAt(bars, "2026-12-11T10:00");
+  assert.ok(Math.abs(q.prevClose - 89.84) < 0.01, String(q.prevClose)); // Wednesday's settlement
 });
 
-test("Brent: after a holiday or half day the feed's previous close is kept", () => {
-  const c = clone(CHART);
-  const r = c.chart.result[0];
-  // Drop Thursday 10-Dec from 18:00 London on: an early close, well away from the settlement.
-  const from = Date.parse("2026-12-10T18:00:00Z") / 1000;
-  const to = Date.parse("2026-12-10T23:00:00Z") / 1000;
-  const keep = r.timestamp.map((t) => t < from || t >= to);
-  const q0 = r.indicators.quote[0];
-  q0.close = q0.close.filter((_, i) => keep[i]);
-  r.timestamp = r.timestamp.filter((_, i) => keep[i]);
-  r.meta.previousClose = 91.5;
-  assert.equal(parseBrentChart(c, FEB).prevClose, 91.5);
+test("Brent: a change of contract is named, never shown as a price move", () => {
+  const before = quoteAt(BARS.roll, "2026-11-26T03:00");
+  assert.equal(before.newContract, false);
+  const day = quoteAt(BARS.roll, "2026-11-26T20:00"); // about 4% below the old contract
+  assert.equal(day.newContract, true);
+  assert.equal(day.changePct, null);
+  assert.ok(Math.abs(day.pathPct) < 2, "the line starts at the new contract");
+  const next = quoteAt(BARS.roll, "2026-11-27T10:00");
+  assert.equal(next.newContract, false);
+  assert.ok(Math.abs(next.changePct) < 2);
+  // September: an ordinary +2.3% Sunday-night gap, then the change itself on Tuesday's SECOND bar (-7.2%).
+  const gapDay = quoteAt(BARS.sept, "2026-09-28T10:00");
+  assert.equal(gapDay.newContract, false);
+  assert.ok(gapDay.changePct > 0);
+  const sept = quoteAt(BARS.sept, "2026-09-29T10:00");
+  assert.equal(sept.newContract, true);
+  assert.equal(sept.changePct, null);
+  // The same jump early in a month is a real move and is kept.
+  const gap = BARS.week.map(([t, v]) => [t, t >= IST("2026-12-09T04:30") ? v * 0.96 : v]);
+  assert.ok(quoteAt(gap, "2026-12-09T10:00").changePct < -3);
 });
 
-test("Brent: callers arriving together share one outside read", async () => {
-  const realFetch = globalThis.fetch;
-  let yahoo = 0;
-  const f = makeFetch();
-  globalThis.fetch = async (u, i) => {
-    if (!String(u).includes("yahoo")) return f.fn(u, i);
-    yahoo += 1;
-    await new Promise((r) => setTimeout(r, 30));
-    return new Response(JSON.stringify(CHART));
-  };
-  mod.__resetBrentForTests();
-  try {
-    await Promise.all(Array.from({ length: 10 }, () => mod.default(
-      { method: "GET", query: { macro: "1" }, headers: {} },
-      { setHeader() { return this; }, status() { return this; }, json() { return this; }, end() { return this; } })));
-    assert.equal(yahoo, 1);
-  } finally {
-    globalThis.fetch = realFetch;
-    mod.__resetBrentForTests();
+test("Brent: unusable pushes are refused, never thrown on", () => {
+  const good = pushAt(BARS.week, "2026-12-11T20:00");
+  const now = IST("2026-12-11T20:00");
+  assert.ok(quoteFromPush(good, now));
+  for (const bad of [null, {}, "x", { ...good, v: 2 }, { ...good, last: 8400 }, { ...good, last: "84" }, { ...good, bars: null },
+    { ...good, tradedAt: now + 10 * 60000 }, { ...good, tradedAt: now - 11 * 86400000 }, { ...good, bars: Array(1300).fill([now, 84]) }]) {
+    assert.equal(quoteFromPush(bad, now), null);
   }
+  const few = quoteFromPush({ ...good, bars: [null, [1], ["x", 5], [now - 60000, 0]] }, now);
+  assert.equal(few.last, good.last);
+  assert.equal(few.changePct, null);
+  assert.deepEqual(few.path, []);
 });
 
-test("Brent: wrong contract, currency or price gives null, never a throw", () => {
-  const bad = (f) => { const c = clone(CHART); f(c.chart.result[0]); return parseBrentChart(c, FEB); };
-  assert.equal(bad((r) => { r.meta.symbol = "BZH27.NYM"; }), null);
-  assert.equal(bad((r) => { r.meta.currency = "INR"; }), null);
-  assert.equal(bad((r) => { r.meta.regularMarketPrice = 0; }), null);
-  assert.equal(bad((r) => { delete r.meta.regularMarketTime; }), null);
-  for (const x of [null, {}, { chart: { result: null } }, "x"]) assert.equal(parseBrentChart(x, FEB), null);
-  const noBars = bad((r) => { delete r.timestamp; r.indicators = { quote: [{}] }; });
-  assert.equal(noBars.last, 84.77);
-  assert.equal(noBars.changePct, -6);
-  assert.deepEqual(noBars.path, []);
-  assert.equal(noBars.pathPct, null);
+test("POST /api/poll takes the VM's Brent at any hour, stores it, and starts no refresh", async () => {
+  const { createPollHandler } = await import("../api/poll.js");
+  const before = process.env.TV_WEBHOOK_SECRET;
+  process.env.TV_WEBHOOK_SECRET = "test-secret";
+  try {
+    const store = {};
+    let refreshes = 0;
+    let now = IST("2026-12-11T22:00"); // long after the Indian close
+    const h = createPollHandler({
+      now: () => now,
+      refresh: async () => { refreshes += 1; return { ok: false }; },
+      ingestBrent: (raw, o) => ingestBrent(raw, { ...o, get: async (k) => store[k] || null, set: async (k, v) => { store[k] = v; return true; } }),
+    });
+    const call = async (body, headers = { "x-webhook-secret": "test-secret", "x-poll-source": "vm-brent" }, query = {}) => {
+      const r = { setHeader() {}, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
+      await h({ method: "POST", headers, query, body }, r);
+      return r;
+    };
+    const first = await call({ brent: pushAt(BARS.week, "2026-12-11T22:00") });
+    assert.equal(first.code, 200, JSON.stringify(first.body));
+    assert.equal(first.body.status, "BRENT_STORED");
+    assert.equal(store[BRENT_KEY].quote.source, "upstox");
+    const kept = store[BRENT_KEY];
+    assert.equal((await call({ brent: pushAt(BARS.week, "2026-12-11T21:00") })).body.status, "BRENT_NOT_NEWER");
+    assert.equal(store[BRENT_KEY], kept);
+    now = IST("2026-12-11T11:00"); // in the live session a bad Brent push must not turn into a normal poll
+    assert.equal((await call({ brent: null })).code, 422);
+    assert.equal((await call({ brent: {} })).code, 422);
+    assert.equal((await call({ brent: {} }, {})).code, 401);
+    assert.equal((await call({ brent: {} }, {}, { key: "test-secret" })).code, 401, "header secret only");
+    assert.equal(refreshes, 0);
+  } finally {
+    if (before === undefined) delete process.env.TV_WEBHOOK_SECRET; else process.env.TV_WEBHOOK_SECRET = before;
+  }
 });
 
 test("Brent joins the reading only when traded around the snapshot time", () => {

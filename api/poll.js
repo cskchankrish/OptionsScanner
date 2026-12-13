@@ -50,6 +50,7 @@ import { scStoreFromCommand, buildPlanEvents, recordEvent as scRecordEvent } fro
 import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 import { ingestOfficialEod } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
+import { ingestBrent } from "../src/brentQuote.js";
 
 /** Official end-of-day records are kept ~400 days (small: one key per session). */
 const OFFICIAL_TTL_SEC = 400 * 86400;
@@ -190,6 +191,8 @@ function defaultDeps() {
     recordScorecardEvent: scRecordEvent,
     convertBundle: convertUpstoxBundle,
     ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
+    // Brent for the header tile, pushed by the VM (nifty-algo live/brent_feed.py). Display only.
+    ingestBrent: (raw, { nowMs }) => ingestBrent(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
     // Official end-of-day futures data (NSE bhavcopy) pushed by the VM after ~18:00 IST.
     ingestOfficial: (raw, { nowMs }) => {
       const store = scStoreFromCommand(redisRestCommand);
@@ -289,6 +292,21 @@ export function createPollHandler(overrides = {}) {
       }
       const code = out.ok ? 200 : out.status === "OFFICIAL_REJECTED" ? 422 : 502;
       return res.status(code).json({ ...out, source: authSource });
+    }
+
+    // VM Brent push (live/brent_feed.py): one display number, round the clock. It never refreshes,
+    // alerts or decides anything — header secret only, like the pushes above.
+    if (secretAuth.ok && parsedBody && "brent" in parsedBody) {
+      if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
+        return res.status(401).json({ ok: false, error: "a Brent push must send the secret in the x-webhook-secret header" });
+      }
+      let out;
+      try {
+        out = await deps.ingestBrent(parsedBody.brent, { nowMs: deps.now() });
+      } catch (e) {
+        out = { ok: false, status: "BRENT_FAILED", error: String(e?.message || e).slice(0, 300) };
+      }
+      return res.status(out.ok ? 200 : out.status === "BRENT_REJECTED" ? 422 : 502).json({ ...out, source: authSource });
     }
 
     // The gate for every poller: a closed weekend day (any Saturday/Sunday not in the Muhurat date

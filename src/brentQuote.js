@@ -1,49 +1,30 @@
 /**
- * Brent crude in US dollars for the dashboard header (13-Dec-2026, owner request; it replaced the
- * MCX crude tile, which is in rupees and follows US WTI rather than Brent).
+ * Brent crude in US dollars for the dashboard header (13-Dec-2026, owner request).
  *
- * Source: Yahoo's chart of one NYMEX Brent contract (e.g. BZG27.NYM), about 10 minutes delayed. Its
- * daily closes equal ICE Brent's front month. The generic symbol BZ=F is NOT used: it changes
- * contract without notice and glues their prices together, about $2 apart in Dec 2026.
+ * The VM reads Brent from Upstox (nifty-algo live/brent_feed.py) and pushes it to POST /api/poll as
+ * { brent: { v: 1, source, last, tradedAt, bars: [[ms, close], ...] } }. This module checks that and
+ * turns it into the tile's quote. The dashboard itself never fetches a price from outside.
+ *
+ * Bars are 15-minute closes stamped at their start. Upstox follows the front-month contract and
+ * moves to the next month a few business days before month end, which shows as a jump of 2 to 7%.
  *
  * DISPLAY ONLY. Pure: no I/O, no clock reads.
  */
-const MONTHS = "FGHJKMNQUVXZ";
 const DAY = 86400000;
 const BOUNDS = { min: 10, max: 400 };
 const MAX_DAY_PCT = 30;
-/** Yahoo's previous close is used only when it agrees (percent) with the settlement seen in the path. */
-const PREV_AGREE_PCT = 0.4;
-/** A trade older than this means the market is shut (daily break, weekend). Allows for the delay. */
-export const BRENT_QUIET_MS = 45 * 60 * 1000;
+const MAX_BARS = 1200;
+/** In a month's last weekdays, a jump this large (percent) between two bars is a change of contract. */
+const ROLL_WEEKDAYS = 4;
+const ROLL_STEP_PCT = 1.5;
+/** A trade older than this means the market is shut (daily break, weekend) or the push has stopped. */
+export const BRENT_QUIET_MS = 30 * 60 * 1000;
+export const BRENT_KEY = "macro:brent";
+export const BRENT_TTL_SEC = 8 * 86400;
 
 const ok = (v) => typeof v === "number" && Number.isFinite(v) && v >= BOUNDS.min && v <= BOUNDS.max;
 const r2 = (v) => (Number.isFinite(v) ? Number(v.toFixed(2)) : null);
 const pct = (a, b) => ((a - b) / b) * 100;
-
-/**
- * The front contract. Month M stops trading on the last business day of the second month before it
- * (a day earlier at New Year), so from the third-last weekday of a month the next one is shown.
- * @returns {{ symbol: string, label: string }} e.g. { symbol: "BZG27.NYM", label: "Feb 2027" }
- */
-export function brentContract(nowMs) {
-  const d = new Date(nowMs);
-  const y = d.getUTCFullYear();
-  const m = d.getUTCMonth();
-  let weekdaysLeft = 0; // from today to the month's end, today included
-  for (let t = Date.UTC(y, m, d.getUTCDate()); new Date(t).getUTCMonth() === m; t += DAY) {
-    const w = new Date(t).getUTCDay();
-    if (w !== 0 && w !== 6) weekdaysLeft += 1;
-  }
-  const c = new Date(Date.UTC(y, m + (weekdaysLeft <= 3 ? 3 : 2), 1));
-  return {
-    symbol: `BZ${MONTHS[c.getUTCMonth()]}${String(c.getUTCFullYear()).slice(2)}.NYM`,
-    label: c.toLocaleDateString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" }),
-  };
-}
-
-export const brentUrl = (symbol) =>
-  `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=15m&range=5d`;
 
 const fmt = (timeZone) => new Intl.DateTimeFormat("en-GB", {
   timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -59,61 +40,105 @@ function tradeDay(ms) {
 }
 
 /**
- * Price at the 19:30 London settlement of the latest trading day before `day`, or null when that
- * day has no trade in its last half hour (US holiday, half day): Yahoo's own figure is kept then.
+ * Previous close: the price at the 19:30 London settlement of the latest earlier trading day.
+ * A day without that bar counts by its last price if it traded into the London evening (Upstox's
+ * history stops at 18:15 London on Fridays; half days); a holiday's few overnight bars are passed over.
  */
 function settlementBefore(bars, day) {
-  let prior = null;
+  let seen = null;
+  let fallback = null;
   for (let i = bars.length - 1; i >= 0; i -= 1) {
     const [ms, price] = bars[i];
     const d = tradeDay(ms);
     if (d >= day) continue;
-    if (prior === null) prior = d;
-    if (d !== prior) return null;
+    const evening = parts(NY, ms).hour >= 18; // the opening hours of trading day d
     const p = parts(LON, ms);
-    const min = p.hour * 60 + p.minute; // bars are stamped at their start: 19:15 closes at 19:30
-    if (min >= 19 * 60 && min <= 19 * 60 + 15) return price;
+    const min = evening ? -1 : p.hour * 60 + p.minute;
+    if (d !== seen) {
+      if (fallback !== null) return fallback;
+      seen = d;
+      if (min >= 17 * 60) fallback = price;
+    }
+    if (min >= 19 * 60 && min <= 19 * 60 + 15) return price; // 19:15 closes at 19:30
   }
-  return null;
+  return fallback;
+}
+
+/** Weekdays from this UTC date to the end of its month, itself included. */
+function weekdaysLeft(ms) {
+  const d = new Date(ms);
+  const m = d.getUTCMonth();
+  let n = 0;
+  for (let t = Date.UTC(d.getUTCFullYear(), m, d.getUTCDate()); new Date(t).getUTCMonth() === m; t += DAY) {
+    const w = new Date(t).getUTCDay();
+    if (w !== 0 && w !== 6) n += 1;
+  }
+  return n;
 }
 
 /**
- * Yahoo chart answer → the tile's quote, or null when it is not a usable Brent price.
- * @returns {{ symbol, contract, last, prevClose, change, changePct, high, low, tradedAt, path, pathFrom, pathPct } | null}
+ * Only the bars of the contract quoted now: the path never runs across a change of contract.
+ * Upstox changes it in the first minutes of a trading day (18:00-20:00 New York), so only a jump
+ * there counts. Sunday evening is left out: a 2% gap after a weekend is ordinary news.
  */
-export function parseBrentChart(json, contract) {
+function sameContract(bars) {
+  for (let i = bars.length - 1; i > 0; i -= 1) {
+    if (Math.abs(pct(bars[i][1], bars[i - 1][1])) < ROLL_STEP_PCT) continue;
+    const day = tradeDay(bars[i][0]);
+    const hour = parts(NY, bars[i][0]).hour;
+    if (hour < 18 || hour >= 20 || new Date(day).getUTCDay() === 1 || weekdaysLeft(day) > ROLL_WEEKDAYS) continue;
+    return { bars: bars.slice(i), rolledOn: day };
+  }
+  return { bars, rolledOn: null };
+}
+
+/**
+ * The VM's push → the tile's quote, or null when it is not usable. Never throws.
+ * @returns {{ source, last, prevClose, change, changePct, high, low, tradedAt, newContract, path, pathFrom, pathPct } | null}
+ */
+export function quoteFromPush(raw, nowMs) {
   try {
-    const r = json?.chart?.result?.[0];
-    const m = r?.meta;
-    if (!m || m.currency !== "USD" || (contract?.symbol && m.symbol !== contract.symbol)) return null;
-    const last = m.regularMarketPrice;
-    const tradedAt = Number(m.regularMarketTime) * 1000;
-    if (!ok(last) || !(tradedAt > 1e12)) return null;
-    const closes = r.indicators?.quote?.[0]?.close || [];
-    const bars = (r.timestamp || []).map((t, i) => [t * 1000, closes[i]])
-      .filter(([t, v]) => t > 1e12 && t <= tradedAt && ok(v));
-    const seen = settlementBefore(bars, tradeDay(tradedAt));
-    const given = ok(m.previousClose) ? m.previousClose : null;
-    let prev = given;
-    if (seen !== null && (given === null || Math.abs(pct(given, seen)) > PREV_AGREE_PCT)) prev = seen;
+    if (!raw || raw.v !== 1 || !Array.isArray(raw.bars) || raw.bars.length > MAX_BARS) return null;
+    const { last, tradedAt } = raw;
+    if (!ok(last) || !Number.isFinite(tradedAt) || tradedAt > nowMs + 120000 || tradedAt < nowMs - 10 * DAY) return null;
+    const byTime = new Map(raw.bars.filter((b) => Array.isArray(b) && Number.isFinite(b[0]) && b[0] <= tradedAt && ok(b[1])));
+    const all = [...byTime].sort((a, b) => a[0] - b[0]);
+    const day = tradeDay(tradedAt);
+    const { bars, rolledOn } = sameContract(all);
+    const newContract = rolledOn !== null && rolledOn === day;
+    let prev = newContract ? null : settlementBefore(bars, day);
     if (prev !== null && Math.abs(pct(last, prev)) > MAX_DAY_PCT) prev = null;
-    const path = bars.filter((_, i) => i % 2 === 0).map(([, v]) => r2(v));
-    path.push(r2(last));
+    const today = bars.filter(([t]) => tradeDay(t) === day).map(([, v]) => v).concat(last);
+    const from = bars.filter(([t]) => t >= tradedAt - 6 * DAY);
+    const path = from.filter((_, i) => i % 2 === 0).map(([, v]) => r2(v)).concat(r2(last));
+    const drawn = path.length > 2;
     return {
-      symbol: String(m.symbol).slice(0, 20),
-      contract: contract?.label || null,
+      source: String(raw.source || "").slice(0, 20),
       last: r2(last),
-      prevClose: r2(prev ?? NaN),
+      prevClose: prev === null ? null : r2(prev),
       change: prev === null ? null : r2(last - prev),
       changePct: prev === null ? null : r2(pct(last, prev)),
-      high: ok(m.regularMarketDayHigh) ? r2(m.regularMarketDayHigh) : null,
-      low: ok(m.regularMarketDayLow) ? r2(m.regularMarketDayLow) : null,
+      high: r2(Math.max(...today)),
+      low: r2(Math.min(...today)),
       tradedAt,
-      path: path.length > 2 ? path : [],
-      pathFrom: path.length > 2 ? bars[0][0] : null,
-      pathPct: path.length > 2 ? r2(pct(last, bars[0][1])) : null,
+      newContract,
+      path: drawn ? path : [],
+      pathFrom: drawn ? from[0][0] : null,
+      pathPct: drawn ? r2(pct(last, from[0][1])) : null,
     };
   } catch (e) {
     return null;
   }
+}
+
+/** Stores the VM's push. An older trade never replaces a newer one. */
+export async function ingestBrent(raw, { nowMs, get, set }) {
+  const quote = quoteFromPush(raw, nowMs);
+  if (!quote) return { ok: false, status: "BRENT_REJECTED", error: "not a usable Brent push" };
+  const stored = await get(BRENT_KEY);
+  if (Number(stored?.quote?.tradedAt) > quote.tradedAt) return { ok: true, status: "BRENT_NOT_NEWER" };
+  if (!(await set(BRENT_KEY, { at: nowMs, quote }, BRENT_TTL_SEC))) {
+    return { ok: false, status: "BRENT_FAILED", error: "Redis SET failed" };
+  }
+  return { ok: true, status: "BRENT_STORED", last: quote.last };
 }

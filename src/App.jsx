@@ -258,10 +258,10 @@ function BrentBox({ q, t }) {
   const arrow = !Number.isFinite(q.changePct) || q.changePct === 0 ? "•" : q.changePct > 0 ? "▲" : "▼";
   const path = (q.path || []).map((v, i) => [i, v]); // by position, so a weekend does not stretch the line
   const from = q.pathFrom > 0 ? istDayMonth(q.pathFrom) : null;
-  const tip = [`Brent crude future${q.contract ? `, ${q.contract}` : ""}, US dollars a barrel`,
+  const tip = ["Brent crude, front-month future, US dollars a barrel",
     Number.isFinite(q.prevClose) ? `previous close $${q.prevClose.toFixed(2)}` : null,
     Number.isFinite(q.low) && Number.isFinite(q.high) ? `day $${q.low.toFixed(2)} to $${q.high.toFixed(2)}` : null,
-    `last trade ${istDayMonth(q.tradedAt)} ${istClock(q.tradedAt)} IST (about 10 min delayed)`,
+    `last trade ${istDayMonth(q.tradedAt)} ${istClock(q.tradedAt)} IST`,
     from ? `the line runs from ${from}` : null].filter(Boolean).join(" · ");
   return (
     <div title={tip} style={{ background:t.statBg, border:`1px solid ${t.border}`, borderRadius:8,
@@ -272,8 +272,8 @@ function BrentBox({ q, t }) {
         </div>
         <div style={{ fontSize:18, fontWeight:900, color:t.text, fontFamily:"monospace", lineHeight:1.15 }}>{q.last.toFixed(2)}</div>
         <div style={{ fontSize:10, fontWeight:800, color:MACRO_NEUTRAL, fontFamily:"monospace", whiteSpace:"nowrap" }}>
-          {arrow} {fmtPct(q.changePct)}
-          {Number.isFinite(q.pathPct) && from ? <span style={{ color:t.textMuted, fontWeight:600, fontFamily:"inherit" }}> · {fmtPct(q.pathPct)} since {from}</span> : null}
+          {q.newContract ? "new contract month" : <>{arrow} {fmtPct(q.changePct)}</>}
+          {!q.newContract && Number.isFinite(q.pathPct) && from ? <span style={{ color:t.textMuted, fontWeight:600, fontFamily:"inherit" }}> · {fmtPct(q.pathPct)} since {from}</span> : null}
         </div>
       </div>
       <Sparkline points={path} color={MACRO_NEUTRAL} />
