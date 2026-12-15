@@ -48,7 +48,7 @@ import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } fro
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
 import { BRENT_KEY } from "../src/brentQuote.js";
-import { stepPositioning, positioningKey } from "../src/optionPositioning.js";
+import { stepPositioning, positioningKey, positioningLastKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
 
 let cache = {
@@ -3319,6 +3319,31 @@ export async function refreshLiveSnapshot(opts = {}) {
  * src/dayTypeModel.js). DISPLAY ONLY: called after every decision, read back by nothing, never
  * throws. Needs a VM push (lot size, VIX). One GET + one SET a minute on its own key.
  */
+const KEEP_DAY_FROM_MIN = 870; // 14:30
+const KEEP_POS_FROM_MIN = 900; // 15:00
+const clockStr = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+/**
+ * good: a reading to save (the current one is returned unchanged). With no good reading and
+ * mayRecall, the day's last saved reading is returned with frozen: true and the current message as
+ * frozenReason, or `current` when there is none. Errors only lose the fallback, never the current one.
+ */
+async function keepOrRecall(command, key, current, good, mayRecall) {
+  try {
+    if (good) {
+      await command(["SET", key, JSON.stringify(good), "EX", 172800]);
+      return current;
+    }
+    if (!mayRecall) return current;
+    const raw = await command(["GET", key]);
+    const last = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (last && typeof last === "object" && last.status === "OK") {
+      return { ...last, frozen: true, frozenReason: current?.message || null };
+    }
+  } catch (e) { /* display only */ }
+  return current;
+}
+
 export async function buildPositioning({ nseBundle, rows, spot, expiry, date, minutes, nowMs, command, budgetMs = 2000 }) {
   const out = {};
   try {
@@ -3338,7 +3363,17 @@ export async function buildPositioning({ nseBundle, rows, spot, expiry, date, mi
       }
       const step = stepPositioning({ doc, date, minutes, rows, spot, lotSize: nseBundle?.lotSize, expiry, nowMs });
       if (step.doc) await command(["SET", key, JSON.stringify(step.doc), "EX", 259200]);
-      return step.view;
+      // Keep the day's last good readings, so the panel still shows them after 14:45 (day type stops
+      // there) and after the close (the expiring chain can stop giving usable figures). To keep Upstash
+      // traffic near zero, a reading is saved only in the last stretch before it matters (day type from
+      // 14:30, ~0.3 KB; puts against calls from 15:00, ~11 KB) and read back only on a minute without a
+      // good reading after that. Never decides anything.
+      out.dayType = await keepOrRecall(command, positioningLastKey(date, "day"), out.dayType,
+        out.dayType?.status === "OK" && minutes >= KEEP_DAY_FROM_MIN ? { ...out.dayType, at: clockStr(minutes) } : null,
+        out.dayType?.status !== "OK" && minutes > KEEP_DAY_FROM_MIN);
+      return keepOrRecall(command, positioningLastKey(date, "pos"), step.view,
+        step.view?.status === "OK" && minutes >= KEEP_POS_FROM_MIN ? step.view : null,
+        step.view?.status !== "OK" && minutes > KEEP_POS_FROM_MIN);
     })();
     work.catch(() => {});
     const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("timeout")), budgetMs); });

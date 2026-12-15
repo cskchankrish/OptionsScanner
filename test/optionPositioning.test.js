@@ -155,3 +155,59 @@ test("API: a failed or slow Redis read never overwrites the opening snapshot and
   assert.ok(Date.now() - t0 < 1500);
   assert.equal((await buildPositioning({ ...args(null) })).positioning, undefined);
 });
+
+// ── after 14:45 and after the close: the day's last good readings stay visible (15-Dec-2026) ──
+const fakeRedis = () => {
+  const store = new Map();
+  const calls = [];
+  const command = async (c) => {
+    calls.push(c.slice(0, 2));
+    if (c[0] === "GET") return store.get(c[1]) ?? null;
+    if (c[0] === "SET") { store.set(c[1], c[2]); return "OK"; }
+    return null;
+  };
+  return { store, calls, command };
+};
+
+test("API: before 14:30 nothing extra is read or written", async () => {
+  const r = fakeRedis();
+  await buildPositioning(args(r.command));
+  assert.deepEqual(r.calls.map((c) => c[1]), ["nifty:pos:2026-12-14:15-Dec-2026", "nifty:pos:2026-12-14:15-Dec-2026"]);
+});
+
+test("API: day type is saved from 14:30 and shown frozen after 14:45", async () => {
+  const r = fakeRedis();
+  const at1445 = await buildPositioning({ ...args(r.command), minutes: 885 });
+  assert.equal(at1445.dayType.status, "OK");
+  assert.equal(at1445.dayType.frozen, undefined);
+  assert.ok(r.store.has("nifty:poslast:2026-12-14:day"));
+  const later = await buildPositioning({ ...args(r.command), minutes: 920 });
+  assert.equal(later.dayType.status, "OK");
+  assert.equal(later.dayType.frozen, true);
+  assert.equal(later.dayType.at, "14:45");
+  assert.match(later.dayType.frozenReason, /14:45/);
+  assert.deepEqual(later.dayType.band80, at1445.dayType.band80);
+});
+
+test("API: puts against calls is saved from 15:00 and its last good reading replaces a WAIT", async () => {
+  const r = fakeRedis();
+  const good = await buildPositioning({ ...args(r.command), minutes: 925 });
+  assert.equal(good.positioning.status, "OK");
+  assert.ok(r.store.has("nifty:poslast:2026-12-14:pos"));
+  const after = await buildPositioning({ ...args(r.command), minutes: 935, rows: [] });
+  assert.equal(after.positioning.status, "OK");
+  assert.equal(after.positioning.frozen, true);
+  assert.equal(after.positioning.at, good.positioning.at);
+  assert.equal(after.positioning.frozenReason, "Waiting for the option chain.");
+});
+
+test("API: with nothing saved, or a failed read, the waiting message stays as before", async () => {
+  const r = fakeRedis();
+  const out = await buildPositioning({ ...args(r.command), minutes: 935, rows: [] });
+  assert.equal(out.positioning.status, "WAIT");
+  assert.equal(out.dayType.status, "LATE");
+  let n = 0;
+  const flaky = async (c) => { n += 1; if (n > 1) throw new Error("down"); return null; };
+  const out2 = await buildPositioning({ ...args(flaky), minutes: 935, rows: [] });
+  assert.equal(out2.dayType.status, "LATE");
+});

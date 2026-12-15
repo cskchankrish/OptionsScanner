@@ -39,7 +39,7 @@ function DayType({ d, ...p }) {
   if (!d || d.status !== "OK") return <Card title="Trend or range?" {...p}><Sub {...p}>{d?.message || "Starts with the next live update."}</Sub></Card>;
   const dir = d.dir === "UP" ? "up" : "down";
   return (
-    <Card title="Trend or range?" {...p}>
+    <Card title={d.frozen ? `Trend or range? Last reading, ${d.at}` : "Trend or range?"} {...p}>
       <Big {...p}>{TYPE_TEXT[d.type]}</Big>
       {d.trendPct !== null ? (
         <>
@@ -50,29 +50,33 @@ function DayType({ d, ...p }) {
           <Sub {...p}>{d.trendPct}% chance the whole day ends as a trend day. The mark is a normal day, {d.basePct}%. Later in the day this mostly sums up what has already happened.</Sub>
         </>
       ) : <Sub {...p}>Trend odds start at 10:15. Before that they were no better than a guess.</Sub>}
-      <Sub {...p}>Nifty is {sgn(d.movedPts)} pts from the open{d.strong ? `, a strong move. From here it went further ${dir} by the close about ${d.continuePct}% of the time, close to a coin flip` : ""}.</Sub>
+      <Sub {...p}>Nifty {d.frozen ? "was" : "is"} {sgn(d.movedPts)} pts from the open{d.frozen ? ` at ${d.at}` : ""}{d.strong ? `, a strong move. From there it went further ${dir} by the close about ${d.continuePct}% of the time, close to a coin flip` : ""}.</Sub>
+      {d.frozen ? <Sub {...p}>The model stops at 14:45, so this is its last reading of the day.</Sub> : null}
     </Card>
   );
 }
 
-function Range({ d, ...p }) {
+function Range({ d, now, ...p }) {
   if (!d || d.status !== "OK") return <Card title="Likely range from now to the close" {...p}><Sub {...p}>{d?.message || "Starts with the next live update."}</Sub></Card>;
-  const lo = Math.min(d.low, d.band80[0]);
-  const hi = Math.max(d.high, d.band80[1]);
+  const later = d.frozen && Number(now) > 0 ? Number(now) : null; // Nifty after the last reading
+  const lo = Math.min(d.low, d.band80[0], later ?? Infinity);
+  const hi = Math.max(d.high, d.band80[1], later ?? -Infinity);
   const x = (v) => `${((v - lo) / (hi - lo)) * 100}%`;
   const w = (a, b) => `${((b - a) / (hi - lo)) * 100}%`;
   const blue = p.isDark ? CALLS.dark : CALLS.light;
   return (
-    <Card title="Likely range from now to the close" {...p}>
+    <Card title={d.frozen ? `Likely range from ${d.at} to the close` : "Likely range from now to the close"} {...p}>
       <Big {...p}>{n0(d.band80[0])} – {n0(d.band80[1])}</Big>
       <div role="img" aria-label={`80% range ${d.band80[0]} to ${d.band80[1]}, 50% range ${d.band50[0]} to ${d.band50[1]}, day so far ${d.low} to ${d.high}, now ${d.price}`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
         <div title={`80%: ${n0(d.band80[0])} – ${n0(d.band80[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(d.band80[0]), width: w(...d.band80), background: `${blue}44`, borderRadius: 4 }} />
         <div title={`50%: ${n0(d.band50[0])} – ${n0(d.band50[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(d.band50[0]), width: w(...d.band50), background: blue, borderRadius: 4 }} />
-        <div title={`Now ${n0(d.price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(d.price), width: 2, background: p.t.text }} />
+        <div title={`${d.frozen ? d.at : "Now"} ${n0(d.price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(d.price), width: 2, background: p.t.text }} />
+        {later ? <div title={`Latest ${n0(later)}`} style={{ position: "absolute", top: -1, height: 18, left: x(later), width: 2, background: blue }} /> : null}
         <div title={`Day so far: ${n0(d.low)} – ${n0(d.high)}`} style={{ position: "absolute", top: 21, height: 3, left: x(d.low), width: w(d.low, d.high), background: p.t.textMuted, borderRadius: 2 }} />
       </div>
       <Sub {...p}>Price stayed inside a band like this 8 days in 10, a little less often on expiry days. Half the days it stayed inside {n0(d.band50[0])} – {n0(d.band50[1])}.</Sub>
-      <Sub {...p}>Day so far (thin line): {n0(d.low)} – {n0(d.high)}, {n0(d.rangePts)} pts. India VIX {d.vix}.</Sub>
+      <Sub {...p}>Day {d.frozen ? `up to ${d.at}` : "so far"} (thin line): {n0(d.low)} – {n0(d.high)}, {n0(d.rangePts)} pts. India VIX {d.vix}.</Sub>
+      {later ? <Sub {...p}>Latest Nifty {n0(later)} (blue mark): {later >= d.band80[0] && later <= d.band80[1] ? "inside" : "outside"} this band. The model stops at 14:45, so this range is its last reading.</Sub> : d.frozen ? <Sub {...p}>The model stops at 14:45, so this range is its last reading.</Sub> : null}
     </Card>
   );
 }
@@ -239,7 +243,7 @@ function Help({ t }) {
   );
 }
 
-export function PositioningPanel({ positioning, dayType, t, isDark, isMobile }) {
+export function PositioningPanel({ positioning, dayType, spot, t, isDark, isMobile }) {
   const [win, setWin] = useState("open");
   const [tab, setTab] = useState("strikes");
   if (!positioning && !dayType) return null;
@@ -261,10 +265,10 @@ export function PositioningPanel({ positioning, dayType, t, isDark, isMobile }) 
     <div data-testid="positioning-panel" style={{ marginBottom: 10, paddingTop: 8, borderTop: `1px dashed ${t.border}` }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
         <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 800, color: t.text }}>Positioning and day range</span>
-        <span style={{ fontSize: isMobile ? 11 : 11.5, color: t.textSub }}>{old ? <strong style={{ color: t.text }}>Last session, {new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}. </strong> : null}{ok ? `${positioning.expiry} expiry, at ${positioning.at}${behind ? ` (${behind} min old)` : ""}. ` : ""}For information, not a signal</span>
+        <span style={{ fontSize: isMobile ? 11 : 11.5, color: t.textSub }}>{old ? <strong style={{ color: t.text }}>Last session, {new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}. </strong> : null}{ok ? `${positioning.expiry} expiry, ${positioning.frozen ? "last good reading at" : "at"} ${positioning.at}${behind ? ` (${behind} min old)` : ""}. ` : ""}For information, not a signal</span>
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {old ? <Card title="Trend or range?" {...p}><Sub {...p}>That session is over. Today's range starts at 09:45 and trend odds at 10:15.</Sub></Card> : <><DayType d={dayType} {...p} /><Range d={dayType} {...p} /></>}
+        {old && dayType?.status !== "OK" ? <Card title="Trend or range?" {...p}><Sub {...p}>That session is over. Today's range starts at 09:45 and trend odds at 10:15.</Sub></Card> : <><DayType d={dayType} {...p} /><Range d={dayType} now={spot} {...p} /></>}
         {v ? <Money v={v} label={since} {...p} /> : <Card title="Puts against calls" {...p}><Sub {...p}>{positioning?.message || "Starts with the next live update."}</Sub></Card>}
       </div>
       {v && (

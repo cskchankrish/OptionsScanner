@@ -220,3 +220,5 @@ export function stepPositioning({ doc, date, minutes, rows, spot, lotSize, expir
 
 /** Redis key of a day's positioning document. */
 export const positioningKey = (date, expiry) => `nifty:pos:${date}:${expiry}`;
+/** The day's last good reading ("day" = day type and range, "pos" = puts against calls). */
+export const positioningLastKey = (date, what) => `nifty:poslast:${date}:${what}`;
