@@ -32,6 +32,7 @@ import { WeeklyOutlookCard, primeWeeklyOutlook } from "./WeeklyOutlookCard.jsx";
 import { SwingLevelsCard } from "./SwingLevelsCard.jsx";
 import { getSessionKind, getSessionKindForDate, isMuhuratTomorrow } from "./marketCalendar.js";
 import { useAutoRefresh } from "./useAutoRefresh.js";
+import { useLiveStream } from "./useLiveStream.js";
 import { tvSignalTone } from "./tvSignalTone.js";
 import { formatSignalStamp } from "./signalStamp.js";
 import { DataFreshnessBadge } from "./DataFreshness.jsx";
@@ -1622,6 +1623,112 @@ export function NiftyFlowView({ t, isDark }) {
 
   const [selectedExpiryTab, setSelectedExpiryTab] = useState("auto");
 
+  // Everything the dashboard does with one /api/nifty-oi payload. Called by the poll below and by
+  // the live stream (src/useLiveStream.js), which rebuilds the same payload shape from the VM relay.
+  const applyNiftyOiData = (data, activeTab) => {
+    const todayKey = getTodayDateKey();
+    const sessionStatus = getMarketSessionStatus();
+    const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+    const nowMins = nowIst.getHours() * 60 + nowIst.getMinutes();
+    const isSunday = isMuhuratSessionToday(); // the Muhurat session, not any calendar Sunday
+    const openMins = isSunday ? 840 : 555;
+    let finalTimeline = data.intradayTimeline || [];
+
+    // Check local storage to merge past points collected during the day (ONLY for default/near expiry)
+    const isNearOrAuto = activeTab === "auto" || activeTab === "near" || activeTab === "today" || !activeTab || data.expiryDate === data.rollover?.nearExpiry;
+    if (isNearOrAuto) {
+      try {
+        const stored = localStorage.getItem(`nifty_timeline_v2_${todayKey}`);
+        if (stored) {
+          const localArr = JSON.parse(stored);
+          if (Array.isArray(localArr) && localArr.length > 0) {
+            const prevLen = finalTimeline.length;
+            finalTimeline = mergeTimelineArrays(localArr, finalTimeline);
+
+            // If client has more points than server (e.g. serverless cold start), sync back to server ONLY during active market and never with future ticks
+            if (sessionStatus.isAutoActive && localArr.length > prevLen + 5) {
+              const livePayload = finalTimeline.filter(pt => pt && pt.minutes >= openMins && pt.minutes <= nowMins);
+              if (livePayload.length > 0) {
+                fetch("/api/nifty-oi", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ timeline: livePayload })
+                }).catch(() => {});
+              }
+            }
+          }
+        }
+        if (finalTimeline.length > 0) {
+          localStorage.setItem(`nifty_timeline_v2_${todayKey}`, JSON.stringify(finalTimeline));
+        }
+      } catch (e) {
+        // ignore localStorage errors (e.g. incognito)
+      }
+    }
+
+    const fullData = { ...data, intradayTimeline: finalTimeline };
+    globalOiCache = fullData;
+    setOiData(fullData);
+
+    // Fetch latest real-time TradingView v4.3 Webhook Bridge signal
+    fetch("/api/tv-webhook")
+      .then(r => r.ok ? r.json() : null)
+      .then(res => {
+        if (res?.latestSignal) {
+          setTvSignal(res.latestSignal);
+        }
+      })
+      .catch(() => {});
+    try {
+      localStorage.setItem("nifty_saved_session_v3", JSON.stringify(fullData));
+    } catch (e) {}
+
+    // Sync EOD History
+    if (data.eodHistory || data.eodDecision) {
+      setEodHistory(prev => {
+        let merged = prev;
+        const serverRows = Array.isArray(data.eodHistory) ? data.eodHistory : [];
+        if (serverRows.length > 0) {
+          merged = mergeEodHistory(merged, serverRows);
+        }
+        // Today's row: trust the server's row when it sent one. Only when it did not (and only on
+        // a session day, from a live — not settled-cache — payload) build a local provisional row
+        // with the same lifecycle as the server (IN_PROGRESS until the verdict is final).
+        const serverHasToday = serverRows.some(r => normalizeDateToIso(r?.isoDate || r?.date || r?.id) === todayKey);
+        if (data.eodDecision && !serverHasToday && isSessionDate(todayKey) && data.isLive !== false && !data.isSettledSession) {
+          const existing = merged.find(r => r.isoDate === todayKey) || null;
+          const todayEntry = buildTodayEodRow({
+            todayIso: todayKey,
+            nowMins,
+            timeStr: `${new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false })} IST`,
+            dayName: new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", weekday: "long" }),
+            spot: data.spotPrice,
+            // Same finalisation guard as the server: real NSE spot + post-freeze data time.
+            spotIsReal: data.spotIsReal === true,
+            nseDataMins: nseTimestampIstMinutes(data.timestamp, todayKey),
+            floorStrike: data.floor,
+            roofStrike: data.roof,
+            eodDecision: data.eodDecision,
+            existing,
+            extra: {
+              stopLoss: data.eodDecision.stopLoss,
+              target: data.eodDecision.target,
+              audit: data.eodDecision.audit,
+            },
+          });
+          if (todayEntry && todayEntry !== existing) {
+            merged = [todayEntry, ...merged.filter(r => r.isoDate !== todayKey)];
+          }
+        }
+        try {
+          // Provisional rows and closed-weekend rows are never written to localStorage.
+          localStorage.setItem("options_scanner_eod_history_v5", JSON.stringify(eodRowsForStorage(merged)));
+        } catch (e) {}
+        return merged;
+      });
+    }
+  };
+
   const fetchNiftyOi = async (overrideExpiry = null) => {
     try {
       const activeTab = overrideExpiry !== null ? overrideExpiry : selectedExpiryTab;
@@ -1629,107 +1736,7 @@ export function NiftyFlowView({ t, isDark }) {
       const res = await fetch(`/api/nifty-oi${q}`);
       if (res.ok) {
         const data = await res.json();
-        const todayKey = getTodayDateKey();
-        const sessionStatus = getMarketSessionStatus();
-        const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-        const nowMins = nowIst.getHours() * 60 + nowIst.getMinutes();
-        const isSunday = isMuhuratSessionToday(); // the Muhurat session, not any calendar Sunday
-        const openMins = isSunday ? 840 : 555;
-        let finalTimeline = data.intradayTimeline || [];
-
-        // Check local storage to merge past points collected during the day (ONLY for default/near expiry)
-        const isNearOrAuto = activeTab === "auto" || activeTab === "near" || activeTab === "today" || !activeTab || data.expiryDate === data.rollover?.nearExpiry;
-        if (isNearOrAuto) {
-          try {
-            const stored = localStorage.getItem(`nifty_timeline_v2_${todayKey}`);
-            if (stored) {
-              const localArr = JSON.parse(stored);
-              if (Array.isArray(localArr) && localArr.length > 0) {
-                const prevLen = finalTimeline.length;
-                finalTimeline = mergeTimelineArrays(localArr, finalTimeline);
-
-                // If client has more points than server (e.g. serverless cold start), sync back to server ONLY during active market and never with future ticks
-                if (sessionStatus.isAutoActive && localArr.length > prevLen + 5) {
-                  const livePayload = finalTimeline.filter(pt => pt && pt.minutes >= openMins && pt.minutes <= nowMins);
-                  if (livePayload.length > 0) {
-                    fetch("/api/nifty-oi", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ timeline: livePayload })
-                    }).catch(() => {});
-                  }
-                }
-              }
-            }
-            if (finalTimeline.length > 0) {
-              localStorage.setItem(`nifty_timeline_v2_${todayKey}`, JSON.stringify(finalTimeline));
-            }
-          } catch (e) {
-            // ignore localStorage errors (e.g. incognito)
-          }
-        }
-
-        const fullData = { ...data, intradayTimeline: finalTimeline };
-        globalOiCache = fullData;
-        setOiData(fullData);
-
-        // Fetch latest real-time TradingView v4.3 Webhook Bridge signal
-        fetch("/api/tv-webhook")
-          .then(r => r.ok ? r.json() : null)
-          .then(res => {
-            if (res?.latestSignal) {
-              setTvSignal(res.latestSignal);
-            }
-          })
-          .catch(() => {});
-        try {
-          localStorage.setItem("nifty_saved_session_v3", JSON.stringify(fullData));
-        } catch (e) {}
-
-        // Sync EOD History
-        if (data.eodHistory || data.eodDecision) {
-          setEodHistory(prev => {
-            let merged = prev;
-            const serverRows = Array.isArray(data.eodHistory) ? data.eodHistory : [];
-            if (serverRows.length > 0) {
-              merged = mergeEodHistory(merged, serverRows);
-            }
-            // Today's row: trust the server's row when it sent one. Only when it did not (and only on
-            // a session day, from a live — not settled-cache — payload) build a local provisional row
-            // with the same lifecycle as the server (IN_PROGRESS until the verdict is final).
-            const serverHasToday = serverRows.some(r => normalizeDateToIso(r?.isoDate || r?.date || r?.id) === todayKey);
-            if (data.eodDecision && !serverHasToday && isSessionDate(todayKey) && data.isLive !== false && !data.isSettledSession) {
-              const existing = merged.find(r => r.isoDate === todayKey) || null;
-              const todayEntry = buildTodayEodRow({
-                todayIso: todayKey,
-                nowMins,
-                timeStr: `${new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false })} IST`,
-                dayName: new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", weekday: "long" }),
-                spot: data.spotPrice,
-                // Same finalisation guard as the server: real NSE spot + post-freeze data time.
-                spotIsReal: data.spotIsReal === true,
-                nseDataMins: nseTimestampIstMinutes(data.timestamp, todayKey),
-                floorStrike: data.floor,
-                roofStrike: data.roof,
-                eodDecision: data.eodDecision,
-                existing,
-                extra: {
-                  stopLoss: data.eodDecision.stopLoss,
-                  target: data.eodDecision.target,
-                  audit: data.eodDecision.audit,
-                },
-              });
-              if (todayEntry && todayEntry !== existing) {
-                merged = [todayEntry, ...merged.filter(r => r.isoDate !== todayKey)];
-              }
-            }
-            try {
-              // Provisional rows and closed-weekend rows are never written to localStorage.
-              localStorage.setItem("options_scanner_eod_history_v5", JSON.stringify(eodRowsForStorage(merged)));
-            } catch (e) {}
-            return merged;
-          });
-        }
+        applyNiftyOiData(data, activeTab);
         return { ok: true };
       }
       // Reported to the auto-refresh freshness badge (nothing else changes on failure).
@@ -1831,11 +1838,27 @@ export function NiftyFlowView({ t, isDark }) {
   // Auto-refresh of the option chain (src/useAutoRefresh.js): wall-clock schedule, active only
   // while the market session is live, immediate refresh on tab resume / session open, one final
   // refresh shortly after the close. Always calls the latest fetchNiftyOi (current expiry tab).
+  // Live stream from the VM relay (phase 2; off unless VITE_STREAM_URL is set). It feeds the near /
+  // auto view only; while it is live the 60 s polling pauses, and it resumes as soon as the stream
+  // is lost, so the dashboard never depends on the VM alone.
+  const streamTabRef = useRef(selectedExpiryTab);
+  streamTabRef.current = selectedExpiryTab;
+  const isNearView = ["auto", "near", "today"].includes(selectedExpiryTab);
+  const liveStream = useLiveStream({
+    enabled: marketStatus.isAutoActive && isNearView,
+    onPayload: (payload) => applyNiftyOiData(payload, streamTabRef.current),
+  });
+  const streamLive = liveStream.status === "live";
+
   const autoRefresh = useAutoRefresh({
     refresh: () => fetchNiftyOi(),
     intervalSec: refreshIntervalSec,
-    enabled: marketStatus.isAutoActive,
+    enabled: marketStatus.isAutoActive && !streamLive,
   });
+  // The freshness badge reads the stream's last update while the stream is live.
+  const freshness = streamLive
+    ? { ...autoRefresh, lastSuccessAt: liveStream.lastPayloadAt ?? autoRefresh.lastSuccessAt, lastError: null }
+    : autoRefresh;
 
   // Manual Refresh / initial load: same fetches as before, through the auto-refresh guard so the
   // schedule restarts from here and requests never overlap.
@@ -1961,8 +1984,12 @@ export function NiftyFlowView({ t, isDark }) {
                 border: `1px solid ${t.border}`,
                 fontFamily: "monospace"
               }}>
-                <span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#22c55e" }} />
-                {Math.floor(countdown / 60)}:{(countdown % 60).toString().padStart(2, "0")}
+                <span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: streamLive ? "#3b82f6" : "#22c55e" }} />
+                {streamLive
+                  ? "LIVE STREAM"
+                  : liveStream.status === "lost"
+                  ? `Stream lost · polling ${Math.floor(countdown / 60)}:${(countdown % 60).toString().padStart(2, "0")}`
+                  : `${Math.floor(countdown / 60)}:${(countdown % 60).toString().padStart(2, "0")}`}
               </div>
             ) : (
               <div style={{
@@ -1979,7 +2006,7 @@ export function NiftyFlowView({ t, isDark }) {
             )}
 
             {/* DATA FRESHNESS (Updated HH:MM:SS IST · age; amber/red stale state in market hours) */}
-            <DataFreshnessBadge t={t} isDark={isDark} isMobile={isMobile} auto={autoRefresh} live={marketStatus.isAutoActive} />
+            <DataFreshnessBadge t={t} isDark={isDark} isMobile={isMobile} auto={freshness} live={marketStatus.isAutoActive} />
 
             <button onClick={loadAll} disabled={refreshing} style={{
               background: t.accentBg, border: `1px solid ${t.accent}`,

@@ -51,6 +51,7 @@ import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 import { ingestOfficialEod, OFFICIAL_SEND_OPTS } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
+import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 
 /** Official end-of-day records are kept ~400 days (small: one key per session). */
 const OFFICIAL_TTL_SEC = 400 * 86400;
@@ -503,6 +504,10 @@ export function createPollHandler(overrides = {}) {
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
       ...(pushMeta ? { pushed: pushMeta } : {}),
+      // Live stream (phase 2): only a VM push that asks for it gets the slim snapshot back.
+      ...(pushMeta && wantsStreamPayload(readHeader(req.headers, STREAM_HEADER))
+        ? { stream: buildStreamPayload(result.payload) }
+        : {}),
     });
   };
 }
