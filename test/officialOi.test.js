@@ -203,3 +203,67 @@ test("a live contract roll between the two closes is not compared day over day (
   assert.equal(v.live.gapLots, 16333);
   assert.equal(v.history[0].liveRolled, true);
 });
+
+test("catch-up: an alert that never went out is sent once; later reads send nothing", async () => {
+  const { catchUpOfficialAlert } = await import("../src/officialOi.js");
+  const rec = buildOfficialRecord(payload("2026-12-04")).record;
+  const verdict = buildOfficialVerdict([rec], {});
+  const kv = new Map([[OFFICIAL_KEYS.day("2026-12-04"), rec]]);
+  const sent = [];
+  let ok = false;
+  const deps = (todayIso) => ({
+    todayIso, nowMs: Date.parse(`${todayIso}T14:00:00Z`),
+    setNx: async (k, v) => (kv.has(k) ? false : (kv.set(k, v), true)),
+    del: async (k) => { kv.delete(k); },
+    mget: async (ks) => ks.map((k) => kv.get(k) ?? null),
+    sendText: async (t) => { sent.push(t); return ok; },
+  });
+  const failed = await catchUpOfficialAlert(verdict, deps("2026-12-04"));
+  assert.equal(failed.status, "SEND_FAILED");
+  assert.equal(kv.has(OFFICIAL_KEYS.alerted("2026-12-04")), false, "claim released after a failed send");
+  ok = true;
+  assert.equal((await catchUpOfficialAlert(verdict, deps("2026-12-04"))).status, "SENT");
+  assert.equal((await catchUpOfficialAlert(verdict, deps("2026-12-04"))).status, "ALREADY_SENT");
+  assert.equal((await catchUpOfficialAlert(verdict, deps("2026-12-05"))).status, "ALREADY_SENT");
+  assert.equal(sent.length, 2, "one failed try, then exactly one delivered alert");
+  assert.ok(sent[1].includes("OFFICIAL CLOSE"));
+});
+
+test("catch-up: skips old verdicts, silent backfills and dates whose push-time alert went out", async () => {
+  const { catchUpOfficialAlert } = await import("../src/officialOi.js");
+  const rec = buildOfficialRecord(payload("2026-12-04")).record;
+  const verdict = buildOfficialVerdict([rec], {});
+  const sent = [];
+  const mk = (kv, todayIso) => ({
+    todayIso, nowMs: Date.parse(`${todayIso}T14:00:00Z`),
+    setNx: async (k, v) => (kv.has(k) ? false : (kv.set(k, v), true)),
+    del: async (k) => { kv.delete(k); },
+    mget: async (ks) => ks.map((k) => kv.get(k) ?? null),
+    sendText: async (t) => { sent.push(t); return true; },
+  });
+  assert.equal((await catchUpOfficialAlert(verdict, mk(new Map(), "2026-12-07"))).status, "NOT_DUE", "older than a day");
+  assert.equal((await catchUpOfficialAlert(verdict, mk(new Map(), "2026-12-03"))).status, "NOT_DUE", "future date");
+  assert.equal((await catchUpOfficialAlert(null, mk(new Map(), "2026-12-04"))).status, "NOT_DUE");
+  const silentKv = new Map([[OFFICIAL_KEYS.day("2026-12-04"), { ...rec, silent: true }]]);
+  assert.equal((await catchUpOfficialAlert(verdict, mk(silentKv, "2026-12-04"))).status, "SILENT");
+  assert.equal((await catchUpOfficialAlert(verdict, mk(silentKv, "2026-12-04"))).status, "ALREADY_SENT", "silent claim kept");
+  assert.equal(sent.length, 0);
+  // Push-time alert sent → catch-up finds the claim and sends nothing.
+  const kv = new Map();
+  const ingestDeps = {
+    nowMs: Date.parse("2026-12-04T13:00:00Z"), todayIso: "2026-12-04",
+    set: async (k, v) => { kv.set(k, v); },
+    mget: async (ks) => ks.map((k) => kv.get(k) ?? null),
+    setNx: async (k, v) => (kv.has(k) ? false : (kv.set(k, v), true)),
+    del: async (k) => { kv.delete(k); },
+    sendText: async (t) => { sent.push(t); return true; },
+    loadDays: async () => [],
+  };
+  assert.equal((await ingestOfficialEod(payload("2026-12-04"), ingestDeps)).alerted, true);
+  assert.equal((await catchUpOfficialAlert(kv.get(OFFICIAL_KEYS.verdict), mk(kv, "2026-12-04"))).status, "ALREADY_SENT");
+  assert.equal(sent.length, 1);
+  // A silent ingest marks the stored record.
+  const kv2 = new Map();
+  await ingestOfficialEod({ ...payload("2026-12-04"), alert: false }, { ...ingestDeps, set: async (k, v) => { kv2.set(k, v); }, mget: async (ks) => ks.map((k) => kv2.get(k) ?? null), setNx: async () => true });
+  assert.equal(kv2.get(OFFICIAL_KEYS.day("2026-12-04")).silent, true);
+});

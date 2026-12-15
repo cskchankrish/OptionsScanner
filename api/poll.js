@@ -48,7 +48,7 @@ import { istParts } from "../src/marketCalendar.js";
 import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { scStoreFromCommand, buildPlanEvents, recordEvent as scRecordEvent } from "../src/scorecard.js";
 import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
-import { ingestOfficialEod } from "../src/officialOi.js";
+import { ingestOfficialEod, OFFICIAL_SEND_OPTS } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
 
@@ -205,7 +205,7 @@ function defaultDeps() {
         mget: (ks) => store.mget(ks),
         setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
         del: (k) => redisRestCommand(["DEL", k]),
-        sendText: sendTelegramText,
+        sendText: (t) => sendTelegramText(t, OFFICIAL_SEND_OPTS),
         loadDays: async (dates) => (await loadSwingHistory({ mget: (ks) => store.mget(ks), dates })).days,
       });
     },

@@ -361,6 +361,8 @@ OFFICIAL_KEYS.verdict = "nifty:official:verdict";
 export const OFFICIAL_LOOKBACK_DAYS = 50;
 /** A verdict is sent to Telegram only for a date this recent (a backfill of old dates stays silent). */
 export const OFFICIAL_ALERT_MAX_AGE_DAYS = 3;
+/** Telegram options for the official close alert: longer wait and one retry (two requests at most, ~10.5 s worst case). */
+export const OFFICIAL_SEND_OPTS = { timeoutMs: 5000, retry: true };
 
 function isoDaysBack(iso, n) {
   const t = Date.parse(`${iso}T00:00:00Z`);
@@ -379,8 +381,10 @@ export async function ingestOfficialEod(payload, deps) {
   if (!built.ok) return { ok: false, status: "OFFICIAL_REJECTED", error: built.error };
   const rec = built.record;
   if (deps.todayIso && rec.date > deps.todayIso) return { ok: false, status: "OFFICIAL_REJECTED", error: `date ${rec.date} is in the future` };
+  // A silent push (backfill, alert:false) is marked so the catch-up below never alerts it later.
+  const stored = payload.alert === false ? { ...rec, silent: true } : rec;
   try {
-    await deps.set(OFFICIAL_KEYS.day(rec.date), rec);
+    await deps.set(OFFICIAL_KEYS.day(rec.date), stored);
   } catch (e) {
     return { ok: false, status: "OFFICIAL_STORE_FAILED", error: String(e?.message || e).slice(0, 200) };
   }
@@ -412,11 +416,53 @@ export async function ingestOfficialEod(payload, deps) {
         }
         if (sent) alerted = true;
         else if (typeof deps.del === "function") {
-          // Release the claim so the VM's next retry (every 10 min until 22:00) can send it.
+          // Release the claim so catchUpOfficialAlert (run on the dashboard's official read) can send it.
+          // The VM does not retry: it marks the day done once the record is stored.
           try { await deps.del(OFFICIAL_KEYS.alerted(rec.date)); } catch (e) { /* best-effort */ }
         }
       }
     } catch (e) { /* alert is best-effort */ }
   }
   return { ok: true, status: "OFFICIAL_STORED", date: rec.date, quadrant: rec.quadrant, oiPct: rec.oiPct, pricePct: rec.pricePct, verdictDate: verdict?.date || null, liveStatus: verdict?.date === rec.date ? verdict?.live?.status || null : null, alerted };
+}
+
+/** The catch-up sends a saved verdict whose alert never went out only for today or yesterday (IST). */
+export const OFFICIAL_CATCHUP_MAX_AGE_DAYS = 1;
+
+/**
+ * Sends the stored verdict to Telegram when its date's alert never went out (the push-time send
+ * failed and released its claim). Exactly once per date: the same NX claim as ingestOfficialEod,
+ * kept for 7 days once sent. A verdict whose day record was pushed silently (alert:false) is
+ * claimed and never sent. deps: { todayIso, nowMs, setNx, del, mget, sendText }. Never throws.
+ * @returns {{ status: "SENT"|"ALREADY_SENT"|"NOT_DUE"|"SILENT"|"SEND_FAILED"|"UNAVAILABLE", date? }}
+ */
+export async function catchUpOfficialAlert(verdict, deps) {
+  if (!verdict || !ISO.test(String(verdict.date || "")) || !deps || !deps.todayIso) return { status: "NOT_DUE" };
+  if (typeof deps.setNx !== "function" || typeof deps.sendText !== "function") return { status: "UNAVAILABLE" };
+  const date = verdict.date;
+  const ageDays = (Date.parse(`${deps.todayIso}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86400000;
+  if (!(ageDays >= 0 && ageDays <= OFFICIAL_CATCHUP_MAX_AGE_DAYS)) return { status: "NOT_DUE", date };
+  const key = OFFICIAL_KEYS.alerted(date);
+  try {
+    const claimed = await deps.setNx(key, { at: new Date(deps.nowMs ?? Date.now()).toISOString(), via: "catch-up" }, 7 * 86400);
+    if (!claimed) return { status: "ALREADY_SENT", date };
+    let rec = null;
+    try {
+      rec = typeof deps.mget === "function" ? ((await deps.mget([OFFICIAL_KEYS.day(date)])) || [])[0] || null : null;
+    } catch (e) { rec = null; }
+    if (rec && rec.silent === true) return { status: "SILENT", date };
+    let sent = false;
+    try {
+      sent = (await deps.sendText(officialVerdictText(verdict))) !== false;
+    } catch (e) {
+      sent = false;
+    }
+    if (sent) return { status: "SENT", date };
+    if (typeof deps.del === "function") {
+      try { await deps.del(key); } catch (e) { /* best-effort */ }
+    }
+    return { status: "SEND_FAILED", date };
+  } catch (e) {
+    return { status: "UNAVAILABLE", date };
+  }
 }

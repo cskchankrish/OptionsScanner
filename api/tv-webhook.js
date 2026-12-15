@@ -923,24 +923,52 @@ function slotClockMins(hhmm) {
 }
 
 /**
- * Plain Telegram text sender (watchdog / operational alerts). Returns true only on HTTP 2xx.
+ * Plain Telegram text sender (watchdog / operational alerts). Returns true only when Telegram
+ * accepted the message. A Markdown rejection (HTTP 400) is re-sent once as plain text. With
+ * { retry: true }, a network error, timeout, 429 or 5xx is tried once more after a short pause.
+ * At most two requests, so the worst case is about 2 × timeoutMs. Never throws.
  */
-export async function sendTelegramText(text) {
+export async function sendTelegramText(text, { timeoutMs = 3000, retry = false } = {}) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!botToken || !chatId) return false;
+  const post = (body) => fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, ...body }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const markdown = { text, parse_mode: "Markdown" };
+  let r = null;
   try {
-    const r = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: "Markdown" }),
-      signal: AbortSignal.timeout(3000),
-    });
-    return r.ok;
+    r = await post(markdown);
   } catch (err) {
     console.error("Telegram text send error:", err.message);
-    return false;
+    r = null;
   }
+  if (r && r.ok) return true;
+  const transient = !r || r.status === 429 || r.status >= 500;
+  if (r && !r.ok) {
+    let detail = "";
+    try { detail = (await r.text()).slice(0, 200); } catch (e) { detail = ""; }
+    console.error(`Telegram text send rejected (HTTP ${r.status}) ${detail}`);
+  }
+  try {
+    if (r && r.status === 400) {
+      const r2 = await post({ text: String(text).replace(/\\([_*`[])/g, "$1") });
+      if (!r2.ok) console.error(`Telegram text plain-text fallback also failed (HTTP ${r2.status})`);
+      return r2.ok;
+    }
+    if (retry && transient) {
+      await new Promise((ok) => setTimeout(ok, 500));
+      const r2 = await post(markdown);
+      if (!r2.ok) console.error(`Telegram text retry also failed (HTTP ${r2.status})`);
+      return r2.ok;
+    }
+  } catch (err) {
+    console.error("Telegram text second attempt error:", err.message);
+  }
+  return false;
 }
 
 /**

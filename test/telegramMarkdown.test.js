@@ -154,3 +154,37 @@ test("bridge strip: blocked / vetoed / log-only never get the green-red directio
   assert.equal(tvSignalTone({ decision: "DOWNGRADE_TO_SCALP", direction: "LONG" }).kind, "LONG", "1-lot scalp is traded");
   assert.equal(tvSignalTone({ decision: "TARGET_1_HIT", direction: "SHORT" }).kind, "SHORT", "exits keep today's look");
 });
+
+test("sendTelegramText: Markdown 400 → one plain-text resend; ok first time → one call", async () => {
+  await withFetch([200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*hi*"), true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].parse_mode, "Markdown");
+  });
+  await withFetch([400, 200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*hi* a\\_b"), true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].parse_mode, undefined);
+    assert.equal(calls[1].text, "*hi* a_b");
+  });
+});
+
+test("sendTelegramText: network error or 5xx retries once only with { retry: true }", async () => {
+  await withFetch(["throw"], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("x"), false);
+    assert.equal(calls.length, 1, "no retry by default");
+  });
+  await withFetch(["throw", 200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("x", { retry: true }), true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].parse_mode, "Markdown");
+  });
+  await withFetch([502, 502], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("x", { retry: true }), false);
+    assert.equal(calls.length, 2, "never more than two requests");
+  });
+  await withFetch([403], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("x", { retry: true }), false);
+    assert.equal(calls.length, 1, "a 403 is not retried");
+  });
+});

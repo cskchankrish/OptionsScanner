@@ -7,6 +7,10 @@
  * summaries, the stored daily outlook snapshots measured against the sessions after them, and a
  * per-regime tally. Public and read-only: no writes, no NSE call, no Telegram. Closed weekend
  * dates are skipped. See docs/weekly-outlook.md.
+ *
+ * GET /api/swing?official=1 is the one exception: it also runs catchUpOfficialAlert, which sends
+ * today's or yesterday's official close verdict to Telegram if its push-time alert never went out
+ * (one NX claim per date, so it is sent once however often the dashboard reads it).
  */
 import { getSwingConfig, loadSwingHistory, lastDates } from "../src/swingSummary.js";
 import { computeWeeklyOutlook, computeOutlookSeries, evaluateOutlookOutcome, getOutlookConfig, REGIMES, OUTLOOK_HIT_RULES, OUTLOOK_HORIZON_RULE, OUTLOOK_VERSION } from "../src/weeklyOutlook.js";
@@ -14,7 +18,7 @@ import { istOf, keys as scKeys } from "../src/scorecard.js";
 import { profileFromSeries } from "../src/volumeProfile.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
 import { evaluateSetupOutcome, tallySetups, getSetupConfig } from "../src/outlookSetups.js";
-import { OFFICIAL_KEYS } from "../src/officialOi.js";
+import { OFFICIAL_KEYS, OFFICIAL_SEND_OPTS, catchUpOfficialAlert } from "../src/officialOi.js";
 
 export const SWING_API_DEFAULT_DAYS = 30;
 export const SWING_API_MAX_DAYS = 120;
@@ -23,7 +27,18 @@ async function defaultDeps() {
   const { redisRestCommand } = await import("./nifty-oi.js");
   const { scStoreFromCommand } = await import("../src/scorecard.js");
   const store = scStoreFromCommand(redisRestCommand);
-  return { now: () => Date.now(), mget: (ks) => store.mget(ks), env: () => process.env };
+  return {
+    now: () => Date.now(),
+    mget: (ks) => store.mget(ks),
+    env: () => process.env,
+    // Official close alert catch-up only (one SET NX per read; a send at most once per date).
+    setNx: async (k, v, ttl) => (await import("./nifty-oi.js")).redisRestSetNx(k, v, ttl),
+    del: async (k) => (await import("./nifty-oi.js")).redisRestCommand(["DEL", k]),
+    sendText: async (t) => {
+      const { sendTelegramText } = await import("./tv-webhook.js");
+      return sendTelegramText(t, OFFICIAL_SEND_OPTS);
+    },
+  };
 }
 
 export function clampDays(raw) {
@@ -79,7 +94,12 @@ export function createSwingHandler(overrides = {}) {
       } catch (e) {
         return res.status(200).json({ ok: false, official: null, error: "store unavailable" });
       }
-      return res.status(200).json({ ok: true, official });
+      let alert = { status: "NOT_DUE" };
+      if (official && typeof deps.setNx === "function" && typeof deps.sendText === "function") {
+        const nowMs = deps.now();
+        alert = await catchUpOfficialAlert(official, { todayIso: istOf(nowMs).date, nowMs, setNx: deps.setNx, del: deps.del, mget: deps.mget, sendText: deps.sendText });
+      }
+      return res.status(200).json({ ok: true, official, alert: alert.status });
     }
     const swingCfg = getSwingConfig(env);
     const n = clampDays(req.query?.days);
