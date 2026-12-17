@@ -33,7 +33,7 @@ import {
 import { windowCoverage, computeDataQuality, mergeTimelines, hhmm as dqHhmm, DQ_WINDOW_MAX_GAP_MIN } from "../src/dataQuality.js";
 import { getCarryConfig, readCarryAutomation, storeFromCommand as carryStoreFromCommand } from "../src/carryBridge.js";
 import { buildEodCard, formatEodCardLines } from "../src/eodCard.js";
-import { recordReading, completePendingEod, finaliseDay, scStoreFromCommand, settingsSnapshot, SC_CLOSE_MEASURE_MINS, timelineKeysFor } from "../src/scorecard.js";
+import { recordReading, recordFlowPoint, completePendingEod, finaliseDay, scStoreFromCommand, settingsSnapshot, SC_CLOSE_MEASURE_MINS, timelineKeysFor } from "../src/scorecard.js";
 import { getTurnConfig } from "../src/turnTracker.js";
 import { evaluateShadowTraps, getTrapShadowConfig, compactTrapShadow } from "../src/trapShadow.js";
 import { PRICE_DEADBAND_PCT, OI_DEADBAND_PCT } from "../src/smartMoneyFusion.js";
@@ -48,6 +48,7 @@ import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } fro
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
 import { BRENT_KEY } from "../src/brentQuote.js";
+import { longPctOf } from "../src/holdShadow.js";
 import { stepPositioning, positioningKey, positioningLastKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
 
@@ -4106,6 +4107,24 @@ async function refreshLiveSnapshotCore({
           budgetMs: fetchDeadline === null ? 2000 : Math.min(2000, fetchDeadline - Date.now()),
         })
       : {};
+
+    // Hold shadow (src/holdShadow.js) — MEASUREMENT ONLY: this minute's PCR and long %, for the
+    // after-close replay. Capped at 500 ms so a slow store never delays the snapshot.
+    if (REDIS_URL && REDIS_TOKEN && !isEodTest && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday
+      && (fetchDeadline === null || fetchDeadline - Date.now() > 500)) {
+      let timer;
+      await Promise.race([
+        recordFlowPoint({
+          store: scStoreFromCommand(redisRestCommand),
+          date: getISTIsoDateStr(),
+          minutes: getISTMinutes(),
+          pcr: fullExpiryCallOI > 0 && fullExpiryPutOI > 0 ? pcr : null,
+          longPct: longPctOf(posView.positioning),
+        }),
+        new Promise((resolve) => { timer = setTimeout(resolve, 500); }),
+      ]);
+      clearTimeout(timer);
+    }
 
     payload = {
       success: true,

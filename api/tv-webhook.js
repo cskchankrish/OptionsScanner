@@ -64,6 +64,7 @@ import {
   CANDIDATE_TG_TIMEOUT_MS,
 } from "../src/candidateShadow.js";
 import { ivShadowFromSnapshot } from "../src/ivShadow.js";
+import { flowShadowOf } from "../src/holdShadow.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
 async function scRecord(redis, event) {
@@ -484,7 +485,8 @@ export function getIstDateString() {
  * — NOT ΔPCR (the writing ratio the confirmations below use). Levels set by the owner
  * (8-Dec-2026, just inside the EOD card's 1.65 / 0.52 "historical extreme" tiers in api/nifty-oi.js): a
  * Bull Synergy is vetoed at PCR ≥ 1.63, a Bear Synergy at PCR ≤ 0.65 (0.55 until the owner raised it on 17-Dec-2026). Not backtested: PCR was never stored at signal time before this change.
- *   SYNERGY_PCR_VETO=false       turns it off (read on every request)
+ * The traps use the same levels (owner 17-Dec-2026): BEAR_TRAP_BUY the bull one, BULL_TRAP_SELL the bear one.
+ *   SYNERGY_PCR_VETO=false       turns it off for all four grades (read on every request)
  *   SYNERGY_PCR_VETO_HIGH / _LOW override the levels; a value that is not a positive number, or a
  *   LOW that is not below HIGH, falls back to the defaults.
  */
@@ -622,6 +624,14 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
       reason.push(
         `VETOED: Chart flagged Bear Trap Buy, but real 22-strike Option Chain shows heavy Call Writing (ΔPCR=${deltaPCR?.toFixed(2)}) + Futures Short Buildup${liveFutQuadSourceLabel ? ` [quadrant: ${liveFutQuadSourceLabel}]` : ""}.`
       );
+    } else if (extremeHighPcr) {
+      // Same bull level as SYNERGY_BULL (owner 17-Dec-2026).
+      decision = "VETO_EXTREME_PCR";
+      recommendedLots = 0;
+      tier = "VETOED_EXTREME_PCR";
+      reason.push(
+        `VETOED: Bear Trap Buy with whole-expiry PCR at an extreme (PCR=${totalPcr.toFixed(2)} ≥ ${pcrVeto.high.toFixed(2)}): put writing is crowded, so the long is not taken (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}).`
+      );
     } else {
       decision = "EXECUTE_TIER1_SCOUT";
       recommendedLots = realPutBlitz && nearPutWall ? 2 : 1;
@@ -641,6 +651,14 @@ export function fuseChartWithOptionChain(tv, liveScanner, nowMs = Date.now()) {
       recommendedLots = 0;
       reason.push(
         `VETOED: Chart flagged Bull Trap Sell, but real 22-strike Option Chain shows aggressive Put Writing (ΔPCR=${deltaPCR?.toFixed(2)}) + Futures Long Buildup${liveFutQuadSourceLabel ? ` [quadrant: ${liveFutQuadSourceLabel}]` : ""}.`
+      );
+    } else if (extremeLowPcr) {
+      // Same bear level as SYNERGY_BEAR (owner 17-Dec-2026).
+      decision = "VETO_EXTREME_PCR";
+      recommendedLots = 0;
+      tier = "VETOED_EXTREME_PCR";
+      reason.push(
+        `VETOED: Bull Trap Sell with whole-expiry PCR at an extreme (PCR=${totalPcr.toFixed(2)} ≤ ${pcrVeto.low.toFixed(2)}): call writing is crowded, so the short is not taken (ΔPCR=${deltaPCR !== null ? deltaPCR.toFixed(2) : "N/A"}).`
       );
     } else {
       decision = "EXECUTE_TIER1_SCOUT";
@@ -2682,6 +2700,8 @@ export default async function handler(req, res) {
         const fusedVerdict = fuseChartWithOptionChain(payload, liveScanner, nowMs);
         // IV shadow (measurement only; read by the scorecard, never by any decision below).
         fusedVerdict.ivShadow = ivShadowFromSnapshot(liveScanner);
+        // Hold shadow (same: measurement only), taken before the staleness and one-position checks below.
+        fusedVerdict.flowShadow = flowShadowOf(liveScanner, fusedVerdict.decision, getSynergyPcrVetoConfig());
 
         // 4. Enforce Baseline Paper Trading Policy (Traps & High-Conviction Synergy)
         const snapshotAgeSec = fusedVerdict.liveOptionChainMetrics.snapshotAgeSec;

@@ -28,6 +28,7 @@ import { withCorrectedEodOutcome } from "../src/scorecardBaseline.js";
 import { fnoCloseMinsFor } from "../src/sessionClock.js";
 import { planKeys } from "../src/planDocShadow.js";
 import { evaluateDayExitRules, aggregateExitRules } from "../src/exitRuleShadow.js";
+import { evaluateDayHolds, aggregateHolds } from "../src/holdShadow.js";
 import { buildCandidatePaper } from "../src/candidatePaper.js";
 import { evaluateDayOverrides, aggregateOverrides, normaliseOutsideTrade } from "../src/overrideCost.js";
 
@@ -161,7 +162,7 @@ export function createScorecardHandler(overrides = {}) {
         res.setHeader("Content-Type", "text/csv");
         return res.status(200).send(dayToCsv(view, { authed }));
       }
-      const { series, ...light } = view;
+      const { series, flowPath, ...light } = view;
       // Read-only: the stored plan-document snapshot (raw text verbatim) for this date, if any.
       let planDoc = null;
       try {
@@ -172,6 +173,8 @@ export function createScorecardHandler(overrides = {}) {
       }
       // Exit-rule shadow: every position of the day replayed under rules A–E (measurement only).
       const exitRules = evaluateDayExitRules(view);
+      // Hold shadow: signals that waited for PCR or the longs to ease (measurement only).
+      const holds = evaluateDayHolds(view);
       // Candidate paper ledger (shadow): confirmed candidates traded as if real under the Algo's rules.
       let candidatePaper = null;
       try { candidatePaper = buildCandidatePaper([view]); } catch (e) { candidatePaper = null; }
@@ -179,7 +182,7 @@ export function createScorecardHandler(overrides = {}) {
       try { outside = (await store.get(keys.outside(date))) || []; } catch (e) { outside = []; }
       let overrides = null;
       try { overrides = evaluateDayOverrides(authed ? doc : view, Array.isArray(outside) ? outside : [], { authed }); } catch (e) { overrides = null; }
-      return res.status(200).json({ ok: true, authenticated: authed, ...light, exitRules, candidatePaper, overrides, seriesPoints: series?.m?.length ?? null, ...(req.query?.series === "1" ? { series } : {}), ...(planDoc ? { planDoc } : {}) });
+      return res.status(200).json({ ok: true, authenticated: authed, ...light, exitRules, holds, candidatePaper, overrides, seriesPoints: series?.m?.length ?? null, ...(req.query?.series === "1" ? { series, flowPath: flowPath ?? null } : {}), ...(planDoc ? { planDoc } : {}) });
     }
 
     // ── rolling aggregate ──
@@ -197,6 +200,7 @@ export function createScorecardHandler(overrides = {}) {
     const agg = aggregate(docs, { minSample: getScorecardConfig().minSample, includeTrades: authed });
     agg.days = n;
     agg.exitRules = aggregateExitRules(docs); // shadow: rules A–E replayed on every position
+    agg.holds = aggregateHolds(docs); // shadow: hold a signal until PCR / the longs ease
     // Candidate paper ledger (shadow): the go-live record is the WHOLE stored history (180 days,
     // the scorecard TTL), not the window chosen in the dropdown (review 23-Nov-2026).
     try {

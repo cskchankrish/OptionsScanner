@@ -587,13 +587,51 @@ test("extreme-PCR veto: a missing or unusable PCR never vetoes, and is stored as
   assert.equal(fuseChartWithOptionChain(bullTv, null).liveOptionChainMetrics.pcr, null);
 }));
 
-test("extreme-PCR veto: the existing divergence veto still wins, and traps are untouched", () => withPcrEnv({}, () => {
+test("extreme-PCR veto: the existing divergence veto still wins", () => withPcrEnv({}, () => {
   const div = fuseChartWithOptionChain(bullTv, bullSnap(1.8, { futures: { quadrant: "SHORT_BUILDUP" } }));
   assert.equal(div.decision, "VETO_DIVERGENT_SYNERGY");
-  const trap = fuseChartWithOptionChain({ dir: "LONG", grade: "BEAR_TRAP_BUY", close: 26015, sl: 25965, actFloor: 26000 }, bullSnap(1.9));
-  assert.equal(trap.decision, "EXECUTE_TIER1_SCOUT");
-  const trapS = fuseChartWithOptionChain({ dir: "SHORT", grade: "BULL_TRAP_SELL", close: 25790, sl: 25850, actRoof: 25800 }, bearSnap(0.4));
-  assert.equal(trapS.decision, "EXECUTE_TIER1_SCOUT");
+}));
+
+test("extreme-PCR veto: BULL_TRAP_SELL uses the bear level and is never dispatched (owner 17-Dec-2026)", () => withPcrEnv({}, () => {
+  const tv = { dir: "SHORT", grade: "BULL_TRAP_SELL", close: 25790, sl: 25850, actRoof: 25800 };
+  const bridge = { enabled: true, decisions: getFlowBridgeConfig({}).decisions };
+  for (const pcr of [0.4, 0.6, 0.65]) {
+    const veto = fuseChartWithOptionChain(tv, bearSnap(pcr));
+    assert.equal(veto.decision, "VETO_EXTREME_PCR", String(pcr));
+    assert.equal(veto.recommendedLots, 0);
+    assert.equal(veto.tier, "VETOED_EXTREME_PCR");
+    assert.equal(shouldDispatch(bridge, veto), false);
+  }
+  assert.match(fuseChartWithOptionChain(tv, bearSnap(0.65)).reasoning, /Bull Trap Sell.*PCR=0\.65 ≤ 0\.65/);
+  const ok = fuseChartWithOptionChain(tv, bearSnap(0.66));
+  assert.equal(ok.decision, "EXECUTE_TIER1_SCOUT");
+  assert.equal(shouldDispatch(bridge, ok), true);
+  assert.equal(fuseChartWithOptionChain(tv, bearSnap(1.9)).decision, "EXECUTE_TIER1_SCOUT"); // one-sided
+  assert.equal(fuseChartWithOptionChain(tv, bearSnap(null)).decision, "EXECUTE_TIER1_SCOUT"); // missing PCR never vetoes
+  // The older put-writing veto still comes first.
+  const div = fuseChartWithOptionChain(tv, bearSnap(0.4, { corridor: { deltaPCR: 1.8, floorStrike: 25300, roofStrike: 25800 }, futures: { quadrant: "LONG_BUILDUP" } }));
+  assert.equal(div.decision, "VETO_SIGNAL");
+  withPcrEnv({ SYNERGY_PCR_VETO: "false" }, () => assert.equal(fuseChartWithOptionChain(tv, bearSnap(0.4)).decision, "EXECUTE_TIER1_SCOUT"));
+}));
+
+test("extreme-PCR veto: BEAR_TRAP_BUY uses the bull level and is never dispatched (owner 17-Dec-2026)", () => withPcrEnv({}, () => {
+  const tv = { dir: "LONG", grade: "BEAR_TRAP_BUY", close: 26015, sl: 25965, actFloor: 26000 };
+  const bridge = { enabled: true, decisions: getFlowBridgeConfig({}).decisions };
+  for (const pcr of [1.63, 1.9]) {
+    const veto = fuseChartWithOptionChain(tv, bullSnap(pcr));
+    assert.equal(veto.decision, "VETO_EXTREME_PCR", String(pcr));
+    assert.equal(veto.recommendedLots, 0);
+    assert.equal(shouldDispatch(bridge, veto), false);
+  }
+  assert.match(fuseChartWithOptionChain(tv, bullSnap(1.63)).reasoning, /Bear Trap Buy.*PCR=1\.63 ≥ 1\.63/);
+  const ok = fuseChartWithOptionChain(tv, bullSnap(1.62));
+  assert.equal(ok.decision, "EXECUTE_TIER1_SCOUT");
+  assert.equal(shouldDispatch(bridge, ok), true);
+  assert.equal(fuseChartWithOptionChain(tv, bullSnap(0.4)).decision, "EXECUTE_TIER1_SCOUT"); // one-sided
+  assert.equal(fuseChartWithOptionChain(tv, bullSnap(null)).decision, "EXECUTE_TIER1_SCOUT"); // missing PCR never vetoes
+  const div = fuseChartWithOptionChain(tv, bullSnap(1.9, { corridor: { deltaPCR: 0.4, floorStrike: 26000, roofStrike: 26400 }, futures: { quadrant: "SHORT_BUILDUP" } }));
+  assert.equal(div.decision, "VETO_SIGNAL"); // the older call-writing veto still comes first
+  withPcrEnv({ SYNERGY_PCR_VETO: "false" }, () => assert.equal(fuseChartWithOptionChain(tv, bullSnap(1.9)).decision, "EXECUTE_TIER1_SCOUT"));
 }));
 
 test("extreme-PCR veto: env switch and levels", () => {

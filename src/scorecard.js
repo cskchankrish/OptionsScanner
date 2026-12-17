@@ -10,6 +10,7 @@
  *   nifty:sc:events:<date>   append-only list of events (RPUSH, capped at SC_MAX_EVENTS_PER_DAY)
  *   nifty:sc:state:<date>    small change-detection state (previous quadrant, stages seen, …)
  *   nifty:sc:day:<date>      the compact day document written at finalisation
+ *   nifty:sc:flow:<date>     per-minute [minute, PCR, long %] for the hold shadow (src/holdShadow.js)
  *   nifty:sc:eod_pending     the last final EOD verdict waiting for the next session's open
  *
  * Outcomes are measured on NIFTY futures (never the spot index, which freezes 15:15–15:30), using only
@@ -25,6 +26,7 @@ import { measurePlanCall, getPlanDocConfig, PLAN_DOC_ENV_KEYS } from "./planDocS
 import { firstLiveIndex } from "./sessionOpen.js";
 import { isCandidateTelegramEnabled, formatCandidateOutcomeLine } from "./candidateShadow.js";
 import { ivCuts, ivBandOf, IV_BANDS } from "./ivShadow.js";
+import { compactFlowPath } from "./holdShadow.js";
 import { evaluateDayExitRules, formatExitRuleLines } from "./exitRuleShadow.js";
 import { formatCandidatePaperLines, getCandidatePaperConfig } from "./candidatePaper.js";
 import { evaluateDayOverrides, formatOverrideLines } from "./overrideCost.js";
@@ -45,6 +47,7 @@ export const keys = {
   day: (d) => `nifty:sc:day:${d}`,
   dedupe: (d, k) => `nifty:sc:ev:${d}:${k}`,
   dropped: (d) => `nifty:sc:dropped:${d}`,
+  flow: (d) => `nifty:sc:flow:${d}`,
   finLock: (d) => `nifty:sc:finalising:${d}`,
   tgDaily: (d) => `nifty:sc:tg:${d}`,
   tgMorning: (d) => `nifty:sc:tg_eod:${d}`,
@@ -320,6 +323,7 @@ export function buildSignalEvent(fused, nowMs) {
       // Chain ratios at signal time (measurement; pcr drives the VETO_EXTREME_PCR rule of 8-Dec-2026).
       pcr: fused?.liveOptionChainMetrics?.pcr ?? null, deltaPcr: fused?.liveOptionChainMetrics?.deltaPCR ?? null,
       iv: fused?.ivShadow ?? null, // IV shadow (src/ivShadow.js), measurement only
+      flow: fused?.flowShadow ?? null, // hold shadow (src/holdShadow.js), measurement only
     },
     dq: { ok: fused?.decision !== "VETO_STALE_OPTION_CHAIN", text: fused?.snapshotProvenance || null },
   };
@@ -911,7 +915,7 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
 // ─────────────────────────────────────────────────────────────────────────────
 //  Day document, Telegram text, CSV (pure)
 // ─────────────────────────────────────────────────────────────────────────────
-export function buildDayDoc({ date, events, finalEvent, series, settings, dataQuality, cfg = getScorecardConfig(), backfilled = false, notes = [], futuresExpiry = null, nowMs = Date.now() }) {
+export function buildDayDoc({ date, events, finalEvent, series, settings, dataQuality, cfg = getScorecardConfig(), backfilled = false, notes = [], futuresExpiry = null, flowPath = null, nowMs = Date.now() }) {
   const outcomes = {};
   for (const ev of events) outcomes[ev.id] = measureEvent(ev, series, cfg);
   return {
@@ -924,6 +928,7 @@ export function buildDayDoc({ date, events, finalEvent, series, settings, dataQu
     dataQuality: dataQuality ? { state: dataQuality.state, coveragePct: dataQuality.coveragePct, ticksToday: dataQuality.ticksToday, expectedTicks: dataQuality.expectedTicks, gaps: dataQuality.gaps } : null,
     futuresExpiry,
     series,
+    ...(flowPath?.m?.length ? { flowPath } : {}),
     events,
     outcomes,
     eodFinal: finalEvent || null,
@@ -1106,6 +1111,18 @@ export async function recordReading({ store, date, reading, env = process.env })
   }
 }
 
+/** One [minute, PCR, long %] point for the hold shadow. Measurement only; never throws. */
+export async function recordFlowPoint({ store, date, minutes, pcr, longPct, env = process.env }) {
+  try {
+    if (!store || !getScorecardConfig(env).enabled) return { status: "DISABLED" };
+    const len = Number(await store.rpush(keys.flow(date), [minutes, pcr ?? null, longPct ?? null])) || 0;
+    if (len === 1) await store.expire(keys.flow(date), 3 * 86400); // kept in the day document after the close
+    return { status: "OK" };
+  } catch (e) {
+    return { status: "ERROR", error: e?.message };
+  }
+}
+
 /** Records a single event coming from the webhook (signal received, trade/carry exit). */
 export async function recordEvent({ store, date, event, env = process.env }) {
   try {
@@ -1171,7 +1188,9 @@ export async function finaliseDay({ store, date, deps, env = process.env, future
     const dq = deps.computeDataQuality ? deps.computeDataQuality(timeline) : null;
     const nowMs = deps.now ? deps.now() : Date.now();
     const settings = { ...(deps.settings || {}), takenAt: new Date(nowMs).toISOString() };
-    const doc = buildDayDoc({ date, events, finalEvent: final, series, settings, dataQuality: dq, cfg, futuresExpiry: futuresExpiry || final?.futuresExpiry || null, nowMs });
+    let flowPath = null;
+    try { flowPath = compactFlowPath(await store.lrange(keys.flow(date), 0, -1)); } catch (e) { flowPath = null; }
+    const doc = buildDayDoc({ date, flowPath, events, finalEvent: final, series, settings, dataQuality: dq, cfg, futuresExpiry: futuresExpiry || final?.futuresExpiry || null, nowMs });
     let dropped = 0;
     try { dropped = Number(await store.get(keys.dropped(date))) || 0; } catch (e) { dropped = 0; }
     if (dropped) doc.notes = [...doc.notes, `${dropped} event(s) beyond the ${SC_MAX_EVENTS_PER_DAY}/day cap were not recorded`];
