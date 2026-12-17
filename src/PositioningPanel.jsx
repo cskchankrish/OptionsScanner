@@ -1,6 +1,7 @@
 /**
  * Positioning since the open + day type / likely range, inside the Fusion section
- * (payload.positioning, src/optionPositioning.js; payload.dayType, src/dayTypeModel.js).
+ * (payload.positioning, src/optionPositioning.js; payload.dayType, src/dayTypeModel.js;
+ * payload.dayFixed, src/dayRangeFixed.js).
  * Display only: nothing here drives fusion, vetoes, sizing, EOD, carry or an order.
  */
 import React, { useLayoutEffect, useRef, useState } from "react";
@@ -77,6 +78,34 @@ function Range({ d, now, ...p }) {
       <Sub {...p}>Price stayed inside a band like this 8 days in 10, a little less often on expiry days. Half the days it stayed inside {n0(d.band50[0])} – {n0(d.band50[1])}.</Sub>
       <Sub {...p}>Day {d.frozen ? `up to ${d.at}` : "so far"} (thin line): {n0(d.low)} – {n0(d.high)}, {n0(d.rangePts)} pts. India VIX {d.vix}.</Sub>
       {later ? <Sub {...p}>Latest Nifty {n0(later)} (blue mark): {later >= d.band80[0] && later <= d.band80[1] ? "inside" : "outside"} this band. The model stops at 14:45, so this range is its last reading.</Sub> : d.frozen ? <Sub {...p}>The model stops at 14:45, so this range is its last reading.</Sub> : null}
+    </Card>
+  );
+}
+
+/** The 10:00 range: the band never moves, only the price mark does. */
+function FixedRange({ f, now, old, ...p }) {
+  if (f.status !== "OK") return <Card title="Day range, set at 10:00" {...p}><Sub {...p}>{f.status === "MISSED" ? "Not set today: there was no update between 10:00 and 10:15." : "Set at 10:00, then it stays put for the day."}</Sub></Card>;
+  const [a, b] = f.band80;
+  const price = Number(now) > 0 ? Number(now) : null;
+  const pad = (b - a) * 0.08; // room each side, so the band keeps its place while price is inside
+  const lo = Math.min(a - pad, f.lo, price ?? Infinity);
+  const hi = Math.max(b + pad, f.hi, price ?? -Infinity);
+  const x = (v) => `${((v - lo) / (hi - lo)) * 100}%`;
+  const w = (c, d) => `${((d - c) / (hi - lo)) * 100}%`;
+  const blue = p.isDark ? CALLS.dark : CALLS.light;
+  const where = price === null ? null : price > b ? `${n0(price - b)} pts above it` : price < a ? `${n0(a - price)} pts below it` : `inside, ${n0(b - price)} pts from the top and ${n0(price - a)} from the bottom`;
+  return (
+    <Card title={`Day range, set at ${f.at}`} {...p}>
+      <Big {...p}>{n0(a)} – {n0(b)}</Big>
+      <div role="img" aria-label={`80% range ${a} to ${b}, 50% range ${f.band50[0]} to ${f.band50[1]}, since ${f.at} ${f.lo} to ${f.hi}${price === null ? "" : `, Nifty ${price}`}`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
+        <div title={`80%: ${n0(a)} – ${n0(b)}`} style={{ position: "absolute", top: 2, height: 12, left: x(a), width: w(a, b), background: `${blue}44`, borderRadius: 4 }} />
+        <div title={`50%: ${n0(f.band50[0])} – ${n0(f.band50[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(f.band50[0]), width: w(...f.band50), background: blue, borderRadius: 4 }} />
+        {price !== null ? <div title={`Nifty ${n0(price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(price), width: 2, background: p.t.text }} /> : null}
+        <div title={`Since ${f.at}: ${n0(f.lo)} – ${n0(f.hi)}`} style={{ position: "absolute", top: 21, height: 3, left: x(f.lo), width: w(f.lo, f.hi), background: p.t.textMuted, borderRadius: 2 }} />
+      </div>
+      {where ? <Sub {...p}>Nifty {old ? "ended" : "is"} {where}.</Sub> : null}
+      {f.broke ? <Sub {...p}><strong style={{ color: p.t.text }}>Went {f.broke.side === "ABOVE" ? "above" : "below"} this range at {f.broke.at}.</strong> That happens about 2 days in 10, and it does not tell you where price goes next.</Sub>
+        : <Sub {...p}>This does not move. It held to the close about 8 days in 10. Thin line: {n0(f.lo)} – {n0(f.hi)} since {f.at}.</Sub>}
     </Card>
   );
 }
@@ -314,7 +343,7 @@ function Help({ t }) {
   );
 }
 
-export function PositioningPanel({ positioning, dayType, spot, t, isDark, isMobile }) {
+export function PositioningPanel({ positioning, dayType, dayFixed, spot, t, isDark, isMobile }) {
   const [win, setWin] = useState("open");
   const [tab, setTab] = useState("strikes");
   if (!positioning && !dayType) return null;
@@ -339,7 +368,7 @@ export function PositioningPanel({ positioning, dayType, spot, t, isDark, isMobi
         <span style={{ fontSize: isMobile ? 11 : 11.5, color: t.textSub }}>{old ? <strong style={{ color: t.text }}>Last session, {new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}. </strong> : null}{ok ? `${positioning.expiry} expiry, ${positioning.frozen ? "last good reading at" : "at"} ${positioning.at}${behind ? ` (${behind} min old)` : ""}. ` : ""}For information, not a signal</span>
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {old && dayType?.status !== "OK" ? <Card title="Trend or range?" {...p}><Sub {...p}>That session is over. Today's range starts at 09:45 and trend odds at 10:15.</Sub></Card> : <><DayType d={dayType} {...p} /><Range d={dayType} now={spot} {...p} /></>}
+        {old && dayType?.status !== "OK" ? <Card title="Trend or range?" {...p}><Sub {...p}>That session is over. Today's range starts at 09:45 and trend odds at 10:15.</Sub></Card> : <><DayType d={dayType} {...p} />{dayFixed && (!old || dayFixed.status === "OK") ? <FixedRange f={dayFixed} now={spot} old={old} {...p} /> : null}<Range d={dayType} now={spot} {...p} /></>}
         {v ? <Money v={v} label={since} {...p} /> : <Card title="Puts against calls" {...p}><Sub {...p}>{positioning?.message || "Starts with the next live update."}</Sub></Card>}
       </div>
       {v && (

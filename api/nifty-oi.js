@@ -51,6 +51,7 @@ import { BRENT_KEY } from "../src/brentQuote.js";
 import { longPctOf } from "../src/holdShadow.js";
 import { stepPositioning, positioningKey, positioningLastKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
+import { stepFixedRange } from "../src/dayRangeFixed.js";
 
 let cache = {
   data: null,
@@ -3363,6 +3364,13 @@ export async function buildPositioning({ nseBundle, rows, spot, expiry, date, mi
         try { doc = JSON.parse(stored); } catch (e) { doc = null; } // unreadable: start again, labelled as a late start
       }
       const step = stepPositioning({ doc, date, minutes, rows, spot, lotSize: nseBundle?.lotSize, expiry, nowMs });
+      // The range as it stood at 10:00, kept in the same document (no extra Redis calls).
+      try {
+        const q = nseBundle?.allIndices?.data?.[0] || {};
+        const fixed = stepFixedRange({ saved: doc?.dayFixed, dayType: out.dayType, date, minutes, spot, high: q.high, low: q.low });
+        if (step.doc && fixed.status === "OK") step.doc.dayFixed = fixed;
+        if (step.doc || doc?.dayFixed || fixed.status !== "OK") out.dayFixed = fixed; // never show one that was not saved
+      } catch (e) { /* display only */ }
       if (step.doc) await command(["SET", key, JSON.stringify(step.doc), "EX", 259200]);
       // Keep the day's last good readings, so the panel still shows them after 14:45 (day type stops
       // there) and after the close (the expiring chain can stop giving usable figures). To keep Upstash
@@ -4162,7 +4170,7 @@ async function refreshLiveSnapshotCore({
       intradayTimeline: timeline,
       // Crude oil + USDINR (display only). Present only when this refresh's VM push carried them.
       ...(nseBundle?.macro ? { macro: nseBundle.macro } : {}),
-      ...posView, // { positioning, dayType } — display only
+      ...posView, // { positioning, dayType, dayFixed } — display only
       dataQuality,
       turnTracker,
       trapShadow: compactTrapShadow(trapShadow), // display only — nothing server-side reads it
