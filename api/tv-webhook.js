@@ -44,6 +44,14 @@ import {
   isStuckAccepted,
 } from "../src/flowBridge.js";
 import { parseAlgoPnl, algoPnlLines, formatInr, indexMovePts } from "../src/algoPnl.js";
+import {
+  getFlipConfig,
+  evaluateFlip,
+  negationMatchesTrade,
+  paperExitPoints,
+  buildFlowExit,
+  NEGATION_GRADE,
+} from "../src/positionFlip.js";
 import { formatEodCardLines } from "../src/eodCard.js";
 import { recordEvent as scRecordEvent, scStoreFromClient, buildSignalEvent, buildTradeEvent, istOf as scIstOf } from "../src/scorecard.js";
 import { buildCandidateEvent } from "../src/scorecard.js";
@@ -1290,6 +1298,113 @@ async function recordLastExit(redis, exitRecord) {
 }
 
 /**
+ * Closes the open trade for a flip or a negation (src/positionFlip.js). Paper trade: the lock is
+ * released (only if it is still this trade) and a TRADE_EXIT is recorded, archived and sent to
+ * Telegram. Bridge-owned trade: a FLOW_EXIT is sent to the Algo; only an "accepted" answer counts.
+ * @returns {Promise<{ ok: boolean, via: "PAPER"|"FLOW_EXIT", reason: string, exitRecord?: object }>}
+ */
+export async function closeTradeForSignal({ redis, trade, reason, exitPrice, note, config = getFlipConfig(), deps = getWebhookDeps() }) {
+  const nowMs = deps.now();
+  const owned = isBridgeOwned(trade);
+  let flowExit = null;
+  if (owned) {
+    if (!config.flowExitEnabled) return { ok: false, via: "FLOW_EXIT", reason: "FLOW_EXIT is off" };
+    const bridge = getFlowBridgeConfig();
+    if (!bridge.secret || !(config.flowExitUrl || bridge.url)) return { ok: false, via: "FLOW_EXIT", reason: "bridge URL or secret missing" };
+    const built = buildFlowExit({ id: `fx-${nowMs}-${trade.id}`, ts: Math.floor(nowMs / 1000), tradeId: trade.id, reason, refPrice: exitPrice });
+    if (built.error) return { ok: false, via: "FLOW_EXIT", reason: built.error };
+    const out = await dispatchFlowEntry({
+      config: { ...bridge, url: config.flowExitUrl || bridge.url },
+      entry: built.exit,
+      fetchImpl: deps.bridgeFetch,
+      timeoutMs: bridge.timeoutMs,
+    });
+    flowExit = { outcome: out.outcome, reason: out.reason, error: out.error, orderRef: out.orderRef, at: new Date(nowMs).toISOString() };
+    if (out.outcome !== "ACCEPTED" && out.outcome !== "DUPLICATE") {
+      return { ok: false, via: "FLOW_EXIT", reason: `Algo answered ${out.outcome}${out.reason ? ` (${out.reason})` : ""}${out.error ? ` (${out.error})` : ""}`, flowExit };
+    }
+  }
+  if (redis && trade.id) {
+    if (!(await releaseActiveTradeIfOwned(redis, trade.id))) return { ok: false, via: owned ? "FLOW_EXIT" : "PAPER", reason: "the open trade changed meanwhile", flowExit };
+  } else if (redis) {
+    try { await redis.del(ACTIVE_TRADE_KEY); } catch (e) {}
+  }
+  const pts = owned ? null : paperExitPoints(trade, exitPrice);
+  const exitRecord = {
+    type: "TRADE_EXIT",
+    timestamp: new Date(nowMs).toISOString(),
+    istTime: new Date(nowMs).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" }),
+    exitReason: reason,
+    exitPrice: Number(exitPrice) || null,
+    netPnl: pts,
+    pnlBasis: owned ? "ALGO_INR" : "PAPER_INDEX_POINTS",
+    algoOwned: owned,
+    algoPnl: null,
+    trade,
+    decision: "TRADE_CLOSED_FLAT",
+    recommendedLots: 0,
+    reasoning: owned
+      ? `${reason}: close sent to the Algo (FLOW_EXIT accepted). ${note || ""}`.trim()
+      : `${reason}: paper trade closed at ${exitPrice}. Paper result: ${pts >= 0 ? "+" : ""}${pts} index pts. ${note || ""}`.trim(),
+    ...(flowExit ? { flowExit } : {}),
+  };
+  await recordLastExit(redis, exitRecord);
+  if (redis) {
+    try { await redis.lpush("nifty:tv:signals:master_archive", JSON.stringify(exitRecord)); } catch (e) {}
+  }
+  await sendTelegramExitAlert(exitRecord);
+  return { ok: true, via: owned ? "FLOW_EXIT" : "PAPER", reason: "closed", exitRecord };
+}
+
+/** SIGNAL_NEGATED from the negation watcher: close the trade opened by that exact signal. */
+async function handleSignalNegated({ redis, payload, res, istDate }) {
+  const deps = getWebhookDeps();
+  const config = getFlipConfig();
+  let activeTrade = null;
+  if (redis) {
+    try { activeTrade = parseMaybeJson(await redis.get(ACTIVE_TRADE_KEY)); } catch (e) {}
+  }
+  const m = negationMatchesTrade(activeTrade, payload);
+  const record = {
+    type: "SIGNAL_NEGATED",
+    timestamp: new Date(deps.now()).toISOString(),
+    negates: payload.negates ?? null,
+    direction: payload.dir ?? null,
+    barTime: payload.t ?? null,
+    close: Number(payload.close) || null,
+    basisLive: payload.basisLive ?? null,
+    basisFinal: payload.basisFinal ?? null,
+    matchedTradeId: m.match ? activeTrade.id ?? null : null,
+    action: "LOG_ONLY",
+    reasoning: m.match ? "" : `No open trade from this signal (${m.reason}).`,
+  };
+  if (m.match) {
+    if (!config.negationExitEnabled) {
+      record.action = "NOT_CLOSED_DISABLED";
+      record.reasoning = "Negation exit is off (SIGNAL_NEGATION_EXIT_ENABLED). Trade left open.";
+      try { await deps.sendText(`⚠️ *SIGNAL NEGATED* · \`${activeTrade.grade}\` ${activeTrade.direction} @ ${activeTrade.entryPrice}\n• On final data the signal no longer holds. Auto-close is off, so the trade is still open.`); } catch (e) {}
+    } else {
+      const closed = await closeTradeForSignal({ redis, trade: activeTrade, reason: NEGATION_GRADE, exitPrice: Number(payload.close), note: `The ${activeTrade.grade} signal of ${payload.t} no longer held on final data.`, config, deps });
+      record.action = closed.ok ? `CLOSED_${closed.via}` : "CLOSE_FAILED";
+      record.reasoning = closed.ok ? "Trade closed because its signal was negated." : `Could not close: ${closed.reason}. Close it manually.`;
+      if (closed.flowExit) record.flowExit = closed.flowExit;
+      if (!closed.ok) {
+        try { await deps.sendText(`🚨 *SIGNAL NEGATED, CLOSE MANUALLY* · \`${activeTrade.grade}\` ${activeTrade.direction} @ ${activeTrade.entryPrice}\n• ${record.reasoning}`); } catch (e) {}
+      }
+    }
+  }
+  if (redis) {
+    try {
+      await Promise.all([
+        redis.lpush(`nifty:tv:signals:${istDate}`, JSON.stringify(record)),
+        redis.lpush("nifty:tv:signals:master_archive", JSON.stringify(record)),
+      ]);
+    } catch (e) {}
+  }
+  return res.status(200).json({ ok: true, event: "SIGNAL_NEGATED", record });
+}
+
+/**
  * Telegram Exit Notification Helper
  */
 export async function sendTelegramExitAlert(exitRecord) {
@@ -2481,6 +2596,11 @@ export default async function handler(req, res) {
       return res.status(out.status).json(out.body);
     }
 
+    // 1a''. SIGNAL_NEGATED from the negation watcher (src/positionFlip.js): never opens anything.
+    if (payload.grade === NEGATION_GRADE) {
+      return await handleSignalNegated({ redis, payload, res, istDate });
+    }
+
     // 1b. Handle Trade Exit / T1 Scale-Out Webhooks directly from TradingView or Execution Bridge
     const exitGrades = ["TARGET_1_HIT", "TARGET_2_HIT", "BREAKEVEN_STOP", "STOP_LOSS_HIT", "TIME_STOP_EXIT", "MANUAL_CLOSE"];
     if (exitGrades.includes(payload?.grade)) {
@@ -2762,8 +2882,22 @@ export default async function handler(req, res) {
 
           if (activeTrade && activeTrade.active) {
             if (isBridgeOwned(activeTrade)) await checkStuckAcceptedTrade(redis, activeTrade, deps);
-            blockAsActive(activeTrade);
-          } else if (fusedVerdict.decision.startsWith("EXECUTE")) {
+            // Close-and-flip on an opposite signal (src/positionFlip.js; off unless SIGNAL_FLIP_ENABLED).
+            const flip = evaluateFlip({ activeTrade, fused: fusedVerdict });
+            let flipped = false;
+            if (flip.action === "FLIP") {
+              const closed = await closeTradeForSignal({ redis, trade: activeTrade, reason: "FLIP", exitPrice: fusedVerdict.entryPrice, note: `Flipped to ${fusedVerdict.grade} ${fusedVerdict.direction}.`, deps });
+              fusedVerdict.flip = { action: closed.ok ? "FLIPPED" : "FLIP_FAILED", closedTradeId: activeTrade.id ?? null, via: closed.via, reason: closed.ok ? flip.reason : closed.reason };
+              flipped = closed.ok;
+            } else if (flip.action === "REFUSE_FLIP") {
+              fusedVerdict.flip = { action: "FLIP_REFUSED", closedTradeId: null, reason: flip.reason, wouldHaveBeen: fusedVerdict.decision };
+            }
+            if (!flipped) {
+              blockAsActive(activeTrade);
+              if (fusedVerdict.flip) fusedVerdict.reasoning += ` Flip ${fusedVerdict.flip.action === "FLIP_FAILED" ? "failed" : "refused"}: ${fusedVerdict.flip.reason}.`;
+            }
+          }
+          if (fusedVerdict.decision.startsWith("EXECUTE") && (!activeTrade || !activeTrade.active || fusedVerdict.flip?.action === "FLIPPED")) {
             const isHtf = fusedVerdict.timeframe === "125" || fusedVerdict.timeframe === "D" || Number(fusedVerdict.timeframe) >= 60 || fusedVerdict.grade?.includes("SYNERGY");
             const activeTtl = isHtf ? 604800 : 28800; // 7 days for 125m/Daily/Synergy, 8 hours for 15m intraday
             const activeData = {
