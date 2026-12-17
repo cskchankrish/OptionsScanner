@@ -1,0 +1,281 @@
+/**
+ * Swing levels and the "short on rise" paper test (owner 17-Dec-2026). DISPLAY AND MEASUREMENT ONLY:
+ * nothing here feeds a decision, an alert or an order.
+ *
+ * Nifty spot in 15-minute bars, three blocks a day (09:15-11:15, 11:15-13:15, 13:15-15:30), close to 125m
+ * candles. A swing high/low is a block beyond the SWING_N blocks on each side, so it is known SWING_N
+ * blocks later. Short side (the long side is the same on mirrored prices):
+ *   setup    a finished block closes below the last known swing low; once per swing low
+ *   leg      from the highest price since the last known swing high down to the running low
+ *   zone     50% to 78.6% of the leg; a 15m bar reaching 78.6% drops the idea
+ *   entry    price has been in the zone and a 15m bar closes back below 50%: next bar's open
+ *   exits    stop 10 pts above the visit's high, target the leg low, else the close 15 blocks later
+ *   expiry   no entry within 9 blocks of the break
+ * Study on 2023-26 (same rules, 6 pts cost): 26 shorts, +38 pts on average, +/- 78, about 3 in 4 stopped;
+ * 23 longs, -34 pts. Many versions were tried, so the short is a lead, not an edge.
+ */
+export const SWING_N = 4;
+export const SWING_KEY = "nifty:swinglv:v1";
+export const SWING_KEEP_DAYS = 60; // sessions of bars kept
+export const PAPER_FROM = "2026-12-18"; // only breaks after the rules were fixed count
+export const PAPER_COST = 6;
+export const PAPER_MIN_SAMPLE = 30;
+const ZONE_FROM = 0.5;
+const ZONE_TO = 0.786;
+const LIVE_BLOCKS = 9;
+const HOLD_BLOCKS = 15;
+const STOP_PAD = 10;
+const WARM_UP = 30; // blocks: earlier breaks depend on where the stored history starts
+const OPEN_MIN = 555;
+const CASH_CLOSE = 930;
+
+const r2 = (v) => Math.round(v * 100) / 100;
+const num = (v) => (v !== null && v !== undefined && v !== "" && Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
+const blockOf = (m) => (m < 675 ? 0 : m < 795 ? 1 : 2);
+const BLOCK_LAST_BAR = [660, 780, 915];
+const clock = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+/** Timeline ticks ({minutes, spot, futCombinedOI, synthetic}) -> finished bars [m, o, h, l, c, oi]. */
+export function barsFromTicks(ticks) {
+  const t = (Array.isArray(ticks) ? ticks : [])
+    .filter((p) => p && p.synthetic !== true && Number.isFinite(Number(p.minutes)))
+    .map((p) => ({ m: Number(p.minutes), s: num(p.spot), o: num(p.futCombinedOI) })).sort((a, b) => a.m - b.m);
+  if (!t.length) return [];
+  const lastMin = t[t.length - 1].m;
+  const px = t.filter((p) => p.s !== null && p.m >= OPEN_MIN && p.m < CASH_CLOSE);
+  const bars = new Map();
+  px.forEach((p, i) => {
+    // A single bad print (over 0.6% from the middle of its neighbours) is left out.
+    const near = px.slice(Math.max(0, i - 2), i + 3).map((x) => x.s).sort((a, b) => a - b);
+    if (near.length >= 3 && Math.abs(p.s / near[near.length >> 1] - 1) > 0.006) return;
+    const m = OPEN_MIN + 15 * Math.floor((p.m - OPEN_MIN) / 15);
+    const b = bars.get(m);
+    if (!b) bars.set(m, [m, p.s, p.s, p.s, p.s, p.o]);
+    else { b[2] = Math.max(b[2], p.s); b[3] = Math.min(b[3], p.s); b[4] = p.s; b[5] = p.o ?? b[5]; }
+  });
+  return [...bars.values()].filter((b) => lastMin >= b[0] + 14);
+}
+
+/** Compact scorecard series ({m, s, o}) -> the same bars. */
+export const barsFromSeries = (s) => barsFromTicks((s?.m || []).map((minutes, i) => ({ minutes, spot: s.s?.[i], futCombinedOI: s.o?.[i] })));
+
+/**
+ * Minute prices miss the true high and low (by 22 pts on 11-Dec-2026, enough to call a swing low broken
+ * that held). A swing high or low beats SWING_N blocks on each side, more than a day, so it is always
+ * its day's own high or low: put the official ones (swing day summary, NSE index quote) on those bars.
+ * Only a quote that passed its checks carries `source`; without one the bars stay as recorded. When the
+ * day's high or low is the close itself it may be the closing-session print, which no 15m candle traded
+ * (7-Dec-2026: 65 pts above): that side stays as recorded too.
+ */
+export function applyOfficial(bars, spot) {
+  if (!bars?.length || !spot?.source || num(spot.high) === null || num(spot.low) === null) return bars;
+  const hi = spot.high === spot.close ? Math.max(...bars.map((b) => b[2])) : Number(spot.high);
+  const lo = spot.low === spot.close ? Math.min(...bars.map((b) => b[3])) : Number(spot.low);
+  if (hi <= lo) return bars;
+  const fit = (v) => Math.min(hi, Math.max(lo, v));
+  const out = bars.map(([m, o, h, l, c, oi]) => [m, fit(o), fit(h), fit(l), fit(c), oi]);
+  out.reduce((a, b) => (b[2] > a[2] ? b : a))[2] = hi;
+  out.reduce((a, b) => (b[3] < a[3] ? b : a))[3] = lo;
+  return out;
+}
+
+/** days { date: bars } -> flat bars and blocks; dir -1 mirrors prices so one set of rules serves both sides. */
+function build(days, dir) {
+  const B = [];
+  for (const date of Object.keys(days).sort()) {
+    for (const [m, o, h, l, c, oi] of days[date] || []) {
+      B.push(dir > 0 ? { date, m, o, h, l, c, oi } : { date, m, o: -o, h: -l, l: -h, c: -c, oi });
+    }
+  }
+  const K = [];
+  B.forEach((b, i) => {
+    const q = blockOf(b.m);
+    const k = K[K.length - 1];
+    if (k && k.date === b.date && k.q === q) { k.h = Math.max(k.h, b.h); k.l = Math.min(k.l, b.l); k.c = b.c; k.e = i; } else K.push({ date: b.date, q, h: b.h, l: b.l, c: b.c, s: i, e: i });
+  });
+  const tail = K[K.length - 1];
+  const done = tail && B[tail.e].m < BLOCK_LAST_BAR[tail.q] ? K.length - 1 : K.length; // finished blocks
+  const W = Array.from({ length: SWING_N }, (_, i) => i + 1);
+  const H = [];
+  const L = [];
+  for (let i = SWING_N; i + SWING_N < done; i++) {
+    if (W.every((j) => K[i].h >= K[i - j].h && K[i].h > K[i + j].h)) H.push(i);
+    if (W.every((j) => K[i].l <= K[i - j].l && K[i].l < K[i + j].l)) L.push(i);
+  }
+  return { B, K, H, L, done };
+}
+const known = (A, i) => A.filter((x) => x + SWING_N <= i).slice(-2);
+
+/** One short setup (mirrored for longs) from the bar after the break. Mirrored prices in, mirrored out. */
+function follow({ B, K, done }, s) {
+  const lastBlock = s.i + LIVE_BLOCKS;
+  const end = K[Math.min(K.length - 1, lastBlock)].e;
+  let x = s.x;
+  let ext = null;
+  const at = (b) => ({ date: b.date, time: clock(b.m) });
+  for (let j = K[s.i].e + 1; j <= end; j++) {
+    const b = B[j];
+    const mid = x + (s.top - x) * ZONE_FROM;
+    const far = x + (s.top - x) * ZONE_TO;
+    if (b.h >= far) return { state: "DROPPED", low: x, done: at(b) };
+    if (b.h >= mid) ext = ext === null ? b.h : Math.max(ext, b.h);
+    if (ext !== null && b.c < mid) {
+      const stop = ext + STOP_PAD;
+      const e = B[j + 1];
+      if (!e) return { state: "ENTRY_NEXT", low: x, stop, target: x };
+      if (e.o >= stop || e.o <= x) return { state: "DROPPED", low: x, done: at(e) };
+      const k0 = K.findIndex((k) => k.e >= j + 1);
+      const endBlock = k0 + HOLD_BLOCKS;
+      const base = { low: x, entry: e.o, entryAt: at(e), stop, target: x };
+      for (let q = j + 1; q <= K[Math.min(K.length - 1, endBlock)].e; q++) {
+        const z = B[q];
+        if (z.h >= stop) return { ...base, state: "STOP", exit: Math.max(z.o, stop), done: at(z) };
+        if (z.l <= x) return { ...base, state: "TARGET", exit: x, done: at(z) };
+      }
+      if (endBlock < done) { const z = B[K[endBlock].e]; return { ...base, state: "TIME", exit: z.c, done: at(z) }; }
+      return { ...base, state: "OPEN", mark: B[B.length - 1].c };
+    }
+    if (ext === null && b.l < x) x = b.l;
+  }
+  if (lastBlock < done) return { state: "EXPIRED", low: x, done: at(B[end]) };
+  return { state: ext !== null ? "IN_ZONE" : "WAITING", low: x };
+}
+
+/** Every setup of both sides, oldest first. Points are after PAPER_COST. */
+export function findSetups(days, { from = null, warmUp = WARM_UP } = {}) {
+  const out = [];
+  for (const dir of [1, -1]) { // 1: short on rise as is; -1: buy on dip on mirrored prices
+    const d = build(days, dir);
+    const { B, K, H, L, done } = d;
+    const used = new Set();
+    const real = (v) => (v === undefined || v === null ? null : r2(dir * v));
+    for (let i = 10; i < done; i++) {
+      const hs = known(H, i);
+      const ls = known(L, i);
+      if (hs.length < 2 || ls.length < 2) continue;
+      const low = ls[1];
+      if (!(K[i].c < K[low].l) || used.has(low)) continue;
+      used.add(low);
+      if (i < warmUp || (from && K[i].date < from)) continue;
+      const leg = K.slice(hs[1], i + 1);
+      const s = { i, top: Math.max(...leg.map((k) => k.h)), x: Math.min(...leg.map((k) => k.l)) };
+      const f = follow(d, s);
+      // Futures OI at the break against the previous session's last reading (front + next month).
+      const prev = B.slice(0, K[i].e).filter((b) => b.date < K[i].date && b.oi).pop();
+      const now = B.slice(K[i].s, K[i].e + 1).filter((b) => b.oi).pop();
+      const pts = f.exit !== undefined ? f.entry - f.exit - PAPER_COST : f.mark !== undefined ? f.entry - f.mark - PAPER_COST : null;
+      out.push({
+        id: `${dir > 0 ? "S" : "L"}|${K[low].date}|${K[low].q}`, side: dir > 0 ? "SHORT" : "LONG",
+        brokeOn: K[i].date, brokeAt: clock(B[K[i].e].m + 15), level: real(K[low].l), top: real(s.top), low: real(f.low),
+        steps: K[hs[1]].h < K[hs[0]].h, // lower high before a short, higher low before a long
+        oiPct: prev && now ? r2(100 * (now.oi / prev.oi - 1)) : null,
+        state: f.state, entry: real(f.entry), entryAt: f.entryAt || null, stop: real(f.stop), target: real(f.target),
+        exit: real(f.exit), done: f.done || null, pts: pts === null ? null : Math.round(pts * 10) / 10,
+      });
+    }
+  }
+  return out.sort((a, b) => `${a.brokeOn}${a.brokeAt}`.localeCompare(`${b.brokeOn}${b.brokeAt}`));
+}
+
+/** The levels as they stand now, broken or not. side SHORT = sell a rise after a fall. */
+export function currentLevels(days, side = "SHORT", livePrice = null) {
+  const dir = side === "SHORT" ? 1 : -1;
+  const { B, K, H, L, done } = build(days, dir);
+  if (!H.length || !L.length) return { side, status: "WAIT" };
+  const from = K[H[H.length - 1]].s;
+  let t = from;
+  for (let j = from; j < B.length; j++) if (B[j].h > B[t].h) t = j;
+  let n = t + 1 < B.length ? t + 1 : null;
+  if (n !== null) for (let j = n; j < B.length; j++) if (B[j].l < B[n].l) n = j;
+  const live = num(livePrice) === null ? null : dir * Number(livePrice);
+  const price = live ?? B[B.length - 1].c;
+  if (n === null || price > B[t].h) return { side, status: "NO_LEG" };
+  const top = B[t].h;
+  const low = Math.min(B[n].l, price);
+  if ((top - low) / Math.abs(top) < 0.004) return { side, status: "NO_LEG" };
+  const kt = K.findIndex((k) => k.e >= t);
+  const prior = L.filter((x) => x < kt).pop();
+  const level = prior === undefined ? null : K[prior].l;
+  const hit = level === null ? -1 : K.findIndex((k, i) => i > kt && i < done && k.c < level);
+  const mid = low + (top - low) * ZONE_FROM;
+  const far = low + (top - low) * ZONE_TO;
+  const R = (v) => (v === null ? null : r2(dir * v));
+  return {
+    side, status: "OK", price: R(price),
+    top: R(top), topOn: B[t].date, low: R(low), lowOn: low < B[n].l ? null : B[n].date,
+    zone: [R(mid), R(far)], // where the idea starts, and where it is dropped
+    worstStop: R(far + STOP_PAD), target: R(low),
+    worstRr: Math.round(((mid - low) / (far + STOP_PAD - mid)) * 10) / 10,
+    level: R(level), levelOn: prior === undefined ? null : K[prior].date,
+    confirmed: hit >= 0, confirmedOn: hit >= 0 ? K[hit].date : null,
+    dipped: level !== null && hit < 0 && low < level,
+    where: price < mid ? "BEFORE" : price < far ? "IN" : "PAST", toZone: Math.round(Math.abs(mid - price)),
+  };
+}
+
+export const FINISHED = ["TARGET", "STOP", "TIME", "DROPPED", "EXPIRED"];
+const TRADED = ["TARGET", "STOP", "TIME"];
+
+/** Saved results first (kept for good), then anything newer from the bars. */
+export function mergeTrades(saved, fresh) {
+  const by = new Map((Array.isArray(saved) ? saved : []).map((x) => [x.id, x]));
+  for (const x of fresh) if (!by.has(x.id)) by.set(x.id, x);
+  return [...by.values()].sort((a, b) => `${a.brokeOn}${a.brokeAt}`.localeCompare(`${b.brokeOn}${b.brokeAt}`));
+}
+
+export function tallyTrades(trades) {
+  const out = {};
+  for (const side of ["SHORT", "LONG"]) {
+    const m = trades.filter((x) => x.side === side && TRADED.includes(x.state));
+    const total = m.reduce((a, x) => a + x.pts, 0);
+    out[side] = { trades: m.length, wins: m.filter((x) => x.pts > 0).length, total: Math.round(total), avg: m.length ? Math.round(total / m.length) : null, tooFew: m.length < PAPER_MIN_SAMPLE };
+  }
+  return out;
+}
+
+/** Bars for `dates`: missing ones from the scorecard day documents, all set to the official high and low (read only). */
+async function fillDays(stored, dates, { mget, dayKey, officialKey }) {
+  const days = { ...(stored || {}) };
+  const missing = dates.filter((d) => !days[d]);
+  if (missing.length) {
+    const docs = (await mget(missing.map(dayKey))) || [];
+    missing.forEach((d, i) => {
+      const bars = docs[i]?.date === d ? barsFromSeries(docs[i].series) : [];
+      if (bars.length) days[d] = bars;
+    });
+  }
+  const have = dates.filter((d) => days[d]);
+  if (have.length) {
+    const sums = (await mget(have.map(officialKey))) || [];
+    have.forEach((d, i) => { if (sums[i]?.date === d) days[d] = applyOfficial(days[d], sums[i].spot); });
+  }
+  return days;
+}
+
+/** Read for the page: past sessions' bars and the saved paper trades. Writes nothing. */
+export async function readSwing({ get, mget, dayKey, officialKey, dates }) {
+  const doc = await get(SWING_KEY);
+  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [] };
+}
+
+/**
+ * After the close, once a day: add the session's bars and file every finished paper trade for good.
+ * A date already stored returns at once, so a failed minute is simply retried by the next one.
+ */
+export async function saveSwingDay({ store, date, series, dates, dayKey, officialKey }) {
+  try {
+    const doc = await store.get(SWING_KEY);
+    if (doc?.days?.[date]) return { status: "ALREADY" };
+    const bars = barsFromSeries(series);
+    if (!bars.length) return { status: "NO_BARS" };
+    const all = await fillDays({ ...(doc?.days || {}), [date]: bars }, dates, { mget: store.mget, dayKey, officialKey });
+    const keep = Object.keys(all).sort().slice(-SWING_KEEP_DAYS);
+    const days = Object.fromEntries(keep.map((d) => [d, all[d]]));
+    const fresh = findSetups(days, { from: PAPER_FROM }).filter((x) => FINISHED.includes(x.state));
+    const trades = mergeTrades(doc?.trades, fresh);
+    await store.set(SWING_KEY, { days, trades });
+    return { status: "SAVED", days: keep.length, trades: trades.length };
+  } catch (e) {
+    return { status: "ERROR", error: e?.message };
+  }
+}

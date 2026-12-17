@@ -33,7 +33,7 @@ import {
 import { windowCoverage, computeDataQuality, mergeTimelines, hhmm as dqHhmm, DQ_WINDOW_MAX_GAP_MIN } from "../src/dataQuality.js";
 import { getCarryConfig, readCarryAutomation, storeFromCommand as carryStoreFromCommand } from "../src/carryBridge.js";
 import { buildEodCard, formatEodCardLines } from "../src/eodCard.js";
-import { recordReading, recordFlowPoint, completePendingEod, finaliseDay, scStoreFromCommand, settingsSnapshot, SC_CLOSE_MEASURE_MINS, timelineKeysFor } from "../src/scorecard.js";
+import { keys as scKeys, recordReading, recordFlowPoint, completePendingEod, finaliseDay, scStoreFromCommand, settingsSnapshot, SC_CLOSE_MEASURE_MINS, timelineKeysFor } from "../src/scorecard.js";
 import { getTurnConfig } from "../src/turnTracker.js";
 import { evaluateShadowTraps, getTrapShadowConfig, compactTrapShadow } from "../src/trapShadow.js";
 import { PRICE_DEADBAND_PCT, OI_DEADBAND_PCT } from "../src/smartMoneyFusion.js";
@@ -43,7 +43,7 @@ import { describeCarryConfig } from "../src/carryBridge.js";
 export { buildEodCard, formatEodCardLines };
 import { computeTurnTracker, dispatchTurnAlert } from "../src/turnTracker.js";
 import { istParts, getSessionKindForDate, isMuhuratTomorrow, getSessionDayOfWeek } from "../src/marketCalendar.js";
-import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory } from "../src/swingSummary.js";
+import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory, lastDates, swingKeys } from "../src/swingSummary.js";
 import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
@@ -52,6 +52,7 @@ import { longPctOf } from "../src/holdShadow.js";
 import { stepPositioning, positioningKey, positioningLastKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
+import { saveSwingDay } from "../src/swingLevels.js";
 
 let cache = {
   data: null,
@@ -4013,7 +4014,7 @@ async function refreshLiveSnapshotCore({
         });
         await completePendingEod({ store: scStore, today: scDate, timeline, nowMins: scMins, futuresExpiry: futuresMetrics?.expiryDate || null, send: scSend });
         if (scMins >= SC_CLOSE_MEASURE_MINS) {
-          await finaliseDay({
+          const fin = await finaliseDay({
             store: scStore,
             date: scDate,
             futuresExpiry: futuresMetrics?.expiryDate || null,
@@ -4024,6 +4025,16 @@ async function refreshLiveSnapshotCore({
               send: scSend,
             },
           });
+          // Swing levels (src/swingLevels.js): today's 15m bars and finished paper trades, once a day.
+          // Display and measurement only; capped, and a slow minute is retried by the next refresh.
+          if (fin?.doc?.series && (fetchDeadline === null || fetchDeadline - Date.now() > 4000)) {
+            let swTimer;
+            await Promise.race([
+              saveSwingDay({ store: scStore, date: scDate, series: fin.doc.series, dayKey: scKeys.day, officialKey: swingKeys.day, dates: lastDates(scDate, 45).filter((d) => getSessionKindForDate(d) === "WEEKDAY") }),
+              new Promise((resolve) => { swTimer = setTimeout(resolve, 2500); }),
+            ]);
+            clearTimeout(swTimer);
+          }
         }
       } catch (e) {
         console.error("Scorecard error:", e?.message);

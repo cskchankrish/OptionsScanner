@@ -29,6 +29,7 @@ import { OfficialClosePanel } from "./OfficialClosePanel.jsx";
 import { PositioningPanel } from "./PositioningPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
 import { WeeklyOutlookCard, primeWeeklyOutlook } from "./WeeklyOutlookCard.jsx";
+import { SwingLevelsCard } from "./SwingLevelsCard.jsx";
 import { getSessionKind, getSessionKindForDate, isMuhuratTomorrow } from "./marketCalendar.js";
 import { useAutoRefresh } from "./useAutoRefresh.js";
 import { tvSignalTone } from "./tvSignalTone.js";
@@ -2590,6 +2591,8 @@ export function NiftyFlowView({ t, isDark }) {
                 <EodVerdictCard card={eod.card} t={t} isDark={isDark} isMobile={isMobile} />
                 {/* Weekly Outlook — shadow, display only (GET /api/swing; docs/weekly-outlook.md) */}
                 <WeeklyOutlookCard t={t} isDark={isDark} isMobile={isMobile} />
+                {/* Swing levels and the short-on-rise paper test (src/swingLevels.js), display only */}
+                <SwingLevelsCard oiData={oiData} t={t} isDark={isDark} isMobile={isMobile} />
                 <details open={!eod.card} style={{ marginBottom: 8 }}>
                   <summary style={{ cursor: "pointer", fontSize: isMobile ? 11.5 : 12.5, fontWeight: 800, color: t.textSub, padding: "4px 0", marginBottom: 6 }}>
                     Full EOD audit and detail

@@ -1,0 +1,145 @@
+/**
+ * Swing levels: short-on-rise and buy-on-dip zones with stop and target, plus the paper test
+ * (src/swingLevels.js). Past sessions come once from GET /api/swing?levels=1; today's bars are built
+ * here from the live timeline. Display only: nothing here feeds a decision, an alert or an order.
+ */
+import React, { useEffect, useMemo, useState } from "react";
+import { barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, PAPER_FROM, PAPER_MIN_SAMPLE } from "./swingLevels.js";
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-IN"));
+const day = (iso) => (iso ? `${Number(iso.slice(8))} ${MONTHS[Number(iso.slice(5, 7)) - 1]}` : "");
+const signed = (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(Math.round(v)).toLocaleString("en-IN")}`;
+
+/** "17-Dec-2026 15:45:20" -> "2026-12-17" */
+export function isoOfStamp(s) {
+  const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})/.exec(String(s || ""));
+  const mon = m ? MONTHS.findIndex((x) => x.toLowerCase() === m[2].toLowerCase()) : -1;
+  return mon < 0 ? null : `${m[3]}-${String(mon + 1).padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+}
+
+const STATE = {
+  WAITING: "waiting for price to reach the zone", IN_ZONE: "in the zone, waiting for a rejection", ENTRY_NEXT: "rejected, entry at the next 15m candle",
+  OPEN: "open", TARGET: "target hit", STOP: "stopped", TIME: "closed after 5 days", DROPPED: "dropped, no trade", EXPIRED: "never triggered, no trade",
+};
+
+function Side({ lv, t, isDark, isMobile }) {
+  const short = lv.side === "SHORT";
+  const tint = short ? (isDark ? "#f87171" : "#dc2626") : (isDark ? "#4ade80" : "#15803d");
+  const sub = { fontSize: isMobile ? 11.5 : 12, color: t.textSub, lineHeight: 1.5, marginTop: 4 };
+  const ok = lv.status === "OK";
+  const [a, b] = ok ? lv.zone : [];
+  const rows = !ok ? [] : [
+    ["Zone", `${n0(a)} – ${n0(b)}`],
+    ["Entry", `A 15m candle enters the zone, then closes back ${short ? "below" : "above"} ${n0(a)}`],
+    ["Stop", `10 pts ${short ? "above the high" : "below the low"} of that visit, ${n0(lv.worstStop)} at worst`],
+    ["Target", `${n0(lv.target)} (${short ? "the low" : "the high"}${lv.lowOn ? ` of ${day(lv.lowOn)}` : ""})`],
+    ["R:R", `${lv.worstRr} with the widest stop, better with a tighter one`],
+  ];
+  return (
+    <div style={{ flex: "1 1 280px", minWidth: 0, border: `1px solid ${t.border}`, borderRadius: 8, padding: isMobile ? "10px 12px" : "12px 14px" }}>
+      <div style={{ fontSize: isMobile ? 12.5 : 13.5, fontWeight: 800, color: tint }}>{short ? "Short on rise" : "Buy on dip"}</div>
+      {!ok ? <div style={sub}>{lv.status === "WAIT" ? "Not enough sessions recorded yet." : `No clear ${short ? "fall" : "rise"} to measure right now.`}</div> : (
+        <>
+          <div style={sub}>{short ? "Fall" : "Rise"} from {n0(lv.top)} ({day(lv.topOn)}) to {n0(lv.low)}{lv.lowOn ? ` (${day(lv.lowOn)})` : ""}.</div>
+          <table style={{ width: "100%", borderCollapse: "collapse", marginTop: 6 }}>
+            <tbody>
+              {rows.map(([k, v]) => (
+                <tr key={k}>
+                  <th scope="row" style={{ textAlign: "left", fontSize: 11.5, fontWeight: 700, color: t.textMuted, padding: "4px 10px 4px 0", verticalAlign: "top", whiteSpace: "nowrap" }}>{k}</th>
+                  <td style={{ fontSize: k === "Zone" ? 15 : 12, fontWeight: k === "Zone" ? 800 : 500, color: t.text, padding: "4px 0", lineHeight: 1.4 }}>{v}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div style={sub}>Nifty {n0(lv.price)} is {lv.where === "BEFORE" ? `${n0(lv.toZone)} pts away from the zone` : lv.where === "IN" ? "inside the zone" : "past the zone, so this idea is over"}.</div>
+          {lv.level !== null ? (
+            <div style={sub}>
+              <strong style={{ color: t.text }}>{short ? "Breakdown" : "Breakout"} {lv.confirmed ? `confirmed on ${day(lv.confirmedOn)}` : "not confirmed"}.</strong>{" "}
+              {lv.confirmed ? `A 2-hour candle closed ${short ? "below" : "above"} ${n0(lv.level)}.` : `It needs a 2-hour candle to close ${short ? "below" : "above"} ${n0(lv.level)} (${day(lv.levelOn)} ${short ? "low" : "high"})${lv.dipped ? "; price went past it but did not close there" : ""}.`}
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+let cache = null; // { at, body } shared across remounts
+
+export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
+  const [past, setPast] = useState(cache?.body || null);
+  const [failed, setFailed] = useState(false);
+  const today = isoOfStamp(oiData?.timestamp);
+  useEffect(() => {
+    let on = true;
+    const load = async () => {
+      if (cache && Date.now() - cache.at < 30 * 60000) return;
+      try {
+        const r = await fetch("/api/swing?levels=1");
+        const j = await r.json();
+        if (!j?.ok || !j.days) throw new Error("no data");
+        cache = { at: Date.now(), body: j };
+        if (on) { setPast(j); setFailed(false); }
+      } catch (e) { if (on) setFailed(true); }
+    };
+    load();
+    const id = setInterval(load, 5 * 60000);
+    return () => { on = false; clearInterval(id); };
+  }, []);
+
+  const view = useMemo(() => {
+    if (!past) return null;
+    try {
+      const days = { ...past.days };
+      if (today && !days[today]) {
+        const bars = barsFromTicks(oiData?.intradayTimeline);
+        if (bars.length) days[today] = bars;
+      }
+      const trades = mergeTrades(past.trades, findSetups(days, { from: PAPER_FROM }));
+      return { short: currentLevels(days, "SHORT", oiData?.spotPrice), long: currentLevels(days, "LONG", oiData?.spotPrice), trades, tally: tallyTrades(trades) };
+    } catch (e) { return null; }
+  }, [past, today, oiData?.timestamp]);
+
+  const p = { t, isDark, isMobile };
+  const small = { fontSize: isMobile ? 11.5 : 12, color: t.textSub, lineHeight: 1.5 };
+  return (
+    <div data-testid="swing-levels" style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 10, padding: isMobile ? 12 : 14, marginBottom: 10 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+        <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 800, color: t.text }}>Swing levels</span>
+        <span style={small}>For information, not a signal. No orders.</span>
+      </div>
+      {!view ? <div style={small}>{failed ? "Could not load past sessions. It tries again in a few minutes." : "Loading past sessions…"}</div> : (
+        <>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Side lv={view.short} {...p} /><Side lv={view.long} {...p} /></div>
+          <div style={{ ...small, marginTop: 10 }}>
+            <strong style={{ color: t.text }}>Not proven.</strong> On 2023–26 data, the short made about +38 pts a trade over only 26 trades, and about 3 in 4 hit the stop. The dip buy lost about 34 pts a trade.
+          </div>
+          <div style={{ fontSize: 12.5, fontWeight: 800, color: t.text, margin: "10px 0 2px" }}>Paper test since {day(PAPER_FROM)}</div>
+          <div style={small}>
+            {[["SHORT", "Short on rise"], ["LONG", "Buy on dip"]].map(([k, l]) => {
+              const s = view.tally[k];
+              return <div key={k}>{l}: {s.trades ? `${s.trades} finished, ${s.wins} won, ${signed(s.total)} pts in total (${signed(s.avg)} each)${s.tooFew ? `. Too few to judge, needs ${PAPER_MIN_SAMPLE}` : ""}.` : "no finished trades yet."}</div>;
+            })}
+            <div>Only breaks confirmed by a 2-hour close count. Nifty points after 6 pts of cost, not option rupees.</div>
+          </div>
+          {view.trades.length ? (
+            <div style={{ overflowX: "auto", marginTop: 6 }}>
+              <table style={{ width: "100%", minWidth: 620, borderCollapse: "collapse", fontSize: 12, color: t.text }}>
+                <thead><tr>{["Break", "Status", "Entry", "Stop", "Target", "Futures OI", "Points"].map((h) => <th key={h} style={{ textAlign: "left", padding: "5px 10px 5px 0", color: t.textMuted, fontSize: 11, whiteSpace: "nowrap" }}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {view.trades.slice(-10).reverse().map((x) => (
+                    <tr key={x.id} style={{ borderTop: `1px solid ${t.border}` }}>
+                      {[`${day(x.brokeOn)} ${x.side === "SHORT" ? "below" : "above"} ${n0(x.level)}`, STATE[x.state] || x.state, n0(x.entry), n0(x.stop), n0(x.target),
+                        x.oiPct === null ? "—" : `${x.oiPct > 0 ? "+" : ""}${x.oiPct}%`, x.pts === null ? "—" : signed(x.pts)].map((v, i) => <td key={i} style={{ padding: "6px 10px 6px 0", verticalAlign: "top" }}>{v}</td>)}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}

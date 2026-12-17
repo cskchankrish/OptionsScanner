@@ -8,20 +8,25 @@
  * per-regime tally. Public and read-only: no writes, no NSE call, no Telegram. Closed weekend
  * dates are skipped. See docs/weekly-outlook.md.
  *
+ * GET /api/swing?levels=1 returns only the past sessions' 15-minute bars and the saved paper trades for
+ * the Swing levels card (src/swingLevels.js). Read-only.
+ *
  * GET /api/swing?official=1 is the one exception: it also runs catchUpOfficialAlert, which sends
  * today's or yesterday's official close verdict to Telegram if its push-time alert never went out
  * (one NX claim per date, so it is sent once however often the dashboard reads it).
  */
-import { getSwingConfig, loadSwingHistory, lastDates } from "../src/swingSummary.js";
+import { swingKeys, getSwingConfig, loadSwingHistory, lastDates } from "../src/swingSummary.js";
 import { computeWeeklyOutlook, computeOutlookSeries, evaluateOutlookOutcome, getOutlookConfig, REGIMES, OUTLOOK_HIT_RULES, OUTLOOK_HORIZON_RULE, OUTLOOK_VERSION } from "../src/weeklyOutlook.js";
 import { istOf, keys as scKeys } from "../src/scorecard.js";
 import { profileFromSeries } from "../src/volumeProfile.js";
 import { getSessionKindForDate } from "../src/marketCalendar.js";
 import { evaluateSetupOutcome, tallySetups, getSetupConfig } from "../src/outlookSetups.js";
+import { readSwing, PAPER_FROM } from "../src/swingLevels.js";
 import { OFFICIAL_KEYS, OFFICIAL_SEND_OPTS, catchUpOfficialAlert } from "../src/officialOi.js";
 
 export const SWING_API_DEFAULT_DAYS = 30;
 export const SWING_API_MAX_DAYS = 120;
+export const SWING_LEVEL_DAYS = 45; // calendar days of sessions for the Swing levels card
 
 async function defaultDeps() {
   const { redisRestCommand } = await import("./nifty-oi.js");
@@ -30,6 +35,7 @@ async function defaultDeps() {
   return {
     now: () => Date.now(),
     mget: (ks) => store.mget(ks),
+    get: (k) => store.get(k),
     env: () => process.env,
     // Official close alert catch-up only (one SET NX per read; a send at most once per date).
     setNx: async (k, v, ttl) => (await import("./nifty-oi.js")).redisRestSetNx(k, v, ttl),
@@ -100,6 +106,15 @@ export function createSwingHandler(overrides = {}) {
         alert = await catchUpOfficialAlert(official, { todayIso: istOf(nowMs).date, nowMs, setNx: deps.setNx, del: deps.del, mget: deps.mget, sendText: deps.sendText });
       }
       return res.status(200).json({ ok: true, official, alert: alert.status });
+    }
+    if (String(req.query?.levels || "") === "1") {
+      try {
+        const dates = lastDates(istOf(deps.now()).date, SWING_LEVEL_DAYS).filter((d) => getSessionKindForDate(d) === "WEEKDAY");
+        const { days, trades } = await readSwing({ get: deps.get, mget: deps.mget, dayKey: scKeys.day, officialKey: swingKeys.day, dates });
+        return res.status(200).json({ ok: true, paperFrom: PAPER_FROM, days, trades });
+      } catch (e) {
+        return res.status(200).json({ ok: false, error: "store unavailable" });
+      }
     }
     const swingCfg = getSwingConfig(env);
     const n = clampDays(req.query?.days);
