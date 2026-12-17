@@ -3,7 +3,7 @@
  * (payload.positioning, src/optionPositioning.js; payload.dayType, src/dayTypeModel.js).
  * Display only: nothing here drives fusion, vetoes, sizing, EOD, carry or an order.
  */
-import React, { useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 
 const CALLS = { light: "#2a78d6", dark: "#3987e5" };
 const PUTS = { light: "#eb6834", dark: "#d95926" };
@@ -110,10 +110,10 @@ function Money({ v, label, ...p }) {
 }
 
 function LegCells({ leg, flip, max, color, t, isMobile }) {
-  if (!leg) return isMobile ? <><td /><td /></> : <><td /><td /><td /></>;
+  if (!leg) return <><td /><td /><td /></>;
   const num = { textAlign: "right", fontVariantNumeric: "tabular-nums", padding: "4px 6px", whiteSpace: "nowrap" };
   const bar = (
-    <td key="b" style={{ ...num, width: isMobile ? "32%" : "24%" }}>
+    <td key="b" style={isMobile ? num : { ...num, width: "24%" }}>
       <div style={{ display: "flex", justifyContent: "flex-start", alignItems: "center", gap: 5, flexDirection: flip ? "row" : "row-reverse" }}>
         <div style={{ width: `${Math.max(leg.cr ? 2 : 0, (Math.abs(leg.cr) / max) * 45)}%`, height: 8, background: color, borderRadius: flip ? "0 4px 4px 0" : "4px 0 0 4px" }} />
         <span style={{ color: t.text }}>{leg.cr ? <span aria-hidden style={{ color: leg.cr > 0 ? UP : DOWN }}>{leg.cr > 0 ? "▲" : "▼"} </span> : null}{sgn(leg.cr)}</span>
@@ -122,36 +122,107 @@ function LegCells({ leg, flip, max, color, t, isMobile }) {
   );
   const oi = <td key="o" style={num} title={`Open interest ${n0(leg.oi)} lots`}>{lots(leg.dOi)}</td>;
   const read = <td key="r" style={{ ...num, textAlign: flip ? "left" : "right", color: t.textSub }} title={`Premium ${leg.ltp ?? "—"} (${leg.dPrem > 0 ? "+" : ""}${leg.dPrem})`}>{READ[leg.cls] || (leg.dOi ? "Unclear" : "No change")}</td>;
-  if (isMobile) return flip ? <>{bar}{oi}</> : <>{oi}{bar}</>;
   return flip ? <>{bar}{oi}{read}</> : <>{read}{oi}{bar}</>;
+}
+
+// Share of one side's width. Delta + OI fill the side at rest and OI + Read fill it at full swipe, so no
+// half-cut number is ever left beside the strike at either end.
+const PHONE_COLS = { read: 64, oi: 36, delta: 64 };
+const PHONE_TOTAL = PHONE_COLS.read + PHONE_COLS.oi + PHONE_COLS.delta;
+const PHONE_ROW = 28;
+
+/**
+ * Phone layout: the strike stays in the middle and the two sides are separate scrollers that mirror each
+ * other, so one swipe brings the Read column of calls and puts into view together.
+ */
+function PhoneStrikes({ table, atm, max, t, isDark }) {
+  const c = isDark ? "dark" : "light";
+  const calls = useRef(null);
+  const puts = useRef(null);
+  const driver = useRef(null); // the side being touched; the other side's own scroll events are ignored
+  const shift = useRef(0); // px moved out from the strike, the same on both sides
+  const place = (side) => {
+    const el = side === "calls" ? calls.current : puts.current;
+    if (el) el.scrollLeft = side === "calls" ? el.scrollWidth - el.clientWidth - shift.current : shift.current;
+  };
+  useLayoutEffect(() => {
+    const both = () => { place("calls"); place("puts"); };
+    both(); // calls start scrolled to the strike
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const seen = new ResizeObserver(both); // also the first real size, when the tab was hidden at mount
+    seen.observe(calls.current);
+    return () => seen.disconnect();
+  }, []);
+  const onScroll = (side) => (e) => {
+    if (driver.current !== side) return;
+    const el = e.currentTarget;
+    shift.current = Math.max(0, side === "calls" ? el.scrollWidth - el.clientWidth - el.scrollLeft : el.scrollLeft);
+    place(side === "calls" ? "puts" : "calls");
+  };
+  const th = { padding: "4px 6px", fontWeight: 600, color: t.textSub, textAlign: "right", whiteSpace: "nowrap" };
+  const row = (r) => ({ height: PHONE_ROW, borderBottom: `1px solid ${t.border}`, background: r.k === atm ? (isDark ? "#1e293b" : "#f1f5f9") : "transparent" });
+  const tbl = { borderCollapse: "collapse", tableLayout: "fixed", fontSize: 11, color: t.text, width: "100%" };
+  const heads = [["Read", "read"], ["OI ±", "oi"], ["Delta, ₹ Cr", "delta"]];
+  const side = (name, leg, flip, color) => {
+    const cols = flip ? [...heads].reverse() : heads;
+    const take = () => { driver.current = name; };
+    return (
+      <div ref={flip ? puts : calls} role="region" aria-label={`${flip ? "Puts" : "Calls"} by strike, scrolls sideways`} tabIndex={0}
+        onScroll={onScroll(name)} onTouchStart={take} onPointerDown={take} onWheel={take} onKeyDown={take}
+        style={{ overflowX: "auto", overflowY: "hidden", overscrollBehaviorX: "contain", scrollbarWidth: "none", minWidth: 0 }}>
+        <table style={{ ...tbl, width: `${PHONE_TOTAL}%` }}>
+          <colgroup>{cols.map(([, k]) => <col key={k} style={{ width: `${(PHONE_COLS[k] / PHONE_TOTAL) * 100}%` }} />)}</colgroup>
+          <thead><tr style={{ height: PHONE_ROW, borderBottom: `1px solid ${t.border}` }}>{cols.map(([l, k]) => <th key={k} style={{ ...th, textAlign: flip && k !== "oi" ? "left" : "right" }}>{l}</th>)}</tr></thead>
+          <tbody>{table.map((r) => <tr key={r.k} style={row(r)}><LegCells leg={r[leg]} flip={flip} max={max} color={color} t={t} isMobile /></tr>)}</tbody>
+        </table>
+      </div>
+    );
+  };
+  return (
+    <div>
+      <div style={{ fontSize: 11, color: t.textSub, marginBottom: 4 }}>Swipe either side to see how each strike reads. Both sides move together.</div>
+      <div data-testid="phone-strikes" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 50px minmax(0, 1fr)" }}>
+        <div style={{ ...th, fontSize: 11, textAlign: "center" }}><span style={{ color: CALLS[c] }}>■</span> Calls</div>
+        <div />
+        <div style={{ ...th, fontSize: 11, textAlign: "center" }}><span style={{ color: PUTS[c] }}>■</span> Puts</div>
+        {side("calls", "CE", false, CALLS[c])}
+        <table style={tbl}>
+          <thead><tr style={{ height: PHONE_ROW, borderBottom: `1px solid ${t.border}` }}><th style={{ ...th, textAlign: "center", padding: "4px 0" }}>Strike</th></tr></thead>
+          <tbody>{table.map((r) => <tr key={r.k} style={row(r)}><td style={{ textAlign: "center", fontWeight: 700, padding: "4px 0" }}>{r.k}</td></tr>)}</tbody>
+        </table>
+        {side("puts", "PE", true, PUTS[c])}
+      </div>
+    </div>
+  );
 }
 
 function Strikes({ v, spot, t, isDark, isMobile }) {
   const c = isDark ? "dark" : "light";
   const max = Math.max(1, ...v.table.flatMap((r) => [Math.abs(r.CE?.cr || 0), Math.abs(r.PE?.cr || 0)]));
   const atm = v.table.reduce((a, r) => (Math.abs(r.k - spot) < Math.abs(a - spot) ? r.k : a), v.table[0]?.k);
+  if (isMobile) return <PhoneStrikes table={v.table} atm={atm} max={max} t={t} isDark={isDark} />;
   const th = { padding: "4px 6px", fontWeight: 600, color: t.textSub, textAlign: "right", whiteSpace: "nowrap" };
   return (
     <div style={{ overflowX: "auto" }}>
-      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: isMobile ? 11 : 12, color: t.text }}>
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, color: t.text }}>
         <thead>
           <tr>
-            <th colSpan={isMobile ? 2 : 3} style={{ ...th, textAlign: "center" }}><span style={{ color: CALLS[c] }}>■</span> Calls</th>
+            <th colSpan={3} style={{ ...th, textAlign: "center" }}><span style={{ color: CALLS[c] }}>■</span> Calls</th>
             <th />
-            <th colSpan={isMobile ? 2 : 3} style={{ ...th, textAlign: "center" }}><span style={{ color: PUTS[c] }}>■</span> Puts</th>
+            <th colSpan={3} style={{ ...th, textAlign: "center" }}><span style={{ color: PUTS[c] }}>■</span> Puts</th>
           </tr>
           <tr style={{ borderBottom: `1px solid ${t.border}` }}>
-            {!isMobile && <th style={th}>Read</th>}<th style={th}>{isMobile ? "OI ±" : "OI change (lots)"}</th><th style={th}>Delta, ₹ Cr</th>
+            <th style={th}>Read</th><th style={th}>OI change (lots)</th><th style={th}>Delta, ₹ Cr</th>
             <th style={{ ...th, textAlign: "center" }}>Strike</th>
-            <th style={{ ...th, textAlign: "left" }}>Delta, ₹ Cr</th><th style={th}>{isMobile ? "OI ±" : "OI change (lots)"}</th>{!isMobile && <th style={{ ...th, textAlign: "left" }}>Read</th>}
+            <th style={{ ...th, textAlign: "left" }}>Delta, ₹ Cr</th><th style={th}>OI change (lots)</th><th style={{ ...th, textAlign: "left" }}>Read</th>
           </tr>
         </thead>
         <tbody>
           {v.table.map((r) => (
             <tr key={r.k} style={{ borderBottom: `1px solid ${t.border}`, background: r.k === atm ? (isDark ? "#1e293b" : "#f1f5f9") : "transparent" }}>
-              <LegCells leg={r.CE} max={max} color={CALLS[c]} t={t} isMobile={isMobile} />
-              <td style={{ textAlign: "center", fontWeight: 700, padding: "4px 6px", whiteSpace: "nowrap" }}>{r.k}{r.k === atm && !isMobile ? " · now" : ""}</td>
-              <LegCells leg={r.PE} flip max={max} color={PUTS[c]} t={t} isMobile={isMobile} />
+              <LegCells leg={r.CE} max={max} color={CALLS[c]} t={t} />
+              <td style={{ textAlign: "center", fontWeight: 700, padding: "4px 6px", whiteSpace: "nowrap" }}>{r.k}{r.k === atm ? " · now" : ""}</td>
+              <LegCells leg={r.PE} flip max={max} color={PUTS[c]} t={t} />
             </tr>
           ))}
         </tbody>
