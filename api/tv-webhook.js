@@ -65,6 +65,7 @@ import {
 } from "../src/candidateShadow.js";
 import { ivShadowFromSnapshot } from "../src/ivShadow.js";
 import { flowShadowOf } from "../src/holdShadow.js";
+import { dayRangeNote, dayRangeLine } from "../src/dayRangeNote.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
 async function scRecord(redis, event) {
@@ -1177,6 +1178,12 @@ export function formatTelegramAlert(fused) {
 
   if (fused.snapshotProvenance && fused.decision !== "LOG_ONLY") {
     lines.splice(Math.min(3, lines.length), 0, `• *Option-Chain Snapshot:* ${mdEscape(fused.snapshotProvenance)}`);
+  }
+
+  const rangeLine = dayRangeLine(fused.dayRange);
+  if (rangeLine && fused.decision !== "LOG_ONLY" && fused.decision !== "VETO_STALE_OPTION_CHAIN") {
+    const at = lines.findIndex((l) => l.includes("Verdict:*"));
+    lines.splice(at === -1 ? lines.length : at, 0, rangeLine);
   }
 
   if (fused.openCarry) lines.push(describeOpenCarry(fused.openCarry));
@@ -2702,6 +2709,8 @@ export default async function handler(req, res) {
         fusedVerdict.ivShadow = ivShadowFromSnapshot(liveScanner);
         // Hold shadow (same: measurement only), taken before the staleness and one-position checks below.
         fusedVerdict.flowShadow = flowShadowOf(liveScanner, fusedVerdict.decision, getSynergyPcrVetoConfig());
+        // T1 against today's likely range: a Telegram line and a stored field, read by no decision.
+        if (isActionable) fusedVerdict.dayRange = dayRangeNote(liveScanner?.dayType, fusedVerdict.target1Price, istDate);
 
         // 4. Enforce Baseline Paper Trading Policy (Traps & High-Conviction Synergy)
         const snapshotAgeSec = fusedVerdict.liveOptionChainMetrics.snapshotAgeSec;

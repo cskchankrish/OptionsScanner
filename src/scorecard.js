@@ -324,6 +324,7 @@ export function buildSignalEvent(fused, nowMs) {
       pcr: fused?.liveOptionChainMetrics?.pcr ?? null, deltaPcr: fused?.liveOptionChainMetrics?.deltaPCR ?? null,
       iv: fused?.ivShadow ?? null, // IV shadow (src/ivShadow.js), measurement only
       flow: fused?.flowShadow ?? null, // hold shadow (src/holdShadow.js), measurement only
+      dayRange: fused?.dayRange ?? null, // T1 against the day's likely range (src/dayRangeNote.js), information only
     },
     dq: { ok: fused?.decision !== "VETO_STALE_OPTION_CHAIN", text: fused?.snapshotProvenance || null },
   };

@@ -472,6 +472,21 @@ test("conversion: MANUAL_CLOSE with reason 'converted to carry' closes the intra
 const bearAlert = { secret: SECRET, sym: "NSE:NIFTY", tf: "15", dir: "SHORT", grade: "SYNERGY_BEAR", close: 24960, sl: 25025, cappedSl: 25025, rDist: 65, t1Dist: 65, t2Dist: 130 };
 const freshSnap = () => JSON.stringify({ snapshotAt: Date.now() - 10_000, snapshotSource: "poller", corridor: { deltaPCR: 0.6, floorStrike: 24700, roofStrike: 25200 }, futures: { quadrant: "SHORT_BUILDUP" }, smartMoneyFusion: { primaryScenario: "MIXED_FLOW", actionTag: "NEUTRAL" } });
 
+for (const withRange of [true, false]) {
+  test(`day-range line, end to end (${withRange ? "range in the snapshot" : "no range"}): same decision and one order`, hook({
+    env: { FLOW_BRIDGE_ENABLED: "true", FLOW_BRIDGE_URL: URL_, FLOW_BRIDGE_SECRET: HMAC_KEY },
+  }, async ({ redis, calls }) => {
+    const dayType = { status: "OK", date: webhook.getIstDateString(), band50: [24920, 25000], band80: [24900, 25020] };
+    redis.store["nifty:flow:latest"] = JSON.stringify({ ...JSON.parse(freshSnap()), ...(withRange ? { dayType } : {}) });
+    const r = await post(bearAlert);
+    assert.equal(r.body.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+    assert.equal(calls.length, 1);
+    assert.ok(!JSON.stringify(calls).includes("dayRange"), "never sent to the Algo");
+    assert.equal(r.body.fusedVerdict.dayRange?.zone ?? null, withRange ? "OUTSIDE_80" : null); // T1 24895
+    assert.equal(webhook.formatTelegramAlert(r.body.fusedVerdict).includes("outside today's likely range"), withRange);
+  }));
+}
+
 test("an open carry does NOT block intraday validation, and is shown in the alert and the status GET", hook({
   initial: { [CK]: openCarry("FILLED", { contract: "NIFTY17NOV2624000PE" }), "nifty:flow:latest": freshSnap() },
   env: { FLOW_BRIDGE_ENABLED: "true", FLOW_BRIDGE_URL: URL_, FLOW_BRIDGE_SECRET: HMAC_KEY },
