@@ -112,21 +112,25 @@ function follow({ B, K, done }, s) {
   const end = K[Math.min(K.length - 1, lastBlock)].e;
   let x = s.x;
   let ext = null;
+  let touch = null;
   const at = (b) => ({ date: b.date, time: clock(b.m) });
+  // The zone visit, for PCR after the close: first bar at 50%, last bar of the visit, how it ended.
+  const visit = (j, how) => ({ how, from: { date: B[touch ?? j].date, m: B[touch ?? j].m }, to: { date: B[j].date, m: B[j].m } });
   for (let j = K[s.i].e + 1; j <= end; j++) {
     const b = B[j];
     const mid = x + (s.top - x) * ZONE_FROM;
     const far = x + (s.top - x) * ZONE_TO;
-    if (b.h >= far) return { state: "DROPPED", low: x, done: at(b) };
-    if (b.h >= mid) ext = ext === null ? b.h : Math.max(ext, b.h);
+    if (b.h >= far) return { state: "DROPPED", low: x, done: at(b), visit: visit(j, "RAN_THROUGH") };
+    if (b.h >= mid) { ext = ext === null ? b.h : Math.max(ext, b.h); if (touch === null) touch = j; }
     if (ext !== null && b.c < mid) {
       const stop = ext + STOP_PAD;
       const e = B[j + 1];
-      if (!e) return { state: "ENTRY_NEXT", low: x, stop, target: x };
-      if (e.o >= stop || e.o <= x) return { state: "DROPPED", low: x, done: at(e) };
+      const v = visit(j, "REJECTED");
+      if (!e) return { state: "ENTRY_NEXT", low: x, stop, target: x, visit: v };
+      if (e.o >= stop || e.o <= x) return { state: "DROPPED", low: x, done: at(e), visit: v };
       const k0 = K.findIndex((k) => k.e >= j + 1);
       const endBlock = k0 + HOLD_BLOCKS;
-      const base = { low: x, entry: e.o, entryAt: at(e), stop, target: x };
+      const base = { low: x, entry: e.o, entryAt: at(e), stop, target: x, visit: v };
       for (let q = j + 1; q <= K[Math.min(K.length - 1, endBlock)].e; q++) {
         const z = B[q];
         if (z.h >= stop) return { ...base, state: "STOP", exit: Math.max(z.o, stop), done: at(z) };
@@ -137,7 +141,7 @@ function follow({ B, K, done }, s) {
     }
     if (ext === null && b.l < x) x = b.l;
   }
-  if (lastBlock < done) return { state: "EXPIRED", low: x, done: at(B[end]) };
+  if (lastBlock < done) return { state: "EXPIRED", low: x, done: at(B[end]), ...(touch !== null ? { visit: visit(end, "STAYED") } : {}) };
   return { state: ext !== null ? "IN_ZONE" : "WAITING", low: x };
 }
 
@@ -171,6 +175,7 @@ export function findSetups(days, { from = null, warmUp = WARM_UP } = {}) {
         oiPct: prev && now ? r2(100 * (now.oi / prev.oi - 1)) : null,
         state: f.state, entry: real(f.entry), entryAt: f.entryAt || null, stop: real(f.stop), target: real(f.target),
         exit: real(f.exit), done: f.done || null, pts: pts === null ? null : Math.round(pts * 10) / 10,
+        visit: f.visit || null,
       });
     }
   }
@@ -211,6 +216,44 @@ export function currentLevels(days, side = "SHORT", livePrice = null) {
     dipped: level !== null && hit < 0 && low < level,
     where: price < mid ? "BEFORE" : price < far ? "IN" : "PAST", toZone: Math.round(Math.abs(mid - price)),
   };
+}
+
+/**
+ * PCR (near expiry, put OI / call OI, as recorded each minute in the day document's flowPath { m, r })
+ * over a zone visit: at the touch, highest, lowest, at the end. Recording began 17-Dec-2026, so older
+ * visits get null. Owner request 18-Dec-2026: find the PCR range where retracements reject.
+ */
+export function pcrOfVisit(visit, flowByDate) {
+  if (!visit?.from || !visit?.to) return null;
+  const vals = [];
+  for (const date of Object.keys(flowByDate || {}).sort()) {
+    if (date < visit.from.date || date > visit.to.date) continue;
+    const f = flowByDate[date];
+    (f?.m || []).forEach((m, i) => {
+      const r = num(f.r?.[i]);
+      if (r === null) return;
+      if (date === visit.from.date && m < visit.from.m) return;
+      if (date === visit.to.date && m >= visit.to.m + 15) return;
+      vals.push(r);
+    });
+  }
+  if (!vals.length) return null;
+  return { touch: vals[0], high: Math.max(...vals), low: Math.min(...vals), end: vals[vals.length - 1], n: vals.length };
+}
+
+/** Puts PCR on new finished setups that had a zone visit, from the day documents of the visit's days. */
+export async function addVisitPcr(list, { mget, dayKey }) {
+  const need = list.filter((x) => x.visit && x.pcr === undefined);
+  const dates = [...new Set(need.flatMap((x) => [x.visit.from.date, x.visit.to.date]))];
+  if (!dates.length) return list;
+  const docs = (await mget(dates.map(dayKey))) || [];
+  const flow = {};
+  dates.forEach((d, i) => { if (docs[i]?.date === d && docs[i].flowPath) flow[d] = docs[i].flowPath; });
+  for (const x of need) {
+    const span = Object.fromEntries(Object.entries(flow).filter(([d]) => d >= x.visit.from.date && d <= x.visit.to.date));
+    x.pcr = pcrOfVisit(x.visit, span);
+  }
+  return list;
 }
 
 export const FINISHED = ["TARGET", "STOP", "TIME", "DROPPED", "EXPIRED"];
@@ -271,7 +314,9 @@ export async function saveSwingDay({ store, date, series, dates, dayKey, officia
     const all = await fillDays({ ...(doc?.days || {}), [date]: bars }, dates, { mget: store.mget, dayKey, officialKey });
     const keep = Object.keys(all).sort().slice(-SWING_KEEP_DAYS);
     const days = Object.fromEntries(keep.map((d) => [d, all[d]]));
-    const fresh = findSetups(days, { from: PAPER_FROM }).filter((x) => FINISHED.includes(x.state));
+    const saved = new Set((doc?.trades || []).map((x) => x.id));
+    const fresh = findSetups(days, { from: PAPER_FROM }).filter((x) => FINISHED.includes(x.state) && !saved.has(x.id));
+    await addVisitPcr(fresh, { mget: store.mget, dayKey });
     const trades = mergeTrades(doc?.trades, fresh);
     await store.set(SWING_KEY, { days, trades });
     return { status: "SAVED", days: keep.length, trades: trades.length };

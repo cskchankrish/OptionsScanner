@@ -9,6 +9,23 @@ import { barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, PAP
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-IN"));
 const day = (iso) => (iso ? `${Number(iso.slice(8))} ${MONTHS[Number(iso.slice(5, 7)) - 1]}` : "");
+const p2 = (v) => (v === null || v === undefined ? "—" : Number(v).toFixed(2));
+const HOW = { REJECTED: "rejected", RAN_THROUGH: "ran through 78.6%", STAYED: "stayed in the zone" };
+/** PCR over a zone visit: touch, the extreme in the rally's direction (high for a short, low for a long), end. */
+const pcrText = (x) => (x.pcr ? `${p2(x.pcr.touch)} → ${p2(x.side === "SHORT" ? x.pcr.high : x.pcr.low)} → ${p2(x.pcr.end)}` : "—");
+
+/** "Short, rejected: peak PCR 0.82 – 0.95 (3)" lines from the saved visits. */
+export function pcrSummary(trades) {
+  const out = [];
+  for (const side of ["SHORT", "LONG"]) {
+    for (const how of Object.keys(HOW)) {
+      const v = trades.filter((x) => x.side === side && x.visit?.how === how && x.pcr).map((x) => (side === "SHORT" ? x.pcr.high : x.pcr.low));
+      if (v.length) out.push({ side, how, n: v.length, min: Math.min(...v), max: Math.max(...v) });
+    }
+  }
+  return out;
+}
+
 const signed = (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(Math.round(v)).toLocaleString("en-IN")}`;
 
 /** "17-Dec-2026 15:45:20" -> "2026-12-17" */
@@ -123,15 +140,22 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
             })}
             <div>Only breaks confirmed by a 2-hour close count. Nifty points after 6 pts of cost, not option rupees.</div>
           </div>
+          {pcrSummary(view.trades).length ? (
+            <div style={{ ...small, marginTop: 6 }}>
+              <div style={{ fontWeight: 700, color: t.text }}>PCR during zone visits (highest for shorts, lowest for longs)</div>
+              {pcrSummary(view.trades).map((r) => <div key={r.side + r.how}>{r.side === "SHORT" ? "Short" : "Long"}, {HOW[r.how]}: {p2(r.min)}{r.max !== r.min ? ` – ${p2(r.max)}` : ""} ({r.n})</div>)}
+              <div>Recorded, not a rule. Needs many visits before any range means something.</div>
+            </div>
+          ) : null}
           {view.trades.length ? (
             <div style={{ overflowX: "auto", marginTop: 6 }}>
-              <table style={{ width: "100%", minWidth: 620, borderCollapse: "collapse", fontSize: 12, color: t.text }}>
-                <thead><tr>{["Break", "Status", "Entry", "Stop", "Target", "Futures OI", "Points"].map((h) => <th key={h} style={{ textAlign: "left", padding: "5px 10px 5px 0", color: t.textMuted, fontSize: 11, whiteSpace: "nowrap" }}>{h}</th>)}</tr></thead>
+              <table style={{ width: "100%", minWidth: 720, borderCollapse: "collapse", fontSize: 12, color: t.text }}>
+                <thead><tr>{["Break", "Status", "Entry", "Stop", "Target", "Futures OI", "PCR touch → peak → end", "Points"].map((h) => <th key={h} style={{ textAlign: "left", padding: "5px 10px 5px 0", color: t.textMuted, fontSize: 11, whiteSpace: "nowrap" }}>{h}</th>)}</tr></thead>
                 <tbody>
                   {view.trades.slice(-10).reverse().map((x) => (
                     <tr key={x.id} style={{ borderTop: `1px solid ${t.border}` }}>
                       {[`${day(x.brokeOn)} ${x.side === "SHORT" ? "below" : "above"} ${n0(x.level)}`, STATE[x.state] || x.state, n0(x.entry), n0(x.stop), n0(x.target),
-                        x.oiPct === null ? "—" : `${x.oiPct > 0 ? "+" : ""}${x.oiPct}%`, x.pts === null ? "—" : signed(x.pts)].map((v, i) => <td key={i} style={{ padding: "6px 10px 6px 0", verticalAlign: "top" }}>{v}</td>)}
+                        x.oiPct === null ? "—" : `${x.oiPct > 0 ? "+" : ""}${x.oiPct}%`, pcrText(x), x.pts === null ? "—" : signed(x.pts)].map((v, i) => <td key={i} style={{ padding: "6px 10px 6px 0", verticalAlign: "top" }}>{v}</td>)}
                     </tr>
                   ))}
                 </tbody>

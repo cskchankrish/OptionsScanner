@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS } from "../src/swingLevels.js";
+import { addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS } from "../src/swingLevels.js";
 import { createSwingHandler } from "../api/swing.js";
 
 // One price per block, each block a flat run of 15m bars with a 2-pt range.
@@ -136,4 +136,27 @@ test("official high and low replace the minute extremes; an unchecked quote does
   const s = memory({ "day:2027-01-04": { date: "2027-01-04", series: series(25000) }, "sum:2027-01-04": { date: "2027-01-04", spot: { high: 25020, low: 24980, source: "nse-index-quote" } } });
   const { days } = await readSwing({ get: s.get, mget: s.mget, dayKey, officialKey, dates: ["2027-01-04"] });
   assert.deepEqual([Math.max(...days["2027-01-04"].map((b) => b[2])), Math.min(...days["2027-01-04"].map((b) => b[3]))], [25020, 24980]);
+});
+
+test("zone visits: when price touched 50% and how the visit ended", () => {
+  const v = (tail) => run(tail)[0].visit;
+  assert.equal(run([]).at(0).visit, null);
+  const rej = v([1050, 1000]);
+  assert.equal(rej.how, "REJECTED");
+  assert.deepEqual([rej.from.m, rej.to.m], [675, 795]); // first bar at 50%, first close back below it
+  assert.equal(v([1120]).how, "RAN_THROUGH");
+  assert.equal(v([1050, 1050, 1050, 1050, 1050, 1050, 1050, 1050, 1050]).how, "STAYED");
+  assert.equal(v(Array(9).fill(950)), null); // never reached the zone
+});
+
+test("PCR over a visit: touch, highest, lowest, end; minutes outside the visit ignored", async () => {
+  const visit = { how: "REJECTED", from: { date: "2027-01-04", m: 900 }, to: { date: "2027-01-05", m: 570 } };
+  const flow = { "2027-01-04": { m: [899, 900, 915], r: [2, 0.8, 0.95] }, "2027-01-05": { m: [560, 584, 585], r: [null, 0.7, 3] } };
+  assert.deepEqual(pcrOfVisit(visit, flow), { touch: 0.8, high: 0.95, low: 0.7, end: 0.7, n: 3 });
+  assert.equal(pcrOfVisit(visit, {}), null);
+  assert.equal(pcrOfVisit(null, flow), null);
+  const s = memory({ "day:2027-01-04": { date: "2027-01-04", flowPath: flow["2027-01-04"] }, "day:2027-01-05": { date: "2027-01-05", flowPath: flow["2027-01-05"] } });
+  const list = [{ id: "a", visit }, { id: "b", visit: null }, { id: "c", visit, pcr: { touch: 9 } }];
+  await addVisitPcr(list, { mget: s.mget, dayKey });
+  assert.deepEqual([list[0].pcr.high, list[1].pcr, list[2].pcr.touch], [0.95, undefined, 9]);
 });
