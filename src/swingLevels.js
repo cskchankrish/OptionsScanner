@@ -295,10 +295,15 @@ async function fillDays(stored, dates, { mget, dayKey, officialKey }) {
   return days;
 }
 
-/** Read for the page: past sessions' bars and the saved paper trades. Writes nothing. */
+/**
+ * Read for the page: past sessions' bars and the saved paper trades. Writes nothing. `saved` is what the
+ * after-close save itself holds (missing days are rebuilt here, so `days` alone cannot show it ran).
+ */
 export async function readSwing({ get, mget, dayKey, officialKey, dates }) {
   const doc = await get(SWING_KEY);
-  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [] };
+  const kept = Object.keys(doc?.days || {}).sort();
+  const saved = { through: kept.length ? kept[kept.length - 1] : null, days: kept.length, trades: (doc?.trades || []).length };
+  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [], saved };
 }
 
 /**

@@ -119,6 +119,9 @@ test("API: ?levels=1 reads only, and says so when the store is down", async () =
   const ok = await call({});
   assert.equal(ok.ok, true);
   assert.equal(ok.days["2027-01-04"].length, 25);
+  assert.deepEqual(ok.saved, { through: null, days: 0, trades: 0 }); // rebuilt, never saved
+  s.m.set(SWING_KEY, { days: { "2027-01-04": [], "2026-12-31": [] }, trades: [{ id: "a" }] });
+  assert.deepEqual((await call({})).saved, { through: "2027-01-04", days: 2, trades: 1 });
   assert.ok(!s.log.some((l) => l.startsWith("SET")));
   assert.equal((await call({ get: async () => { throw new Error("down"); } })).ok, false);
 });

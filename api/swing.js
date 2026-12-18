@@ -9,7 +9,8 @@
  * dates are skipped. See docs/weekly-outlook.md.
  *
  * GET /api/swing?levels=1 returns only the past sessions' 15-minute bars and the saved paper trades for
- * the Swing levels card (src/swingLevels.js). Read-only.
+ * the Swing levels card (src/swingLevels.js), and `saved` (last date, sessions and trades in the
+ * after-close save) to check that save from outside. Read-only.
  *
  * GET /api/swing?official=1 is the one exception: it also runs catchUpOfficialAlert, which sends
  * today's or yesterday's official close verdict to Telegram if its push-time alert never went out
@@ -110,8 +111,8 @@ export function createSwingHandler(overrides = {}) {
     if (String(req.query?.levels || "") === "1") {
       try {
         const dates = lastDates(istOf(deps.now()).date, SWING_LEVEL_DAYS).filter((d) => getSessionKindForDate(d) === "WEEKDAY");
-        const { days, trades } = await readSwing({ get: deps.get, mget: deps.mget, dayKey: scKeys.day, officialKey: swingKeys.day, dates });
-        return res.status(200).json({ ok: true, paperFrom: PAPER_FROM, days, trades });
+        const { days, trades, saved } = await readSwing({ get: deps.get, mget: deps.mget, dayKey: scKeys.day, officialKey: swingKeys.day, dates });
+        return res.status(200).json({ ok: true, paperFrom: PAPER_FROM, saved, days, trades });
       } catch (e) {
         return res.status(200).json({ ok: false, error: "store unavailable" });
       }
