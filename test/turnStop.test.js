@@ -79,7 +79,7 @@ test("Telegram: the alert carries the stop, and a wide stop is called out", asyn
   };
   const likely = tt.computeTurnTracker({ timeline: BEAR, nowMins: 625 });
   assert.equal((await tt.dispatchTurnAlert({ tracker: likely, istDateStr: "2026-12-02", deps })).sent, true);
-  assert.match(sent[0], /• \*Stop \(turn invalidated\):\* `25010` — 10 pts above the 10:00 high 25000 · 60 pts \(0\.24%\) from `24950`/);
+  assert.match(sent[0], /• \*Stop \(turn invalidated\):\* `25010` \(NIFTY futures\) — 10 pts above the 10:00 high 25000 · 60 pts \(0\.24%\) from `24950`/);
   assert.doesNotMatch(sent[0], /Wide stop/);
   assert.match(sent[0], /Information only — not a trade signal/);
   // Same reading with a 50-pt wide threshold: flagged.

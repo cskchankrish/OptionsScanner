@@ -123,7 +123,7 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
   return (
     <div data-testid="swing-levels" style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 10, padding: isMobile ? 12 : 14, marginBottom: 10 }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-        <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 800, color: t.text }}>Swing levels</span>
+        <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 800, color: t.text }}>Swing levels · Nifty spot</span>
         <span style={small}>For information, not a signal. No orders.</span>
       </div>
       {!view ? <div style={small}>{failed ? "Could not load past sessions. It tries again in a few minutes." : "Loading past sessions…"}</div> : (

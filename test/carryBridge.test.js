@@ -483,7 +483,7 @@ for (const withRange of [true, false]) {
     assert.equal(calls.length, 1);
     assert.ok(!JSON.stringify(calls).includes("dayRange"), "never sent to the Algo");
     assert.equal(r.body.fusedVerdict.dayRange?.zone ?? null, withRange ? "OUTSIDE_80" : null); // T1 24895
-    assert.equal(webhook.formatTelegramAlert(r.body.fusedVerdict).includes("outside today's likely range"), withRange);
+    assert.equal(webhook.formatTelegramAlert(r.body.fusedVerdict).includes("outside today's likely spot range"), withRange);
   }));
 }
 

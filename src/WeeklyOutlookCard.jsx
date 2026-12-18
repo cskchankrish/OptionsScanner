@@ -218,7 +218,7 @@ export function WeeklyOutlookCard({ t, isDark, isMobile }) {
   };
   const title = (
     <div style={{ fontSize: isMobile ? 10.5 : 11.5, fontWeight: 900, color: t.textMuted, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6 }}>
-      Weekly Outlook — shadow, not traded
+      Weekly Outlook — shadow, not traded · levels are Nifty spot
     </div>
   );
 

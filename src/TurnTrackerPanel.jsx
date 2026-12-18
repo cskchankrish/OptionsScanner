@@ -63,7 +63,7 @@ export function TurnTrackerPanel({ tracker, t, isDark, isMobile }) {
           {st.icon} {tracker.stageLabel}{tracker.direction ? ` · ${tracker.direction}` : ""}
         </span>
         <span style={{ fontSize: isMobile ? 11.5 : 13, fontWeight: 700, color: t.textSub }}>
-          since {tracker.reference?.time} {tracker.reference?.kind} at {tracker.reference?.price} → {tracker.current?.price} ({tracker.current?.time})
+          since {tracker.reference?.time} {tracker.reference?.kind} at {tracker.reference?.price} → {tracker.current?.price} ({tracker.current?.time}), Nifty futures
         </span>
       </div>
       <div style={{ fontSize: isMobile ? 11 : 12, color: t.textSub, margin: "3px 0 8px" }}>{tracker.reason}</div>
@@ -75,7 +75,7 @@ export function TurnTrackerPanel({ tracker, t, isDark, isMobile }) {
           <span style={{ fontSize: isMobile ? 10 : 11, fontWeight: 800, color: t.textMuted, textTransform: "uppercase" }}>Stop · turn invalidated</span>
           <strong style={{ fontSize: isMobile ? 14 : 16, color, fontFamily: "monospace" }}>{tracker.stop.level}</strong>
           <span style={{ fontSize: isMobile ? 11 : 12, color: t.textSub }}>
-            {tracker.stop.basis} · {tracker.stop.distancePts} pts ({tracker.stop.distancePct}%) from {tracker.current?.price}
+            {tracker.stop.basis} · {tracker.stop.distancePts} pts ({tracker.stop.distancePct}%) from {tracker.current?.price} · Nifty futures level
           </span>
           {tracker.stop.wide && (
             <span style={{ fontSize: isMobile ? 11 : 12, fontWeight: 800, color: isDark ? "#fbbf24" : "#b45309" }}>

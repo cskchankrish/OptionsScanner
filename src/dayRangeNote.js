@@ -32,9 +32,9 @@ export function dayRangeLine(note) {
   if (!note?.band80 || !note.band50) return null;
   const f = ([a, b]) => `\`${a} – ${b}\``;
   const text = {
-    INSIDE_50: `T1 \`${note.t1}\` is inside today's 50% range ${f(note.band50)}`,
-    INSIDE_80: `T1 \`${note.t1}\` is in the outer part of today's likely range ${f(note.band80)}`,
-    OUTSIDE_80: `T1 \`${note.t1}\` is outside today's likely range ${f(note.band80)}. Reaching it today would be unusual`,
+    INSIDE_50: `T1 \`${note.t1}\` is inside today's 50% spot range ${f(note.band50)}`,
+    INSIDE_80: `T1 \`${note.t1}\` is in the outer part of today's likely spot range ${f(note.band80)}`,
+    OUTSIDE_80: `T1 \`${note.t1}\` is outside today's likely spot range ${f(note.band80)}. Reaching it today would be unusual`,
   }[note.zone];
   return text ? `• *Day Range:* ${text}. Information only.` : null;
 }

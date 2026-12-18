@@ -51,14 +51,14 @@ function DayType({ d, ...p }) {
           <Sub {...p}>{d.trendPct}% chance the whole day ends as a trend day. The mark is a normal day, {d.basePct}%. Later in the day this mostly sums up what has already happened.</Sub>
         </>
       ) : <Sub {...p}>Trend odds start at 10:15. Before that they were no better than a guess.</Sub>}
-      <Sub {...p}>Nifty {d.frozen ? "was" : "is"} {sgn(d.movedPts)} pts from the open{d.frozen ? ` at ${d.at}` : ""}{d.strong ? `, a strong move. From there it went further ${dir} by the close about ${d.continuePct}% of the time, close to a coin flip` : ""}.</Sub>
+      <Sub {...p}>Nifty spot {d.frozen ? "was" : "is"} {sgn(d.movedPts)} pts from the open{d.frozen ? ` at ${d.at}` : ""}{d.strong ? `, a strong move. From there it went further ${dir} by the close about ${d.continuePct}% of the time, close to a coin flip` : ""}.</Sub>
       {d.frozen ? <Sub {...p}>The model stops at 14:45, so this is its last reading of the day.</Sub> : null}
     </Card>
   );
 }
 
 function Range({ d, now, ...p }) {
-  if (!d || d.status !== "OK") return <Card title="Likely range from now to the close" {...p}><Sub {...p}>{d?.message || "Starts with the next live update."}</Sub></Card>;
+  if (!d || d.status !== "OK") return <Card title="Likely range from now to the close (Nifty spot)" {...p}><Sub {...p}>{d?.message || "Starts with the next live update."}</Sub></Card>;
   const later = d.frozen && Number(now) > 0 ? Number(now) : null; // Nifty after the last reading
   const lo = Math.min(d.low, d.band80[0], later ?? Infinity);
   const hi = Math.max(d.high, d.band80[1], later ?? -Infinity);
@@ -66,9 +66,9 @@ function Range({ d, now, ...p }) {
   const w = (a, b) => `${((b - a) / (hi - lo)) * 100}%`;
   const blue = p.isDark ? CALLS.dark : CALLS.light;
   return (
-    <Card title={d.frozen ? `Likely range from ${d.at} to the close` : "Likely range from now to the close"} {...p}>
+    <Card title={d.frozen ? `Likely range from ${d.at} to the close (Nifty spot)` : "Likely range from now to the close (Nifty spot)"} {...p}>
       <Big {...p}>{n0(d.band80[0])} – {n0(d.band80[1])}</Big>
-      <div role="img" aria-label={`80% range ${d.band80[0]} to ${d.band80[1]}, 50% range ${d.band50[0]} to ${d.band50[1]}, day so far ${d.low} to ${d.high}, now ${d.price}`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
+      <div role="img" aria-label={`80% range ${d.band80[0]} to ${d.band80[1]}, 50% range ${d.band50[0]} to ${d.band50[1]}, day so far ${d.low} to ${d.high}, now ${d.price}, Nifty spot`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
         <div title={`80%: ${n0(d.band80[0])} – ${n0(d.band80[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(d.band80[0]), width: w(...d.band80), background: `${blue}44`, borderRadius: 4 }} />
         <div title={`50%: ${n0(d.band50[0])} – ${n0(d.band50[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(d.band50[0]), width: w(...d.band50), background: blue, borderRadius: 4 }} />
         <div title={`${d.frozen ? d.at : "Now"} ${n0(d.price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(d.price), width: 2, background: p.t.text }} />
@@ -77,14 +77,14 @@ function Range({ d, now, ...p }) {
       </div>
       <Sub {...p}>Price stayed inside a band like this 8 days in 10, a little less often on expiry days. Half the days it stayed inside {n0(d.band50[0])} – {n0(d.band50[1])}.</Sub>
       <Sub {...p}>Day {d.frozen ? `up to ${d.at}` : "so far"} (thin line): {n0(d.low)} – {n0(d.high)}, {n0(d.rangePts)} pts. India VIX {d.vix}.</Sub>
-      {later ? <Sub {...p}>Latest Nifty {n0(later)} (blue mark): {later >= d.band80[0] && later <= d.band80[1] ? "inside" : "outside"} this band. The model stops at 14:45, so this range is its last reading.</Sub> : d.frozen ? <Sub {...p}>The model stops at 14:45, so this range is its last reading.</Sub> : null}
+      {later ? <Sub {...p}>Latest Nifty spot {n0(later)} (blue mark): {later >= d.band80[0] && later <= d.band80[1] ? "inside" : "outside"} this band. The model stops at 14:45, so this range is its last reading.</Sub> : d.frozen ? <Sub {...p}>The model stops at 14:45, so this range is its last reading.</Sub> : null}
     </Card>
   );
 }
 
 /** The 10:00 range: the band never moves, only the price mark does. */
 function FixedRange({ f, now, old, ...p }) {
-  if (f.status !== "OK") return <Card title="Day range, set at 10:00" {...p}><Sub {...p}>{f.status === "MISSED" ? "Not set today: there was no update between 10:00 and 10:15." : "Set at 10:00, then it stays put for the day."}</Sub></Card>;
+  if (f.status !== "OK") return <Card title="Day range, set at 10:00 (Nifty spot)" {...p}><Sub {...p}>{f.status === "MISSED" ? "Not set today: there was no update between 10:00 and 10:15." : "Set at 10:00, then it stays put for the day."}</Sub></Card>;
   const [a, b] = f.band80;
   const price = Number(now) > 0 ? Number(now) : null;
   const pad = (b - a) * 0.08; // room each side, so the band keeps its place while price is inside
@@ -95,15 +95,15 @@ function FixedRange({ f, now, old, ...p }) {
   const blue = p.isDark ? CALLS.dark : CALLS.light;
   const where = price === null ? null : price > b ? `${n0(price - b)} pts above it` : price < a ? `${n0(a - price)} pts below it` : `inside, ${n0(b - price)} pts from the top and ${n0(price - a)} from the bottom`;
   return (
-    <Card title={`Day range, set at ${f.at}`} {...p}>
+    <Card title={`Day range, set at ${f.at} (Nifty spot)`} {...p}>
       <Big {...p}>{n0(a)} – {n0(b)}</Big>
-      <div role="img" aria-label={`80% range ${a} to ${b}, 50% range ${f.band50[0]} to ${f.band50[1]}, since ${f.at} ${f.lo} to ${f.hi}${price === null ? "" : `, Nifty ${price}`}`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
+      <div role="img" aria-label={`80% range ${a} to ${b}, 50% range ${f.band50[0]} to ${f.band50[1]}, since ${f.at} ${f.lo} to ${f.hi}${price === null ? "" : `, Nifty spot ${price}`}`} style={{ position: "relative", height: 26, margin: "8px 0 2px" }}>
         <div title={`80%: ${n0(a)} – ${n0(b)}`} style={{ position: "absolute", top: 2, height: 12, left: x(a), width: w(a, b), background: `${blue}44`, borderRadius: 4 }} />
         <div title={`50%: ${n0(f.band50[0])} – ${n0(f.band50[1])}`} style={{ position: "absolute", top: 2, height: 12, left: x(f.band50[0]), width: w(...f.band50), background: blue, borderRadius: 4 }} />
-        {price !== null ? <div title={`Nifty ${n0(price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(price), width: 2, background: p.t.text }} /> : null}
+        {price !== null ? <div title={`Nifty spot ${n0(price)}`} style={{ position: "absolute", top: -1, height: 18, left: x(price), width: 2, background: p.t.text }} /> : null}
         <div title={`Since ${f.at}: ${n0(f.lo)} – ${n0(f.hi)}`} style={{ position: "absolute", top: 21, height: 3, left: x(f.lo), width: w(f.lo, f.hi), background: p.t.textMuted, borderRadius: 2 }} />
       </div>
-      {where ? <Sub {...p}>Nifty {old ? "ended" : "is"} {where}.</Sub> : null}
+      {where ? <Sub {...p}>Nifty spot {old ? "ended" : "is"} {where}.</Sub> : null}
       {f.broke ? <Sub {...p}><strong style={{ color: p.t.text }}>Went {f.broke.side === "ABOVE" ? "above" : "below"} this range at {f.broke.at}.</strong> That happens about 2 days in 10, and it does not tell you where price goes next.</Sub>
         : <Sub {...p}>This does not move. It held to the close about 8 days in 10. Thin line: {n0(f.lo)} – {n0(f.hi)} since {f.at}.</Sub>}
     </Card>

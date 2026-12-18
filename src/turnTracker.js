@@ -327,7 +327,7 @@ export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnC
       `• *Options leg:* call writing ${fmtLots(o.callLegDelta)} (${absLots(o.callFrom)}→${absLots(o.callTo)}), put writing ${fmtLots(o.putLegDelta)} (${absLots(o.putFrom)}→${absLots(o.putTo)}) · ${o.driver}${o.dominantLeg ? ` (${o.dominantLeg})` : ""} · ΔPCR ${o.deltaPcrAtExtreme}→${o.deltaPcrNow}${lv(o.floor, "floor")}${lv(o.roof, "roof")}`,
       `• *Why:* ${tracker.reason}`,
       ...(tracker.stop ? [
-        `• *Stop (turn invalidated):* \`${tracker.stop.level}\` — ${tracker.stop.basis} · ${tracker.stop.distancePts} pts (${tracker.stop.distancePct}%) from \`${tracker.current.price}\``
+        `• *Stop (turn invalidated):* \`${tracker.stop.level}\` (NIFTY futures) — ${tracker.stop.basis} · ${tracker.stop.distancePts} pts (${tracker.stop.distancePct}%) from \`${tracker.current.price}\``
         + (tracker.stop.wide ? `\n  ⚠️ *Wide stop:* more than ${tracker.stop.widePts} pts — the turn fired far from its extreme` : ""),
       ] : []),
       `• ℹ️ *${INFO_ONLY[0].toUpperCase()}${INFO_ONLY.slice(1)}.*`,

@@ -37,7 +37,7 @@ test("the line sits before the verdict in executed, vetoed and blocked messages,
     const lines = formatTelegramAlert({ ...f, dayRange: note }).split("\n");
     const i = lines.findIndex((l) => l.startsWith("• *Day Range:*"));
     assert.ok(i > 0, f.decision);
-    assert.match(lines[i], /T1 `25300` is outside today's likely range `25380 – 25720`/);
+    assert.match(lines[i], /T1 `25300` is outside today's likely spot range `25380 – 25720`/);
     assert.match(lines[i + 1], /Verdict:\*/);
     assert.equal((lines[i].match(/`/g) || []).length % 2, 0);
     assert.ok(!lines[i].includes("_"));
