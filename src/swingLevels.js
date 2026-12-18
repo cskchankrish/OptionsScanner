@@ -2,9 +2,11 @@
  * Swing levels and the "short on rise" paper test (owner 17-Dec-2026). DISPLAY AND MEASUREMENT ONLY:
  * nothing here feeds a decision, an alert or an order.
  *
- * Nifty spot in 15-minute bars, three blocks a day (09:15-11:15, 11:15-13:15, 13:15-15:30), close to 125m
- * candles. A swing high/low is a block beyond the SWING_N blocks on each side, so it is known SWING_N
- * blocks later. Short side (the long side is the same on mirrored prices):
+ * Nifty spot in 5-minute bars, three 125-minute candles a day (09:15-11:20, 11:20-13:25, 13:25-15:30), as
+ * on a 125m chart (owner 18-Dec-2026; the study used 09:15-11:15 / 11:15-13:15 / 13:15-15:30 blocks, which
+ * over Dec-2025..Dec-2026 gave the same swings bar one extra high). Entry still waits for a 15m close.
+ * A swing high/low is a 125m candle beyond the SWING_N candles on each side, so it is known SWING_N
+ * candles later. Short side (the long side is the same on mirrored prices):
  *   setup    a finished block closes below the last known swing low; once per swing low
  *   leg      from the highest price since the last known swing high down to the running low
  *   zone     50% to 78.6% of the leg; a 15m bar reaching 78.6% drops the idea
@@ -15,13 +17,14 @@
  * 23 longs, -34 pts. Many versions were tried, so the short is a lead, not an edge.
  */
 export const SWING_N = 4;
-export const SWING_KEY = "nifty:swinglv:v1";
+export const SWING_KEY = "nifty:swinglv:v2"; // v2: 5m bars for 125m candles (v1 held 15m bars)
 export const SWING_KEEP_DAYS = 60; // sessions of bars kept
 export const PAPER_FROM = "2026-12-18"; // only breaks after the rules were fixed count
 export const PAPER_COST = 6;
 export const PAPER_MIN_SAMPLE = 30;
 const ZONE_FROM = 0.5;
 const ZONE_TO = 0.786;
+const FIB_618 = 0.618;
 const LIVE_BLOCKS = 9;
 const HOLD_BLOCKS = 15;
 const STOP_PAD = 10;
@@ -31,8 +34,10 @@ const CASH_CLOSE = 930;
 
 const r2 = (v) => Math.round(v * 100) / 100;
 const num = (v) => (v !== null && v !== undefined && v !== "" && Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
-const blockOf = (m) => (m < 675 ? 0 : m < 795 ? 1 : 2);
-const BLOCK_LAST_BAR = [660, 780, 915];
+const BAR = 5; // minutes per stored bar
+const blockOf = (m) => (m < 680 ? 0 : m < 805 ? 1 : 2); // 125m candles split at 11:20 and 13:25
+const BLOCK_LAST_BAR = [675, 800, 925]; // the last 5m bar of each 125m candle
+const closesQuarter = (m) => (m - OPEN_MIN) % 15 === 15 - BAR; // this 5m bar ends a 15m candle
 const clock = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 
 /** Timeline ticks ({minutes, spot, futCombinedOI, synthetic}) -> finished bars [m, o, h, l, c, oi]. */
@@ -48,12 +53,12 @@ export function barsFromTicks(ticks) {
     // A single bad print (over 0.6% from the middle of its neighbours) is left out.
     const near = px.slice(Math.max(0, i - 2), i + 3).map((x) => x.s).sort((a, b) => a - b);
     if (near.length >= 3 && Math.abs(p.s / near[near.length >> 1] - 1) > 0.006) return;
-    const m = OPEN_MIN + 15 * Math.floor((p.m - OPEN_MIN) / 15);
+    const m = OPEN_MIN + BAR * Math.floor((p.m - OPEN_MIN) / BAR);
     const b = bars.get(m);
     if (!b) bars.set(m, [m, p.s, p.s, p.s, p.s, p.o]);
     else { b[2] = Math.max(b[2], p.s); b[3] = Math.min(b[3], p.s); b[4] = p.s; b[5] = p.o ?? b[5]; }
   });
-  return [...bars.values()].filter((b) => lastMin >= b[0] + 14);
+  return [...bars.values()].filter((b) => lastMin >= b[0] + BAR - 1);
 }
 
 /** Compact scorecard series ({m, s, o}) -> the same bars. */
@@ -122,7 +127,7 @@ function follow({ B, K, done }, s) {
     const far = x + (s.top - x) * ZONE_TO;
     if (b.h >= far) return { state: "DROPPED", low: x, done: at(b), visit: visit(j, "RAN_THROUGH") };
     if (b.h >= mid) { ext = ext === null ? b.h : Math.max(ext, b.h); if (touch === null) touch = j; }
-    if (ext !== null && b.c < mid) {
+    if (ext !== null && closesQuarter(b.m) && b.c < mid) { // a 15m close back below 50%
       const stop = ext + STOP_PAD;
       const e = B[j + 1];
       const v = visit(j, "REJECTED");
@@ -170,7 +175,7 @@ export function findSetups(days, { from = null, warmUp = WARM_UP } = {}) {
       const pts = f.exit !== undefined ? f.entry - f.exit - PAPER_COST : f.mark !== undefined ? f.entry - f.mark - PAPER_COST : null;
       out.push({
         id: `${dir > 0 ? "S" : "L"}|${K[low].date}|${K[low].q}`, side: dir > 0 ? "SHORT" : "LONG",
-        brokeOn: K[i].date, brokeAt: clock(B[K[i].e].m + 15), level: real(K[low].l), top: real(s.top), low: real(f.low),
+        brokeOn: K[i].date, brokeAt: clock(B[K[i].e].m + BAR), level: real(K[low].l), top: real(s.top), low: real(f.low),
         steps: K[hs[1]].h < K[hs[0]].h, // lower high before a short, higher low before a long
         oiPct: prev && now ? r2(100 * (now.oi / prev.oi - 1)) : null,
         state: f.state, entry: real(f.entry), entryAt: f.entryAt || null, stop: real(f.stop), target: real(f.target),
@@ -205,7 +210,28 @@ export function currentLevels(days, side = "SHORT", livePrice = null) {
   const mid = low + (top - low) * ZONE_FROM;
   const far = low + (top - low) * ZONE_TO;
   const R = (v) => (v === null ? null : r2(dir * v));
+  // Owner 18-Dec-2026: is a close past 50% / 61.8% (towards the leg's start) a pullback or a bounce?
+  // Tested the same day (2023-26): not proven, see the card's note. Uses the leg as it stands now.
+  const fib = low + (top - low) * FIB_618;
+  // Only a close after the bar that made the leg's end counts: before that there is no pullback yet.
+  const closeAt = (j) => (j === null || j <= n ? null : { date: B[j].date, time: clock(B[j].m + BAR), price: R(B[j].c), past50: B[j].c >= mid, past618: B[j].c >= fib });
+  let dayJ = null;
+  for (let j = B.length - 1; j >= 0 && dayJ === null; j--) if (B[j].m >= BLOCK_LAST_BAR[2] && j >= t) dayJ = j;
+  const blockJ = done > 0 && K[done - 1].e >= t ? K[done - 1].e : null;
+  // 2-hour structure from the last known swing highs and lows. Tested 18-Dec-2026 (see the card's note): one
+  // step did no better than chance; two steps in a row beat it, on very few cases.
+  const hs = H.filter((x) => x + SWING_N <= done).slice(-3);
+  const ls = L.filter((x) => x + SWING_N <= done).slice(-3);
+  const fall = (A, f, a) => A.length > a + 1 && K[A[A.length - 1 - a]][f] < K[A[A.length - 2 - a]][f];
+  const rise = (A, f, a) => A.length > a + 1 && K[A[A.length - 1 - a]][f] > K[A[A.length - 2 - a]][f];
+  const down = fall(hs, "h", 0) && fall(ls, "l", 0);
+  const up = rise(hs, "h", 0) && rise(ls, "l", 0);
+  const structure = down ? (dir > 0 ? "LOWER_HIGHS_LOWS" : "HIGHER_HIGHS_LOWS") : up ? (dir > 0 ? "HIGHER_HIGHS_LOWS" : "LOWER_HIGHS_LOWS") : "RANGE";
+  // Steps in this side's own move (mirrored prices: always "falling"): 2 = two lower highs and two lower lows
+  // in a row. Owner rule 18-Dec-2026: use 50% / 61.8% only with 2 steps; a range or 1 step did worse than chance.
+  const steps = !down ? 0 : fall(hs, "h", 1) && fall(ls, "l", 1) ? 2 : 1;
   return {
+    structure, steps, fibOn: steps >= 2, fib618: R(fib), dayClose: closeAt(dayJ), blockClose: closeAt(blockJ),
     side, status: "OK", price: R(price),
     top: R(top), topOn: B[t].date, low: R(low), lowOn: low < B[n].l ? null : B[n].date,
     zone: [R(mid), R(far)], // where the idea starts, and where it is dropped
@@ -216,6 +242,12 @@ export function currentLevels(days, side = "SHORT", livePrice = null) {
     dipped: level !== null && hit < 0 && low < level,
     where: price < mid ? "BEFORE" : price < far ? "IN" : "PAST", toZone: Math.round(Math.abs(mid - price)),
   };
+}
+
+/** "above 50%, below 61.8%"; above/below flip for the dip-buy side (a fall back into a rise). */
+export function closeText(c, short) {
+  const [past, not] = short ? ["above", "below"] : ["below", "above"];
+  return `${c.past50 ? past : not} 50%, ${c.past618 ? past : not} 61.8%`;
 }
 
 /**
@@ -233,7 +265,7 @@ export function pcrOfVisit(visit, flowByDate) {
       const r = num(f.r?.[i]);
       if (r === null) return;
       if (date === visit.from.date && m < visit.from.m) return;
-      if (date === visit.to.date && m >= visit.to.m + 15) return;
+      if (date === visit.to.date && m >= visit.to.m + BAR) return;
       vals.push(r);
     });
   }

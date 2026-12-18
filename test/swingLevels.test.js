@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS } from "../src/swingLevels.js";
+import { closeText, addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS } from "../src/swingLevels.js";
 import { createSwingHandler } from "../api/swing.js";
 
-// One price per block, each block a flat run of 15m bars with a 2-pt range.
-const MINS = [[555, 570, 585, 600, 615, 630, 645, 660], [675, 690, 705, 720, 735, 750, 765, 780], [795, 810, 825, 840, 855, 870, 885, 900, 915]];
+// One price per 125m candle, each a flat run of 5m bars with a 2-pt range (09:15-11:20, 11:20-13:25, 13:25-15:30).
+const fives = (a, b) => { const o = []; for (let m = a; m <= b; m += 5) o.push(m); return o; };
+const MINS = [fives(555, 675), fives(680, 800), fives(805, 925)];
 const dates = (n) => { const out = []; for (let t = Date.UTC(2027, 0, 4); out.length < n; t += 86400000) { const d = new Date(t); if (d.getUTCDay() % 6) out.push(d.toISOString().slice(0, 10)); } return out; };
 const make = (prices, oi = 200000) => {
   const days = {};
@@ -64,12 +65,41 @@ test("current levels: zone, stop, reward against risk, and whether the break is 
   assert.equal(currentLevels({}, "SHORT").status, "WAIT");
 });
 
+test("61.8% level and where the last day close and 2-hour close sit against 50% and 61.8%", () => {
+  const a = currentLevels(make([...path, 960, 1040]), "SHORT"); // low 899, then a bounce
+  assert.equal(a.fib618, Math.round((899 + 252 * 0.618) * 100) / 100); // 1054.74
+  assert.deepEqual([a.dayClose.price, a.dayClose.past50, a.dayClose.past618, a.dayClose.time], [1040, true, false, "15:30"]);
+  assert.equal(a.structure, "RANGE"); // the 899 low is not a known swing low yet (needs 4 blocks after it)
+  assert.equal(currentLevels(make([...path, 960, 1040, 1000, 980]), "SHORT").structure, "LOWER_HIGHS_LOWS");
+  const b = currentLevels(make([...path, 960, 1040, 1060]), "SHORT");
+  assert.deepEqual([b.blockClose.price, b.blockClose.past50, b.blockClose.past618, b.blockClose.time], [1060, true, true, "11:20"]);
+  assert.equal(b.dayClose.price, 1040);
+  const l = currentLevels(make(mirror([...path, 960, 1040])), "LONG"); // mirror: a fall back into the rise
+  assert.deepEqual([l.fib618, l.dayClose.price, l.dayClose.past50, l.dayClose.past618], [Math.round((2200 - (899 + 252 * 0.618)) * 100) / 100, 1160, true, false]);
+  assert.equal(currentLevels(make(mirror([...path, 960, 1040, 1000, 980])), "LONG").structure, "HIGHER_HIGHS_LOWS");
+  assert.equal(closeText(a.dayClose, true), "above 50%, below 61.8%");
+  // steps: range 0 (a higher low), one lower high + lower low = 1, two in a row = 2 (only then the levels count)
+  assert.deepEqual([currentLevels(make(path), "SHORT").steps, currentLevels(make(path), "SHORT").fibOn], [0, false]);
+  const one = currentLevels(make([...path, 960, 1040, 1000, 980]), "SHORT");
+  assert.deepEqual([one.steps, one.fibOn], [1, false]);
+  const twoPath = [...path, 960, 1040, 1100, 1060, 1000, 960, 920, 850, 900, 950, 980, 1000]; // LH 1100 < 1150, LL 850 < 899
+  const two = currentLevels(make(twoPath), "SHORT");
+  assert.deepEqual([two.steps, two.fibOn, two.structure], [2, true, "LOWER_HIGHS_LOWS"]);
+  const twoUp = currentLevels(make(mirror(twoPath)), "LONG");
+  assert.deepEqual([twoUp.steps, twoUp.fibOn, twoUp.structure], [2, true, "HIGHER_HIGHS_LOWS"]);
+  assert.equal(currentLevels(make(mirror(twoPath)), "SHORT").steps, 0); // a rise is no step for the short side
+  // a close on the bar that made the leg's end is no pullback yet
+  assert.equal(currentLevels(make(path), "SHORT").dayClose, null);
+  assert.equal(closeText(l.dayClose, false), "below 50%, above 61.8%");
+});
+
 test("bars: finished only, cash hours only, one bad print ignored, made-up ticks ignored", () => {
   const ticks = []; for (let m = 555; m <= 590; m++) ticks.push({ minutes: m, spot: 25000 + (m - 555), futCombinedOI: 200000 + m });
   ticks[5].spot = 24000; ticks.push({ minutes: 560, spot: 30000, synthetic: true }, { minutes: 550, spot: 1 });
   const bars = barsFromTicks(ticks);
-  assert.deepEqual(bars.map((b) => b[0]), [555, 570]); // 09:45 is still running at 09:50
-  assert.deepEqual(bars[0], [555, 25000, 25014, 25000, 25014, 200569]);
+  assert.deepEqual(bars.map((b) => b[0]), [555, 560, 565, 570, 575, 580, 585]); // 09:50 is still running at 09:50
+  assert.deepEqual(bars[0], [555, 25000, 25004, 25000, 25004, 200559]);
+  assert.deepEqual(bars[1].slice(1, 5), [25006, 25009, 25006, 25009]); // the 24000 print at 09:20 is left out
   assert.deepEqual(barsFromTicks(null), []);
   assert.deepEqual(barsFromTicks([{ minutes: 935, spot: 25000 }]), []);
 });
@@ -90,7 +120,7 @@ test("saved once a day, missing days are filled from the day documents, old resu
   assert.equal((await go()).status, "SAVED");
   const doc = s.m.get(SWING_KEY);
   assert.deepEqual(Object.keys(doc.days), ["2027-01-04", "2027-01-05"]);
-  assert.equal(doc.days["2027-01-05"].length, 25);
+  assert.equal(doc.days["2027-01-05"].length, 75); // 5m bars, 09:15 to 15:25
   assert.deepEqual(doc.trades, [old]);
   s.log.length = 0;
   assert.equal((await go()).status, "ALREADY");
@@ -118,7 +148,7 @@ test("API: ?levels=1 reads only, and says so when the store is down", async () =
   const call = async (over) => { let body; const res = { setHeader() {}, status() { return this; }, json(b) { body = b; return this; }, end() {} }; await createSwingHandler({ now: () => Date.UTC(2027, 0, 5, 5), mget: s.mget, get: s.get, ...over })({ method: "GET", query: { levels: "1" } }, res); return body; };
   const ok = await call({});
   assert.equal(ok.ok, true);
-  assert.equal(ok.days["2027-01-04"].length, 25);
+  assert.equal(ok.days["2027-01-04"].length, 75);
   assert.deepEqual(ok.saved, { through: null, days: 0, trades: 0 }); // rebuilt, never saved
   s.m.set(SWING_KEY, { days: { "2027-01-04": [], "2026-12-31": [] }, trades: [{ id: "a" }] });
   assert.deepEqual((await call({})).saved, { through: "2027-01-04", days: 2, trades: 1 });
@@ -146,14 +176,14 @@ test("zone visits: when price touched 50% and how the visit ended", () => {
   assert.equal(run([]).at(0).visit, null);
   const rej = v([1050, 1000]);
   assert.equal(rej.how, "REJECTED");
-  assert.deepEqual([rej.from.m, rej.to.m], [675, 795]); // first bar at 50%, first close back below it
+  assert.deepEqual([rej.from.m, rej.to.m], [680, 805]); // first bar at 50%, first 15m close back below it (13:15-13:30)
   assert.equal(v([1120]).how, "RAN_THROUGH");
   assert.equal(v([1050, 1050, 1050, 1050, 1050, 1050, 1050, 1050, 1050]).how, "STAYED");
   assert.equal(v(Array(9).fill(950)), null); // never reached the zone
 });
 
 test("PCR over a visit: touch, highest, lowest, end; minutes outside the visit ignored", async () => {
-  const visit = { how: "REJECTED", from: { date: "2027-01-04", m: 900 }, to: { date: "2027-01-05", m: 570 } };
+  const visit = { how: "REJECTED", from: { date: "2027-01-04", m: 900 }, to: { date: "2027-01-05", m: 580 } }; // the 5m bar 09:55-10:00
   const flow = { "2027-01-04": { m: [899, 900, 915], r: [2, 0.8, 0.95] }, "2027-01-05": { m: [560, 584, 585], r: [null, 0.7, 3] } };
   assert.deepEqual(pcrOfVisit(visit, flow), { touch: 0.8, high: 0.95, low: 0.7, end: 0.7, n: 3 });
   assert.equal(pcrOfVisit(visit, {}), null);

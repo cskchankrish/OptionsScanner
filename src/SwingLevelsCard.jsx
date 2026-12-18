@@ -4,7 +4,7 @@
  * here from the live timeline. Display only: nothing here feeds a decision, an alert or an order.
  */
 import React, { useEffect, useMemo, useState } from "react";
-import { barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, PAPER_FROM, PAPER_MIN_SAMPLE } from "./swingLevels.js";
+import { barsFromTicks, closeText, currentLevels, findSetups, mergeTrades, tallyTrades, PAPER_FROM, PAPER_MIN_SAMPLE } from "./swingLevels.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-IN"));
@@ -35,6 +35,8 @@ export function isoOfStamp(s) {
   return mon < 0 ? null : `${m[3]}-${String(mon + 1).padStart(2, "0")}-${m[1].padStart(2, "0")}`;
 }
 
+const STRUCTURE = { LOWER_HIGHS_LOWS: "lower highs and lower lows", HIGHER_HIGHS_LOWS: "higher highs and higher lows", RANGE: "ranging (no clear steps)" };
+
 const STATE = {
   WAITING: "waiting for price to reach the zone", IN_ZONE: "in the zone, waiting for a rejection", ENTRY_NEXT: "rejected, entry at the next 15m candle",
   OPEN: "open", TARGET: "target hit", STOP: "stopped", TIME: "closed after 5 days", DROPPED: "dropped, no trade", EXPIRED: "never triggered, no trade",
@@ -48,6 +50,7 @@ function Side({ lv, t, isDark, isMobile }) {
   const [a, b] = ok ? lv.zone : [];
   const rows = !ok ? [] : [
     ["Zone", `${n0(a)} – ${n0(b)}`],
+    ["50% · 61.8%", `${n0(a)} · ${n0(lv.fib618)}`],
     ["Entry", `A 15m candle enters the zone, then closes back ${short ? "below" : "above"} ${n0(a)}`],
     ["Stop", `10 pts ${short ? "above the high" : "below the low"} of that visit, ${n0(lv.worstStop)} at worst`],
     ["Target", `${n0(lv.target)} (${short ? "the low" : "the high"}${lv.lowOn ? ` of ${day(lv.lowOn)}` : ""})`],
@@ -69,11 +72,19 @@ function Side({ lv, t, isDark, isMobile }) {
               ))}
             </tbody>
           </table>
+          <div style={sub}>125m structure: {STRUCTURE[lv.structure] || "—"}.</div>
+          <div style={sub}>
+            <strong style={{ color: t.text }}>Fibonacci 50% / 61.8%: {lv.fibOn ? "in use" : "ignored"}.</strong>{" "}
+            {lv.fibOn ? `Two ${short ? "lower highs and lower lows" : "higher highs and higher lows"} in a row.` : `${lv.steps === 1 ? "Only one step" : "No steps"} of ${short ? "lower high and lower low" : "higher high and higher low"}; needs two in a row.`}
+          </div>
+          {lv.fibOn && [["Last day close", lv.dayClose], ["Last 125m close", lv.blockClose]].map(([k, c]) => (c ? (
+            <div key={k} style={sub}>{k} {n0(c.price)} ({day(c.date)}{k === "Last day close" ? "" : ` ${c.time}`}): {closeText(c, short)}.</div>
+          ) : null))}
           <div style={sub}>Nifty {n0(lv.price)} is {lv.where === "BEFORE" ? `${n0(lv.toZone)} pts away from the zone` : lv.where === "IN" ? "inside the zone" : "past the zone, so this idea is over"}.</div>
           {lv.level !== null ? (
             <div style={sub}>
               <strong style={{ color: t.text }}>{short ? "Breakdown" : "Breakout"} {lv.confirmed ? `confirmed on ${day(lv.confirmedOn)}` : "not confirmed"}.</strong>{" "}
-              {lv.confirmed ? `A 2-hour candle closed ${short ? "below" : "above"} ${n0(lv.level)}.` : `It needs a 2-hour candle to close ${short ? "below" : "above"} ${n0(lv.level)} (${day(lv.levelOn)} ${short ? "low" : "high"})${lv.dipped ? "; price went past it but did not close there" : ""}.`}
+              {lv.confirmed ? `A 125m candle closed ${short ? "below" : "above"} ${n0(lv.level)}.` : `It needs a 125m candle to close ${short ? "below" : "above"} ${n0(lv.level)} (${day(lv.levelOn)} ${short ? "low" : "high"})${lv.dipped ? "; price went past it but did not close there" : ""}.`}
             </div>
           ) : null}
         </>
@@ -130,7 +141,10 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
         <>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Side lv={view.short} {...p} /><Side lv={view.long} {...p} /></div>
           <div style={{ ...small, marginTop: 10 }}>
-            <strong style={{ color: t.text }}>Not proven.</strong> On 2023–26 data, the short made about +38 pts a trade over only 26 trades, and about 3 in 4 hit the stop. The dip buy lost about 34 pts a trade.
+            <strong style={{ color: t.text }}>Not proven.</strong> On 2023–26 data, the short made about +38 pts a trade over only 26 trades, and about 3 in 4 hit the stop. The dip buy lost about 34 pts a trade. The tests below used 2-hour blocks (09:15–11:15, 11:15–13:15, 13:15–15:30), because 5-minute history only starts in Dec 2025. Over that last year, the blocks and 125m candles gave the same swing points bar one.
+          </div>
+          <div style={{ ...small, marginTop: 6 }}>
+            <strong style={{ color: t.text }}>Closes past 50% / 61.8%: not proven either.</strong> Tested on 2023–26, after a breakdown. A day close above 50% broke the fall's top first 75% of the time, but a random walk from the same spot gives 65%, and in 2025–26 it was 57%. So a close above 50% does not confirm a bigger up move. When price touched 50% and no day closed above it, the top broke first only 10% of the time against 46% by chance, so the fall more often went on. That is only 13 cases. A close above 61.8% did no better than chance. After a breakout (the dip-buy side) nothing beat chance either way. With only one step, or in a range, a pullback to 50% more often ran on through the start of the move than chance would give. After two steps in a row, the move went on past its earlier extreme first in 80% of falls and 60% of rises against 50% by chance. That is only 5 cases each, about one or two a year, so it is a lead, not proof. That is why the levels show as ignored without two steps.
           </div>
           <div style={{ fontSize: 12.5, fontWeight: 800, color: t.text, margin: "10px 0 2px" }}>Paper test since {day(PAPER_FROM)}</div>
           <div style={small}>
@@ -138,7 +152,7 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
               const s = view.tally[k];
               return <div key={k}>{l}: {s.trades ? `${s.trades} finished, ${s.wins} won, ${signed(s.total)} pts in total (${signed(s.avg)} each)${s.tooFew ? `. Too few to judge, needs ${PAPER_MIN_SAMPLE}` : ""}.` : "no finished trades yet."}</div>;
             })}
-            <div>Only breaks confirmed by a 2-hour close count. Nifty points after 6 pts of cost, not option rupees.</div>
+            <div>Only breaks confirmed by a 125m close count. Nifty points after 6 pts of cost, not option rupees.</div>
           </div>
           {pcrSummary(view.trades).length ? (
             <div style={{ ...small, marginTop: 6 }}>

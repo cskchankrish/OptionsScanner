@@ -4025,7 +4025,7 @@ async function refreshLiveSnapshotCore({
               send: scSend,
             },
           });
-          // Swing levels (src/swingLevels.js): today's 15m bars and finished paper trades, once a day.
+          // Swing levels (src/swingLevels.js): today's 5m bars (for 125m candles) and finished paper trades, once a day.
           // Display and measurement only; capped, and a slow minute is retried by the next refresh.
           if (fin?.doc?.series && (fetchDeadline === null || fetchDeadline - Date.now() > 4000)) {
             let swTimer;
