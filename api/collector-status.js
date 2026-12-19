@@ -35,10 +35,12 @@ export function istParts(ms) {
 }
 
 async function defaultDeps() {
-  const { redisRestGet, redisRestCommand } = await import("./nifty-oi.js");
+  const { redisRestGet, redisRestCommand, withStoredTimeline } = await import("./nifty-oi.js");
   return {
     now: () => Date.now(),
     get: (k) => redisRestGet(k),
+    // A snapshot stored without its timeline gets it back from the day's hash (src/timelineStore.js).
+    withTimeline: (snap) => withStoredTimeline(snap),
     lrange: async (k, n) => {
       const r = await redisRestCommand(["LRANGE", k, "0", String(n - 1)]);
       return (Array.isArray(r) ? r : []).map((x) => { try { return JSON.parse(x); } catch (e) { return x; } });
@@ -74,6 +76,9 @@ export function createCollectorStatusHandler(overrides = {}) {
     const isLive = isLiveAt(now);
     let snap = null;
     try { snap = await deps.get("nifty:flow:latest"); } catch (e) { snap = null; }
+    if (snap && !Array.isArray(snap.intradayTimeline) && snap.timelineRef && typeof deps.withTimeline === "function") {
+      try { snap = await deps.withTimeline(snap); } catch (e) { /* keep the snapshot without ticks */ }
+    }
     const snapAt = Number(snap?.snapshotAt);
     const snapshotAgeSec = Number.isFinite(snapAt) && snapAt > 0 ? Math.max(0, Math.round((nowMs - snapAt) / 1000)) : null;
     // Only today's ticks count: a snapshot from an earlier session says nothing about today.

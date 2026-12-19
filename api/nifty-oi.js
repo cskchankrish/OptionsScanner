@@ -53,6 +53,10 @@ import { stepPositioning, positioningKey, positioningLastKey } from "../src/opti
 import { computeDayType } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { saveSwingDay } from "../src/swingLevels.js";
+import {
+  timelineStoreMode, isoOfDateKey, tlHashKey, tlBackfillHashKey, TL_TTL_SEC, readHashTicks, readHashMissing,
+  writeHashTicks, readDayTimeline, ticksToWrite, stripTimelineForStore,
+} from "../src/timelineStore.js";
 
 let cache = {
   data: null,
@@ -225,6 +229,10 @@ let previousState = {
 
 let intradayHistory = [];
 let sessionDate = "";
+// Per-minute timeline hash (src/timelineStore.js): the minutes this instance knows the day's hash
+// holds, and the write in flight (awaited before a snapshot that refers to the hash is stored).
+let tlKnown = { key: "", minutes: new Set() };
+let tlPendingWrite = null;
 // Last confirmed timeline anchor written to the Redis futures baseline (dedupes the write only).
 let lastSavedAnchorBaselineKey = "";
 
@@ -573,6 +581,8 @@ export function __getIntradayHistoryForTests() {
 export function __resetSessionStateForTests() {
   intradayHistory = [];
   sessionDate = "";
+  tlKnown = { key: "", minutes: new Set() };
+  tlPendingWrite = null;
   cache = { data: null, timestamp: 0 };
   cacheByExpiry = new Map();
 }
@@ -827,11 +837,23 @@ export async function getRedisSessionPayload() {
     if (!res.ok) return null;
     const json = await res.json();
     if (!json.result) return null;
-    return typeof json.result === "string" ? JSON.parse(json.result) : json.result;
+    return await withStoredTimeline(typeof json.result === "string" ? JSON.parse(json.result) : json.result);
   } catch (e) {
     console.warn("Redis session payload fetch error:", e.message);
     return null;
   }
+}
+
+/**
+ * A stored snapshot with its timeline back in place: snapshots written with a `timelineRef` carry
+ * no `intradayTimeline` (src/timelineStore.js), so it is read from the day's hash (old key as
+ * fallback). A snapshot that still carries one, or has no ref, is returned as it is. Never throws.
+ */
+export async function withStoredTimeline(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot.intradayTimeline) || !snapshot.timelineRef?.date) return snapshot;
+  let timeline = null;
+  try { timeline = await getRedisTimeline(snapshot.timelineRef.date); } catch (e) { timeline = null; }
+  return { ...snapshot, intradayTimeline: Array.isArray(timeline) ? timeline : [] };
 }
 
 /**
@@ -845,6 +867,21 @@ export async function saveRedisSessionPayloadDetailed(payload, opts = {}) {
   if (!REDIS_URL || !REDIS_TOKEN) return { ok: false, error: "Redis not configured" };
   if (!payload) return { ok: false, error: "No payload to persist" };
   try {
+    // Both snapshots refer to the day's timeline hash instead of carrying it (src/timelineStore.js),
+    // once the hash write of this refresh has finished (at most 2 s); readers fetch it with
+    // withStoredTimeline. Blob mode, a placeholder timeline or a failed hash write keep it inline.
+    const mode = timelineStoreMode();
+    if (mode !== "blob" && Array.isArray(payload.intradayTimeline) && payload.intradayTimeline.length && sessionDate) {
+      let hashOk = true;
+      if (tlPendingWrite) {
+        let t = null;
+        hashOk = await Promise.race([tlPendingWrite, new Promise((r) => { t = setTimeout(() => r(false), 2000); })]);
+        clearTimeout(t);
+      }
+      if (hashOk) {
+        payload = stripTimelineForStore(payload, sessionDate, mode);
+      }
+    }
     const { snapshotAt: _ignoredSnapshotAt, snapshotSource: _ignoredSource, ...payloadWithoutStamp } = payload;
     const bridgeSnapshot = {
       ...payloadWithoutStamp,
@@ -1077,11 +1114,7 @@ let eodRepairV2Checked = false;
 function eodRepairTimelineReader(todayIso, timeline) {
   return async (iso) => {
     if (iso === todayIso) return Array.isArray(timeline) ? timeline : [];
-    for (const k of timelineKeysFor(iso)) {
-      const t = await redisRestGet(k);
-      if (Array.isArray(t) && t.length) return t;
-    }
-    return [];
+    return readDayTimeline(redisRestCommand, iso, { legacyKeys: timelineKeysFor(iso), mode: timelineStoreMode() });
   };
 }
 
@@ -1204,7 +1237,8 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
   return history;
 }
 
-async function getRedisTimeline(dateKey) {
+/** Old whole-array key of a day (blob mode, and the fallback for days stored before the hash). */
+async function getRedisTimelineBlob(dateKey) {
   if (!REDIS_URL || !REDIS_TOKEN) return null;
   try {
     const cleanKey = dateKey.replace(/\//g, "-");
@@ -1220,6 +1254,57 @@ async function getRedisTimeline(dateKey) {
     console.warn("Redis timeline fetch error:", e.message);
     return null;
   }
+}
+
+/**
+ * A day's whole timeline for readers (history view, snapshot readers): hash or old key per
+ * TIMELINE_STORE, the other one as fallback. null when nothing is stored or Redis is off.
+ */
+async function getRedisTimeline(dateKey) {
+  if (!REDIS_URL || !REDIS_TOKEN) return null;
+  const cleanKey = String(dateKey || "").replace(/\//g, "-");
+  const iso = isoOfDateKey(cleanKey);
+  if (!iso) return getRedisTimelineBlob(cleanKey);
+  const legacyKeys = [...new Set([`nifty_timeline_v2_${cleanKey}`, ...timelineKeysFor(iso)])];
+  const ticks = await readDayTimeline(redisRestCommand, iso, { legacyKeys, mode: timelineStoreMode() });
+  return ticks.length ? ticks : null;
+}
+
+/**
+ * Stores this refresh's timeline. blob: the whole array (as before). hash/both: only the ticks that
+ * changed plus any held tick the hash lacks; both also keeps writing the whole array.
+ * @param {object[]} changed ticks this refresh created or updated (ignored in blob mode)
+ * @param {{ replace?: boolean }} opts replace: the day's hash is cleared first (sync endpoint)
+ */
+function persistTimeline(dateKey, timelineArray, changed = [], { replace = false } = {}) {
+  const mode = timelineStoreMode();
+  const jobs = [];
+  if (mode !== "hash") jobs.push(setRedisTimeline(dateKey, timelineArray));
+  if (mode !== "blob" && REDIS_URL && REDIS_TOKEN) {
+    const iso = isoOfDateKey(String(dateKey || "").replace(/\//g, "-"));
+    if (iso) {
+      const key = tlHashKey(iso);
+      if (tlKnown.key !== key) tlKnown = { key, minutes: new Set() };
+      jobs.push((async () => {
+        try {
+          if (replace) {
+            await redisRestCommand(["DEL", key]);
+            tlKnown.minutes = new Set();
+          }
+          const toWrite = replace ? (Array.isArray(timelineArray) ? timelineArray : []) : ticksToWrite(timelineArray, changed, tlKnown.minutes);
+          const written = await writeHashTicks(redisRestCommand, key, toWrite, TL_TTL_SEC);
+          if (tlKnown.key === key) for (const m of written) tlKnown.minutes.add(m);
+          return true;
+        } catch (e) {
+          console.warn("Redis timeline hash write error:", e.message);
+          return false;
+        }
+      })());
+    }
+  }
+  const p = Promise.all(jobs).then((r) => r.every(Boolean)).catch(() => false);
+  tlPendingWrite = p;
+  return p;
 }
 
 async function setRedisTimeline(dateKey, timelineArray) {
@@ -1382,8 +1467,8 @@ async function syncRedisHistory(today) {
   // ticks were lost. Union by minute; this instance's tick wins for the same minute.
   if (REDIS_URL) {
     const [remote, backfill] = await Promise.all([
-      getRedisTimeline(sessionDate || today),
-      getRedisBackfillTimeline(sessionDate || today),
+      readSessionTimelineForSync(sessionDate || today),
+      readSessionBackfillForSync(sessionDate || today),
     ]);
     if (Array.isArray(remote) && remote.length > 0) {
       const inSession = remote.filter(pt => {
@@ -1417,6 +1502,45 @@ async function syncRedisHistory(today) {
 
 const BACKFILL_KEY_PREFIX = "nifty_timeline_backfill_";
 const BACKFILL_TTL_SEC = 14 * 86400;
+
+/**
+ * The shared timeline for syncRedisHistory. blob: the whole old key. hash/both: only the minutes
+ * this instance does not hold as a real tick (a backfilled copy is replaced by a real one); the
+ * whole old key only while the day's hash is empty (a day stored before the switch).
+ */
+async function readSessionTimelineForSync(dateKey) {
+  const mode = timelineStoreMode();
+  if (mode === "blob") return getRedisTimelineBlob(dateKey);
+  const iso = isoOfDateKey(String(dateKey || "").replace(/\//g, "-"));
+  if (!iso) return getRedisTimelineBlob(dateKey);
+  const key = tlHashKey(iso);
+  try {
+    const have = new Set((intradayHistory || []).filter((pt) => pt && pt.backfilled !== true).map((pt) => Number(pt.minutes)));
+    const { ticks, minutes } = await readHashMissing(redisRestCommand, key, have);
+    if (tlKnown.key !== key) tlKnown = { key, minutes: new Set() };
+    tlKnown.minutes = new Set([...tlKnown.minutes, ...minutes]);
+    if (minutes.size > 0) return ticks;
+  } catch (e) {
+    console.warn("Redis timeline hash read error:", e.message);
+  }
+  return getRedisTimelineBlob(dateKey);
+}
+
+/** Backfilled ticks for syncRedisHistory: the hash's minutes this instance holds nothing for. */
+async function readSessionBackfillForSync(dateKey) {
+  const mode = timelineStoreMode();
+  if (mode === "blob") return getRedisBackfillTimeline(dateKey);
+  const iso = isoOfDateKey(String(dateKey || "").replace(/\//g, "-"));
+  if (!iso) return getRedisBackfillTimeline(dateKey);
+  try {
+    const have = new Set((intradayHistory || []).filter(Boolean).map((pt) => Number(pt.minutes)));
+    const { ticks, minutes } = await readHashMissing(redisRestCommand, tlBackfillHashKey(iso), have);
+    if (minutes.size > 0 || mode === "hash") return ticks;
+  } catch (e) {
+    console.warn("Redis backfill hash read error:", e.message);
+  }
+  return getRedisBackfillTimeline(dateKey);
+}
 
 async function getRedisBackfillTimeline(dateKey) {
   if (!REDIS_URL || !REDIS_TOKEN) return null;
@@ -1504,15 +1628,31 @@ export async function ingestUpstoxBackfill(raw, { nowMs = Date.now() } = {}) {
   const anchor = computed.anchor;
   const ticks = computed.ticks.filter((t) => t.minutes >= conv.meta.fromMin); // the requested window only
   const dateKey = getISTDateStr();
-  const existing = (await getRedisBackfillTimeline(dateKey)) || [];
-  const merged = mergeTimelines(ticks, existing); // a newer backfill of the same minute wins
-  const stored = await redisRestSet(`${BACKFILL_KEY_PREFIX}${dateKey}`, merged, BACKFILL_TTL_SEC);
+  const mode = timelineStoreMode();
+  let storedCount = ticks.length;
+  let stored = true;
+  if (mode !== "hash") {
+    const existing = (await getRedisBackfillTimeline(dateKey)) || [];
+    const merged = mergeTimelines(ticks, existing); // a newer backfill of the same minute wins
+    storedCount = merged.length;
+    stored = await redisRestSet(`${BACKFILL_KEY_PREFIX}${dateKey}`, merged, BACKFILL_TTL_SEC);
+  }
+  const iso = isoOfDateKey(dateKey);
+  if (mode !== "blob" && iso) {
+    try {
+      await writeHashTicks(redisRestCommand, tlBackfillHashKey(iso), ticks, BACKFILL_TTL_SEC); // newer backfill wins
+      if (mode === "hash") storedCount = Number(await redisRestCommand(["HLEN", tlBackfillHashKey(iso)])) || ticks.length;
+    } catch (e) {
+      if (mode === "hash") stored = false;
+      console.warn("Redis backfill hash write error:", e.message);
+    }
+  }
   if (!stored) return { ok: false, status: "BACKFILL_FAILED", error: "Redis write failed" };
   return {
     ok: true,
     status: "BACKFILL_STORED",
     ticks: ticks.length,
-    stored: merged.length,
+    stored: storedCount,
     from: ticks[0]?.time ?? null,
     to: ticks[ticks.length - 1]?.time ?? null,
     anchor: anchor ? { time: anchor.time, futPrice: anchor.futPrice, futCombinedOI: anchor.futCombinedOI, provisional: anchor.provisional ?? null } : null,
@@ -1633,7 +1773,7 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
         ...nx,
       });
       if (REDIS_URL) {
-        setRedisTimeline(today, intradayHistory).catch(() => {});
+        persistTimeline(today, intradayHistory, [intradayHistory[intradayHistory.length - 1]]).catch(() => {});
       }
     } else if (last && last.minutes === closeMins) {
       last.putWriting = totPut;
@@ -1690,9 +1830,9 @@ function buildTimeline(totPut, totCall, spot, futuresMetrics, levels = null, nex
     didUpdate = true;
   }
 
-  // Fire-and-forget save to Redis if available
+  // Fire-and-forget save to Redis if available (the snapshot write waits for it: tlPendingWrite)
   if (didUpdate && REDIS_URL) {
-    setRedisTimeline(today, intradayHistory).catch(() => {});
+    persistTimeline(today, intradayHistory, [intradayHistory[intradayHistory.length - 1]]).catch(() => {});
   }
 
   return intradayHistory;
@@ -2942,7 +3082,7 @@ export default async function handler(req, res) {
           intradayHistory = Array.from(map.values()).sort((a, b) => (a.minutes || 0) - (b.minutes || 0));
         }
         if (REDIS_URL) {
-          await setRedisTimeline(today, intradayHistory);
+          await persistTimeline(today, intradayHistory, intradayHistory, { replace: Boolean(body?.replaceTimeline) });
         }
         cache = { data: null, timestamp: 0 }; // invalidate cache on sync
         return res.status(200).json({ success: true, count: intradayHistory.length });
@@ -2995,7 +3135,7 @@ export default async function handler(req, res) {
     const nowMs = Date.now();
     const brentRead = REDIS_URL ? redisRestGet(BRENT_KEY) : null; // alongside the snapshot read; null on failure
     let snap = null;
-    try { snap = REDIS_URL ? await redisRestGet("nifty:flow:latest") : null; } catch (e) { snap = null; }
+    try { snap = REDIS_URL ? await withStoredTimeline(await redisRestGet("nifty:flow:latest")) : null; } catch (e) { snap = null; }
     if (!snap?.macro) { try { snap = (await getRedisSessionPayload()) || snap; } catch (e) { /* keep what we have */ } }
     const view = buildMacroView(snap || cache.data, (await brentRead)?.quote || null, nowMs);
     return res.status(200).json(view ? { success: true, ...view } : { success: false, reason: "NO_MACRO_DATA" });
@@ -3107,7 +3247,7 @@ export default async function handler(req, res) {
         if (isCronRequest) {
           return res.status(200).json({ ok: true, cron: true, status: "PUSHED_FRESH", timestamp: pushed.timestamp, spot: pushed.spotPrice });
         }
-        return res.status(200).json(pushed);
+        return res.status(200).json(await withStoredTimeline(pushed));
       }
     } catch (e) {
       console.warn("Pushed snapshot read failed, trying NSE:", e.message);

@@ -126,6 +126,10 @@ export function currentTickMinute(nowMs, sessionInfo) {
 /** True when the stored snapshot's latest timeline tick (max `minutes`) is at or past `minute`. */
 export function hasTickForMinute(snapshot, minute) {
   const timeline = snapshot?.intradayTimeline;
+  // A snapshot stored without its timeline (src/timelineStore.js) names its latest minute instead.
+  if (!Array.isArray(timeline) && Number.isFinite(Number(snapshot?.timelineRef?.lastMinute))) {
+    return Number(snapshot.timelineRef.lastMinute) >= minute;
+  }
   if (!Array.isArray(timeline) || timeline.length === 0) return false;
   let latest = -Infinity;
   for (const t of timeline) {

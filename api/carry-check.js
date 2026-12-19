@@ -21,12 +21,10 @@ async function defaultDeps() {
   return {
     now: () => Date.now(),
     mget: (ks) => store.mget(ks),
+    // The day's per-minute hash first, the old whole-array keys as fallback (src/timelineStore.js).
     getTimeline: async (date) => {
-      for (const k of timelineKeysFor(date)) {
-        const t = await store.get(k);
-        if (Array.isArray(t) && t.length) return t;
-      }
-      return [];
+      const { readDayTimeline, timelineStoreMode } = await import("../src/timelineStore.js");
+      return readDayTimeline(redisRestCommand, date, { legacyKeys: timelineKeysFor(date), mode: timelineStoreMode() });
     },
     env: () => process.env,
   };
