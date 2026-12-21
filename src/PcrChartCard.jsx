@@ -1,6 +1,8 @@
 /**
- * PCR vs Nifty: intraday (per minute) and daily (positional), as two stacked panels on one time axis
- * (never a dual axis). Data and rules: src/pcrChart.js. Display only: no signal, no order.
+ * PCR vs Nifty: intraday (per minute) and daily (positional). Default one chart with two scales (Nifty
+ * left, PCR right; owner request 21-Dec-2026), or two stacked panels on one time axis. The chart is drawn
+ * at the container's real width so text keeps its size on a phone. Data and rules: src/pcrChart.js.
+ * Display only: no signal, no order.
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { dayPoints, dailyRows, hhmmOf, niceRange, timelineSpots, SESSION_OPEN, SESSION_CLOSE } from "./pcrChart.js";
@@ -17,7 +19,7 @@ const PCR_REFS = [{ v: 1, label: "1.00" }, { v: 0.65, label: "0.65 veto" }, { v:
 
 let cache = null; // { at, body }
 
-const W = 720, PAD_L = 8, PAD_R = 62, GAP = 14;
+const GAP = 14;
 
 /** A path through the points, broken where a value is missing or the x gap is wider than maxGap. */
 function pathOf(pts, key, xOf, yOf, maxGap) {
@@ -31,68 +33,109 @@ function pathOf(pts, key, xOf, yOf, maxGap) {
   return d;
 }
 
-function Stacked({ pts, xDomain, xTicks, markers = [], maxGap, dots, t, isDark, isMobile, tip }) {
-  const ref = useRef(null);
+/** Round tick values (steps of 1, 2, 2.5 or 5 × 10^k) inside the range, about `n` of them. */
+export function ticksOf(r, n = 4) {
+  if (!r) return [];
+  const raw = (r[1] - r[0]) / n, k = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((x) => x * k).find((x) => x >= raw) || raw;
+  const out = [];
+  for (let v = Math.ceil(r[0] / step) * step; v < r[1]; v += step) out.push(Number(v.toFixed(6)));
+  return out;
+}
+
+/** The container's width in CSS pixels, so the SVG draws 1:1 and text keeps its size on a phone. */
+function useWidth(ref, fallback) {
+  const [w, setW] = useState(fallback);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const set = () => { const v = Math.round(el.getBoundingClientRect().width); if (v > 0) setW(v); };
+    set();
+    if (typeof ResizeObserver === "undefined") { window.addEventListener("resize", set); return () => window.removeEventListener("resize", set); }
+    const ro = new ResizeObserver(set);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return w;
+}
+
+/**
+ * Nifty and PCR on one time axis. combined: one plot, Nifty on the left scale and PCR on the right scale
+ * (owner asked for a single chart, 21-Dec-2026). Otherwise two stacked panels.
+ */
+function PcrPlot({ pts, xDomain, xTicks, markers = [], maxGap, dots, combined, t, isDark, isMobile, tip }) {
+  const box = useRef(null);
+  const W = Math.max(280, useWidth(box, isMobile ? 340 : 720));
   const [hover, setHover] = useState(null);
-  const H1 = isMobile ? 150 : 180, H2 = isMobile ? 110 : 130, AX = 18, LB = 20; // LB: panel-name strip above each plot
-  const H = H1 + GAP + H2 + AX;
+  const fs = isMobile ? 10.5 : 11;
+  const LB = 22; // legend / panel-name strip
+  const AX = 18;
+  const PAD_L = combined ? (isMobile ? 46 : 52) : 6;
+  const PAD_R = isMobile ? 40 : 48;
+  const H1 = combined ? (isMobile ? 240 : 300) : (isMobile ? 150 : 180);
+  const H2 = combined ? 0 : (isMobile ? 110 : 130);
+  const plotBottom = combined ? H1 : H1 + GAP + H2;
+  const H = plotBottom + AX;
   const sR = niceRange(pts.map((p) => p.s), 40);
   const rR = niceRange(pts.map((p) => p.r), 0.1);
   const [x0, x1] = xDomain;
   const xOf = (x) => PAD_L + ((x - x0) / Math.max(1e-9, x1 - x0)) * (W - PAD_L - PAD_R);
-  const ySOf = (v) => (sR ? LB + 4 + (1 - (v - sR[0]) / (sR[1] - sR[0])) * (H1 - LB - 8) : H1 / 2);
-  const yROf = (v) => (rR ? H1 + GAP + LB + 4 + (1 - (v - rR[0]) / (rR[1] - rR[0])) * (H2 - LB - 8) : H1 + GAP + H2 / 2);
+  const map = (v, r, top, bottom) => (r ? top + 4 + (1 - (v - r[0]) / (r[1] - r[0])) * (bottom - top - 8) : (top + bottom) / 2);
+  const ySOf = (v) => map(v, sR, LB, H1);
+  const yROf = combined ? (v) => map(v, rR, LB, H1) : (v) => map(v, rR, H1 + GAP + LB, H1 + GAP + H2);
   const cN = COLORS.nifty[isDark ? 1 : 0], cP = COLORS.pcr[isDark ? 1 : 0];
   const grid = t.border, muted = t.textMuted || t.textSub;
-  // Round tick values (steps of 1, 2, 2.5 or 5 × 10^k) inside the range, about three per panel.
-  const ticksOf = (r) => {
-    if (!r) return [];
-    const raw = (r[1] - r[0]) / 4, k = 10 ** Math.floor(Math.log10(raw));
-    const step = [1, 2, 2.5, 5, 10].map((x) => x * k).find((x) => x >= raw) || raw;
-    const out = [];
-    for (let v = Math.ceil(r[0] / step) * step; v < r[1]; v += step) out.push(Number(v.toFixed(6)));
-    return out;
-  };
+  const nTicks = 4;
 
   const onMove = (e) => {
-    const box = ref.current?.getBoundingClientRect();
-    if (!box || !pts.length) return;
-    const x = ((e.clientX - box.left) / box.width) * W;
+    const b = box.current?.getBoundingClientRect();
+    if (!b || !pts.length || !e) return;
+    const x = ((e.clientX - b.left) / b.width) * W;
     let best = null, bd = Infinity;
     for (const p of pts) { const d = Math.abs(xOf(p.x) - x); if (d < bd) { bd = d; best = p; } }
     setHover(best);
   };
 
-  const fs = isMobile ? 10 : 11;
+  const legend = (x, y, color, label) => (
+    <g>
+      <line x1={x} x2={x + 14} y1={y - 4} y2={y - 4} stroke={color} strokeWidth="3" />
+      <text x={x + 18} y={y}>{label}</text>
+    </g>
+  );
+
   return (
-    <div style={{ position: "relative" }}>
-      <svg ref={ref} viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Nifty and PCR over time, two panels"
-        onMouseMove={onMove} onMouseLeave={() => setHover(null)} onTouchStart={(e) => onMove(e.touches[0])} onTouchMove={(e) => onMove(e.touches[0])}
-        style={{ display: "block", touchAction: "pan-y" }}>
-        {/* panel frames and value ticks (recessive) */}
-        {[[0, H1, sR, ySOf, (v) => n0(v)], [H1 + GAP, H2, rR, yROf, (v) => p2(v)]].map(([top, h, r, yOf, fmt], k) => (
-          <g key={k}>
-            <line x1={PAD_L} x2={W - PAD_R} y1={top + h} y2={top + h} stroke={grid} strokeWidth="1" />
-            {ticksOf(r).map((v) => (
-              <g key={v}>
-                <line x1={PAD_L} x2={W - PAD_R} y1={yOf(v)} y2={yOf(v)} stroke={grid} strokeWidth="1" strokeOpacity="0.5" />
-                <text x={W - PAD_R + 6} y={yOf(v) + 4} fontSize={fs} fill={muted}>{fmt(v)}</text>
-              </g>
-            ))}
+    <div ref={box} style={{ position: "relative", width: "100%" }}>
+      <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img"
+        aria-label={combined ? "Nifty and PCR over time on one chart, Nifty on the left scale, PCR on the right" : "Nifty and PCR over time, two panels"}
+        onMouseMove={onMove} onClick={onMove} onMouseLeave={() => setHover(null)} onTouchStart={(e) => onMove(e.touches[0])} onTouchMove={(e) => onMove(e.touches[0])}
+        style={{ display: "block", touchAction: "pan-y", maxWidth: "100%" }}>
+        {/* frames, grid (from the Nifty scale) and value ticks */}
+        <line x1={PAD_L} x2={W - PAD_R} y1={H1} y2={H1} stroke={grid} strokeWidth="1" />
+        {ticksOf(sR, nTicks).map((v) => (
+          <g key={`s${v}`}>
+            <line x1={PAD_L} x2={W - PAD_R} y1={ySOf(v)} y2={ySOf(v)} stroke={grid} strokeWidth="1" strokeOpacity="0.5" />
+            <text x={combined ? PAD_L - 5 : W - PAD_R + 5} y={ySOf(v) + 4} fontSize={fs} fill={muted} textAnchor={combined ? "end" : "start"}>{n0(v)}</text>
+          </g>
+        ))}
+        {!combined ? <line x1={PAD_L} x2={W - PAD_R} y1={plotBottom} y2={plotBottom} stroke={grid} strokeWidth="1" /> : null}
+        {ticksOf(rR, nTicks).map((v) => (
+          <g key={`r${v}`}>
+            {!combined ? <line x1={PAD_L} x2={W - PAD_R} y1={yROf(v)} y2={yROf(v)} stroke={grid} strokeWidth="1" strokeOpacity="0.5" /> : null}
+            <text x={W - PAD_R + 5} y={yROf(v) + 4} fontSize={fs} fill={muted}>{p2(v)}</text>
           </g>
         ))}
         {/* PCR reference lines inside the PCR range */}
         {rR ? PCR_REFS.filter((x) => x.v > rR[0] && x.v < rR[1]).map((x) => (
           <g key={x.v}>
-            <line x1={PAD_L} x2={W - PAD_R} y1={yROf(x.v)} y2={yROf(x.v)} stroke={muted} strokeWidth="1" strokeDasharray="2 3" />
-            <text x={PAD_L + 2} y={yROf(x.v) - 3} fontSize={fs - 1} fill={muted}>{x.label}</text>
+            <line x1={PAD_L} x2={W - PAD_R} y1={yROf(x.v)} y2={yROf(x.v)} stroke={cP} strokeOpacity="0.55" strokeWidth="1" strokeDasharray="2 3" />
+            <text x={W - PAD_R - 3} y={yROf(x.v) - 3} fontSize={fs - 1} fill={muted} textAnchor="end">PCR {x.label}</text>
           </g>
         )) : null}
         {/* expiry markers */}
         {markers.map((m) => (
           <g key={m.x}>
-            <line x1={xOf(m.x)} x2={xOf(m.x)} y1={0} y2={H1 + GAP + H2} stroke={muted} strokeWidth="1" strokeDasharray="3 3" strokeOpacity="0.7" />
-            <text x={xOf(m.x) + 3} y={H1 + GAP + H2 - 4} fontSize={fs - 1} fill={muted}>{m.label}</text>
+            <line x1={xOf(m.x)} x2={xOf(m.x)} y1={LB} y2={plotBottom} stroke={muted} strokeWidth="1" strokeDasharray="3 3" strokeOpacity="0.7" />
+            {W >= 480 ? <text x={xOf(m.x) + 3} y={plotBottom - 4} fontSize={fs - 1} fill={muted}>{m.label}</text> : null}
           </g>
         ))}
         {/* series */}
@@ -100,27 +143,34 @@ function Stacked({ pts, xDomain, xTicks, markers = [], maxGap, dots, t, isDark, 
         <path d={pathOf(pts, "r", xOf, yROf, maxGap)} fill="none" stroke={cP} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
         {dots ? pts.map((p) => (
           <g key={p.x}>
-            {p.s !== null ? <circle cx={xOf(p.x)} cy={ySOf(p.s)} r="4" fill={p.live ? t.surface : cN} stroke={p.live ? cN : t.surface} strokeWidth="2" /> : null}
-            {p.r !== null ? <circle cx={xOf(p.x)} cy={yROf(p.r)} r="4" fill={p.live ? t.surface : cP} stroke={p.live ? cP : t.surface} strokeWidth="2" /> : null}
+            {p.s !== null ? <circle cx={xOf(p.x)} cy={ySOf(p.s)} r="3.5" fill={p.live ? t.surface : cN} stroke={p.live ? cN : t.surface} strokeWidth="1.5" /> : null}
+            {p.r !== null ? <circle cx={xOf(p.x)} cy={yROf(p.r)} r="3.5" fill={p.live ? t.surface : cP} stroke={p.live ? cP : t.surface} strokeWidth="1.5" /> : null}
           </g>
         )) : null}
-        {/* panel names (text ink; the line beside carries the colour) */}
+        {/* legend / panel names (text ink; the line beside carries the colour) */}
         <g fontSize={fs + 1} fontWeight="700" fill={t.text}>
-          <line x1={PAD_L + 2} x2={PAD_L + 16} y1={9} y2={9} stroke={cN} strokeWidth="3" />
-          <text x={PAD_L + 20} y={13}>Nifty spot</text>
-          <line x1={PAD_L + 2} x2={PAD_L + 16} y1={H1 + GAP + 9} y2={H1 + GAP + 9} stroke={cP} strokeWidth="3" />
-          <text x={PAD_L + 20} y={H1 + GAP + 13}>PCR</text>
+          {combined ? (
+            <>
+              {legend(PAD_L, 14, cN, W < 480 ? "Nifty (left)" : "Nifty spot (left scale)")}
+              {legend(W < 480 ? PAD_L + 115 : Math.max(PAD_L + 190, W - PAD_R - 140), 14, cP, W < 480 ? "PCR (right)" : "PCR (right scale)")}
+            </>
+          ) : (
+            <>
+              {legend(PAD_L + 2, 14, cN, "Nifty spot")}
+              {legend(PAD_L + 2, H1 + GAP + 14, cP, "PCR")}
+            </>
+          )}
         </g>
         {/* time axis */}
         {xTicks.map((k) => {
           const x = xOf(k.x);
           const anchor = x < PAD_L + 24 ? "start" : x > W - PAD_R - 24 ? "end" : "middle";
-          return <text key={k.x} x={anchor === "start" ? Math.max(PAD_L, x - 4) : x} y={H - 4} fontSize={fs} fill={muted} textAnchor={anchor}>{k.label}</text>;
+          return <text key={k.x} x={anchor === "start" ? Math.max(0, x - 4) : x} y={H - 4} fontSize={fs} fill={muted} textAnchor={anchor}>{k.label}</text>;
         })}
         {/* crosshair */}
         {hover ? (
           <g pointerEvents="none">
-            <line x1={xOf(hover.x)} x2={xOf(hover.x)} y1={0} y2={H1 + GAP + H2} stroke={t.text} strokeWidth="1" strokeOpacity="0.5" />
+            <line x1={xOf(hover.x)} x2={xOf(hover.x)} y1={LB} y2={plotBottom} stroke={t.text} strokeWidth="1" strokeOpacity="0.5" />
             {hover.s !== null ? <circle cx={xOf(hover.x)} cy={ySOf(hover.s)} r="4.5" fill={cN} stroke={t.surface} strokeWidth="2" /> : null}
             {hover.r !== null ? <circle cx={xOf(hover.x)} cy={yROf(hover.r)} r="4.5" fill={cP} stroke={t.surface} strokeWidth="2" /> : null}
           </g>
@@ -128,8 +178,8 @@ function Stacked({ pts, xDomain, xTicks, markers = [], maxGap, dots, t, isDark, 
       </svg>
       {hover ? (
         <div style={{
-          position: "absolute", top: 4, pointerEvents: "none",
-          ...(xOf(hover.x) > W / 2 ? { right: `${(1 - xOf(hover.x) / W) * 100 + 2}%` } : { left: `${(xOf(hover.x) / W) * 100 + 2}%` }),
+          position: "absolute", top: LB + 2, pointerEvents: "none",
+          ...(xOf(hover.x) > W / 2 ? { right: W - xOf(hover.x) + 8 } : { left: xOf(hover.x) + 8 }),
           background: t.surface, border: `1px solid ${t.border}`, borderRadius: 6, padding: "5px 8px",
           fontSize: 11.5, color: t.text, boxShadow: "0 2px 8px rgba(0,0,0,0.15)", whiteSpace: "nowrap",
         }}>
@@ -144,6 +194,7 @@ function Stacked({ pts, xDomain, xTicks, markers = [], maxGap, dots, t, isDark, 
 
 export function PcrChartCard({ oiData, t, isDark, isMobile }) {
   const [mode, setMode] = useState("intraday");
+  const [layout, setLayout] = useState("one"); // "one": single chart, two scales; "two": stacked panels
   const [body, setBody] = useState(cache?.body || null);
   const [failed, setFailed] = useState(false);
   const [pick, setPick] = useState(null);
@@ -193,10 +244,10 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
   let chart = null, note = null;
   if (mode === "intraday") {
     const pts = (intraday[sel] || []).map((p) => ({ x: p.m, s: p.s, r: p.r }));
-    const ticks = [555, 600, 660, 720, 780, 840, 900, 930].filter((m) => !isMobile || m % 120 === 0 || m === 555 || m === 930).map((m) => ({ x: m, label: hhmmOf(m) }));
+    const ticks = (isMobile ? [555, 660, 780, 900] : [555, 600, 660, 720, 780, 840, 900, 930]).map((m) => ({ x: m, label: hhmmOf(m) }));
     const hasPcr = pts.some((p) => p.r !== null);
     chart = pts.length ? (
-      <Stacked pts={pts} xDomain={[SESSION_OPEN, SESSION_CLOSE]} xTicks={ticks} maxGap={10} t={t} isDark={isDark} isMobile={isMobile}
+      <PcrPlot combined={layout === "one"} pts={pts} xDomain={[SESSION_OPEN, SESSION_CLOSE]} xTicks={ticks} maxGap={10} t={t} isDark={isDark} isMobile={isMobile}
         tip={(p) => `${day(sel)} ${hhmmOf(p.x)}`} />
     ) : <div style={small}>{failed ? "Could not load the PCR history. It tries again in two minutes." : "Loading…"}</div>;
     note = (
@@ -208,10 +259,12 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
   } else {
     const pts = daily.map((r, i) => ({ x: i, s: r.close, r: r.pcr, live: r.live, date: r.date }));
     const step = Math.max(1, Math.ceil(pts.length / (isMobile ? 5 : 8)));
-    const ticks = pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map((p) => ({ x: p.x, label: day(p.date) }));
+    // Every `step` sessions, plus the last one when it is not crowding the one before it.
+    const last = pts.length - 1;
+    const ticks = pts.filter((_, i) => (i % step === 0 && last - i >= step) || i === last).map((p) => ({ x: p.x, label: day(p.date) }));
     const markers = daily.map((r, i) => (r.expiry ? { x: i, label: "exp" } : null)).filter(Boolean);
     chart = pts.length >= 2 ? (
-      <Stacked pts={pts} xDomain={[-0.5, pts.length - 0.5]} xTicks={ticks} markers={markers} maxGap={1} dots t={t} isDark={isDark} isMobile={isMobile}
+      <PcrPlot combined={layout === "one"} pts={pts} xDomain={[-0.5, pts.length - 0.5]} xTicks={ticks} markers={markers} maxGap={1} dots t={t} isDark={isDark} isMobile={isMobile}
         tip={(p) => `${day(p.date)}${p.live ? " (live, not final)" : ""}`} />
     ) : <div style={small}>Not enough end-of-day rows yet.</div>;
     note = (
@@ -243,9 +296,12 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
     <div data-testid="pcr-chart" style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 10, padding: isMobile ? 12 : 14, marginBottom: 10 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
         <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 800, color: t.text }}>PCR and Nifty</span>
-        <span style={{ display: "flex", gap: 6 }}>
+        <span style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <button type="button" style={btn(mode === "intraday")} onClick={() => setMode("intraday")}>Intraday</button>
           <button type="button" style={btn(mode === "daily")} onClick={() => setMode("daily")}>Daily</button>
+          <span style={{ width: 4 }} />
+          <button type="button" style={btn(layout === "one")} onClick={() => setLayout("one")}>One chart</button>
+          <button type="button" style={btn(layout === "two")} onClick={() => setLayout("two")}>Two panels</button>
         </span>
       </div>
       {mode === "intraday" && dates.length > 1 ? (
@@ -254,6 +310,7 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
         </div>
       ) : null}
       {chart}
+      {layout === "one" ? <div style={{ ...small, marginTop: 4 }}>Two scales on one chart: where the lines cross or how far apart they sit depends on the scales, not on the market. Read each line against its own scale.</div> : null}
       <div style={{ marginTop: 6 }}>{note}</div>
       <div style={{ ...small, marginTop: 4 }}>For viewing only, not a signal. Earlier tests found PCR adds little beyond price for calling moves in either direction.</div>
     </div>
