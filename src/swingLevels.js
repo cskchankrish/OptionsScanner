@@ -265,18 +265,40 @@ export const WATCH_LOOKBACK = 5;
 const lastOi = (bars) => { for (let i = bars.length - 1; i >= 0; i--) if (num(bars[i][5]) !== null) return Number(bars[i][5]); return null; };
 const finished = (bars) => Boolean(bars?.length) && bars[bars.length - 1][0] >= BLOCK_LAST_BAR[2];
 
+/**
+ * A session's close for the watch: the official NSE close when known (`closes`, from the swing day summary),
+ * else the last 5m bar's close. The last bar is the last trade before the closing auction, not the close:
+ * 18-Dec-2026 it read 25,809.7 against an official 25,728.55. The bars themselves keep the traded print.
+ */
+export function closeOf(days, date, closes = null) {
+  const c = num(closes?.[date]);
+  if (c !== null && c > 0) return c;
+  const bars = days?.[date];
+  return bars?.length ? bars[bars.length - 1][4] : null;
+}
+
+/** Official closes { date: close } from swing day summaries; only quotes that passed their checks (`source`). */
+export function officialCloses(dates, sums) {
+  const out = {};
+  (dates || []).forEach((d, i) => {
+    const s = sums?.[i];
+    if (s?.date === d && s.spot?.source && num(s.spot.close) > 0) out[d] = Number(s.spot.close);
+  });
+  return out;
+}
+
 /** The watch of one side at the close of `date` (a finished session in `days`), or null when it cannot be judged. */
-export function watchAt(days, date, side = "SHORT") {
+export function watchAt(days, date, side = "SHORT", closes = null) {
   const dates = Object.keys(days).sort().filter((d) => d <= date);
   const bars = days[date];
   if (dates[dates.length - 1] !== date || !finished(bars) || dates.length <= WATCH_LOOKBACK) return null;
   const short = side === "SHORT";
   const upTo = Object.fromEntries(dates.map((d) => [d, days[d]]));
   const lv = currentLevels(upTo, side);
-  const close = bars[bars.length - 1][4];
+  const close = closeOf(days, date, closes);
   const extreme = short ? Math.max(...bars.map((b) => b[2])) : Math.min(...bars.map((b) => b[3])); // high for a short, low for a long
   const ago = dates[dates.length - 1 - WATCH_LOOKBACK];
-  const closeAgo = days[ago][days[ago].length - 1][4];
+  const closeAgo = closeOf(days, ago, closes);
   const oiNow = lastOi(bars), oiAgo = lastOi(days[ago]);
   const buildUp = oiNow !== null && oiAgo !== null ? (short ? close < closeAgo : close > closeAgo) && oiNow > oiAgo : null;
   const ok = lv.status === "OK";
@@ -284,22 +306,22 @@ export function watchAt(days, date, side = "SHORT") {
   const inZone = ok && (short ? close >= lv.zone[0] && close < lv.zone[1] && extreme < lv.zone[1] : close <= lv.zone[0] && close > lv.zone[1] && extreme > lv.zone[1]);
   return {
     id: `${side}|${date}`, side, date, on: Boolean(inZone && buildUp), inZone, buildUp,
-    close: r2(close), extreme: r2(extreme), zone: ok ? lv.zone : null, fib618: ok ? lv.fib618 : null,
+    close: r2(close), closeSource: num(closes?.[date]) > 0 ? "OFFICIAL" : "LAST_TRADE", extreme: r2(extreme), zone: ok ? lv.zone : null, fib618: ok ? lv.fib618 : null,
     from: ago, closeFrom: r2(closeAgo), oiFrom: oiAgo, oiTo: oiNow,
     oiPct: oiNow !== null && oiAgo ? r2(100 * (oiNow / oiAgo - 1)) : null,
   };
 }
 
 /** Every finished close from `from` on where a side's watch was ON, with the next close and the close 3 sessions later. */
-export function watchLog(days, from = WATCH_FROM) {
+export function watchLog(days, from = WATCH_FROM, closes = null) {
   const dates = Object.keys(days).sort();
   const out = [];
   dates.forEach((d, i) => {
     if (d < from) return;
     for (const side of ["SHORT", "LONG"]) {
-      const w = watchAt(days, d, side);
+      const w = watchAt(days, d, side, closes);
       if (!w?.on) continue;
-      const later = (k) => (dates[i + k] && finished(days[dates[i + k]]) ? days[dates[i + k]][days[dates[i + k]].length - 1][4] : null);
+      const later = (k) => (dates[i + k] && finished(days[dates[i + k]]) ? closeOf(days, dates[i + k], closes) : null);
       const n1 = later(1), n3 = later(3);
       out.push({ ...w, next1: n1 === null ? null : r2(n1 - w.close), next3: n3 === null ? null : r2(n3 - w.close), complete: n3 !== null });
     }
@@ -390,8 +412,11 @@ export function tallyTrades(trades) {
   return out;
 }
 
-/** Bars for `dates`: missing ones from the scorecard day documents, all set to the official high and low (read only). */
-async function fillDays(stored, dates, { mget, dayKey, officialKey }) {
+/**
+ * Bars for `dates`: missing ones from the scorecard day documents, all set to the official high and low
+ * (read only). `closesOut`, when given, receives the official closes { date: close } for the watch.
+ */
+async function fillDays(stored, dates, { mget, dayKey, officialKey }, closesOut = null) {
   const days = { ...(stored || {}) };
   const missing = dates.filter((d) => !days[d]);
   if (missing.length) {
@@ -405,6 +430,7 @@ async function fillDays(stored, dates, { mget, dayKey, officialKey }) {
   if (have.length) {
     const sums = (await mget(have.map(officialKey))) || [];
     have.forEach((d, i) => { if (sums[i]?.date === d) days[d] = applyOfficial(days[d], sums[i].spot); });
+    if (closesOut) Object.assign(closesOut, officialCloses(have, sums));
   }
   return days;
 }
@@ -417,7 +443,9 @@ export async function readSwing({ get, mget, dayKey, officialKey, dates }) {
   const doc = await get(SWING_KEY);
   const kept = Object.keys(doc?.days || {}).sort();
   const saved = { through: kept.length ? kept[kept.length - 1] : null, days: kept.length, trades: (doc?.trades || []).length };
-  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [], watch: doc?.watch || [], saved: { ...saved, watch: (doc?.watch || []).length } };
+  const closes = {};
+  const days = await fillDays(doc?.days, dates, { mget, dayKey, officialKey }, closes);
+  return { days, closes, trades: doc?.trades || [], watch: doc?.watch || [], saved: { ...saved, watch: (doc?.watch || []).length } };
 }
 
 /**
@@ -430,14 +458,15 @@ export async function saveSwingDay({ store, date, series, dates, dayKey, officia
     if (doc?.days?.[date]) return { status: "ALREADY" };
     const bars = barsFromSeries(series);
     if (!bars.length) return { status: "NO_BARS" };
-    const all = await fillDays({ ...(doc?.days || {}), [date]: bars }, dates, { mget: store.mget, dayKey, officialKey });
+    const closes = {};
+    const all = await fillDays({ ...(doc?.days || {}), [date]: bars }, dates, { mget: store.mget, dayKey, officialKey }, closes);
     const keep = Object.keys(all).sort().slice(-SWING_KEEP_DAYS);
     const days = Object.fromEntries(keep.map((d) => [d, all[d]]));
     const saved = new Set((doc?.trades || []).map((x) => x.id));
     const fresh = findSetups(days, { from: PAPER_FROM }).filter((x) => FINISHED.includes(x.state) && !saved.has(x.id));
     await addVisitPcr(fresh, { mget: store.mget, dayKey });
     const trades = mergeTrades(doc?.trades, fresh);
-    const watch = mergeWatch(doc?.watch, watchLog(days));
+    const watch = mergeWatch(doc?.watch, watchLog(days, WATCH_FROM, closes));
     await store.set(SWING_KEY, { days, trades, watch });
     return { status: "SAVED", days: keep.length, trades: trades.length, watch: watch.length };
   } catch (e) {

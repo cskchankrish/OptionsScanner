@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { closeText, addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS, watchAt, watchLog, mergeWatch, tallyWatch } from "../src/swingLevels.js";
+import { closeText, addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS, watchAt, watchLog, mergeWatch, tallyWatch, closeOf, officialCloses } from "../src/swingLevels.js";
 import { createSwingHandler } from "../api/swing.js";
 
 // One price per 125m candle, each a flat run of 5m bars with a 2-pt range (09:15-11:20, 11:20-13:25, 13:25-15:30).
@@ -247,4 +247,24 @@ test("next-day watch log: outcome after 1 and 3 sessions, saved flags kept once 
   assert.equal(mergeWatch([kept], log)[0].next3, 999);
   assert.equal(mergeWatch([{ ...kept, complete: false }], log)[0].next3, 10);
   assert.equal(watchLog(days, "2028-01-01").length, 0); // only closes from the start date on
+});
+
+test("next-day watch uses the official close when known, else the last trade", async () => {
+  const days = make([...path, 960, 1040]); // last 5m bar closes 1040, inside the zone 1025-1097
+  const ds = Object.keys(days).sort();
+  const last = ds[ds.length - 1];
+  assert.equal(watchAt(days, last).closeSource, "LAST_TRADE");
+  const below = watchAt(days, last, "SHORT", { [last]: 1010 }); // the auction closed below the zone
+  assert.deepEqual([below.close, below.closeSource, below.inZone, below.on], [1010, "OFFICIAL", false, false]);
+  const ago = ds[ds.length - 6];
+  assert.equal(watchAt(days, last, "SHORT", { [ago]: 1000 }).buildUp, false); // 1000 -> 1040 is no fall
+  assert.equal(closeOf(days, last, { [last]: 0 }), 1040); // a bad official value is ignored
+  const long = make([...path, 960, 1040, 1000, 1000, 1000, 990, 990, 990, 1050, 1050, 1050]);
+  const lds = Object.keys(long).sort();
+  const log = watchLog(long, lds[0], { [lds[9]]: 985 }).filter((x) => x.date === lds[8] && x.side === "SHORT");
+  assert.equal(log[0].next1, -55); // 985 official against the 1040 close
+  assert.deepEqual(officialCloses(["a", "b", "c"], [{ date: "a", spot: { close: 5, source: "nse-index-quote" } }, { date: "b", spot: { close: 6 } }, { date: "x", spot: { close: 7, source: "q" } }]), { a: 5 });
+  const s = memory({ "day:2027-01-04": { date: "2027-01-04", series: series(25000) }, "sum:2027-01-04": { date: "2027-01-04", spot: { high: 25020, low: 24980, close: 24990, source: "nse-index-quote" } } });
+  const r = await readSwing({ get: s.get, mget: s.mget, dayKey, officialKey, dates: ["2027-01-04"] });
+  assert.deepEqual(r.closes, { "2027-01-04": 24990 });
 });

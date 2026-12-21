@@ -4,7 +4,7 @@
  * here from the live timeline. Display only: nothing here feeds a decision, an alert or an order.
  */
 import React, { useEffect, useMemo, useState } from "react";
-import { barsFromTicks, closeText, currentLevels, findSetups, mergeTrades, mergeWatch, tallyTrades, tallyWatch, watchAt, watchLog, PAPER_FROM, PAPER_MIN_SAMPLE, WATCH_FROM, WATCH_LOOKBACK } from "./swingLevels.js";
+import { barsFromTicks, closeOf, closeText, currentLevels, findSetups, mergeTrades, mergeWatch, tallyTrades, tallyWatch, watchAt, watchLog, PAPER_FROM, PAPER_MIN_SAMPLE, WATCH_FROM, WATCH_LOOKBACK } from "./swingLevels.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-IN"));
@@ -94,15 +94,14 @@ function Side({ lv, t, isDark, isMobile }) {
 }
 
 /** Each side's watch from the latest finished close, how the session after it is going, and the paper log. */
-export function latestWatch(days, savedWatch, livePrice = null, side = "SHORT") {
+export function latestWatch(days, savedWatch, livePrice = null, side = "SHORT", closes = null) {
   const dates = Object.keys(days).sort();
   let w = null;
-  for (let i = dates.length - 1; i >= 0 && !w; i--) w = watchAt(days, dates[i], side);
+  for (let i = dates.length - 1; i >= 0 && !w; i--) w = watchAt(days, dates[i], side, closes);
   if (!w) return null;
   const after = dates.filter((d) => d > w.date);
-  const nextBars = after.length ? days[after[0]] : null;
-  const nextPrice = after.length === 1 && Number(livePrice) > 0 ? Number(livePrice) : nextBars?.length ? nextBars[nextBars.length - 1][4] : null;
-  const log = mergeWatch(savedWatch, watchLog(days));
+  const nextPrice = after.length === 1 && Number(livePrice) > 0 ? Number(livePrice) : after.length ? closeOf(days, after[0], closes) : null;
+  const log = mergeWatch(savedWatch, watchLog(days, WATCH_FROM, closes));
   return { ...w, nextOn: after[0] || null, nextMove: nextPrice === null ? null : nextPrice - w.close, tally: tallyWatch(log)[side] };
 }
 
@@ -127,7 +126,7 @@ function Watch({ w, t, isMobile }) {
   return (
     <div style={{ flex: "1 1 280px", minWidth: 0, border: `1px solid ${w.on ? tint : t.border}`, borderRadius: 8, padding: isMobile ? "10px 12px" : "12px 14px" }}>
       <div style={{ fontSize: isMobile ? 12.5 : 13.5, fontWeight: 800, color: w.on ? tint : t.text }}>{short ? "Down" : "Up"} watch from the {day(w.date)} close: {w.on ? `ON, leans ${short ? "down" : "up"}` : "off"}</div>
-      <div style={sub}>Close {n0(w.close)}, {short ? "high" : "low"} {n0(w.extreme)}: {w.zone ? `${w.inZone ? "inside" : "not inside"} the ${zoneName} ${n0(w.zone[0])} – ${n0(w.zone[1])}${w.inZone ? `, ${extremeText}` : ` with the ${extremeText}`}` : `no ${zoneName}`}. Last {WATCH_LOOKBACK} sessions ({day(w.from)} → {day(w.date)}): {bu}.</div>
+      <div style={sub}>{w.closeSource === "OFFICIAL" ? "Official close" : "Close (last trade, official not in yet)"} {n0(w.close)}, {short ? "high" : "low"} {n0(w.extreme)}: {w.zone ? `${w.inZone ? "inside" : "not inside"} the ${zoneName} ${n0(w.zone[0])} – ${n0(w.zone[1])}${w.inZone ? `, ${extremeText}` : ` with the ${extremeText}`}` : `no ${zoneName}`}. Last {WATCH_LOOKBACK} sessions ({day(w.from)} → {day(w.date)}): {bu}.</div>
       {w.on && w.nextOn ? <div style={sub}>{day(w.nextOn)} so far: {signed(w.nextMove)} pts from that close.</div> : null}
       <div style={sub}><strong style={{ color: t.text }}>Not proven.</strong> ON needs both: a close inside the zone and a {WATCH_LOOKBACK}-session {kind}. {WATCH_TEST[w.side]}</div>
       <div style={sub}>Paper log since {day(WATCH_FROM)}: {k.flags ? `${k.flags} flag${k.flags === 1 ? "" : "s"}; next day ${way} ${k.with1} of ${k.judged1}, 3 days later ${way} ${k.with3} of ${k.judged3}` : "no flags yet"}.</div>
@@ -166,7 +165,7 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
         if (bars.length) days[today] = bars;
       }
       const trades = mergeTrades(past.trades, findSetups(days, { from: PAPER_FROM }));
-      const watch = ["SHORT", "LONG"].map((s) => { try { return latestWatch(days, past.watch, oiData?.spotPrice, s); } catch (e) { return null; } }).filter(Boolean);
+      const watch = ["SHORT", "LONG"].map((s) => { try { return latestWatch(days, past.watch, oiData?.spotPrice, s, past.closes || null); } catch (e) { return null; } }).filter(Boolean);
       return { short: currentLevels(days, "SHORT", oiData?.spotPrice), long: currentLevels(days, "LONG", oiData?.spotPrice), trades, tally: tallyTrades(trades), watch };
     } catch (e) { return null; }
   }, [past, today, oiData?.timestamp]);
@@ -186,7 +185,7 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
             <>
               <div style={{ fontSize: 12.5, fontWeight: 800, color: t.text, margin: "10px 0 4px" }}>Next-day watch (both directions)</div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{view.watch.map((w) => <Watch key={w.side} w={w} {...p} />)}</div>
-              <div style={{ ...small, marginTop: 4 }}>The two sides tested differently: the down watch leaned for the next day only, the up watch over 3 days only. Neither is proven; both are paper-logged. Built after 18 Dec, which fitted the down watch.</div>
+              <div style={{ ...small, marginTop: 4 }}>The two sides tested differently: the down watch leaned for the next day only, the up watch over 3 days only. Neither is proven; both are paper-logged. Built after 18 Dec, which fitted the down watch. Live closes are the official NSE close. The test used the last trade before the close; from 9 to 18 Dec the two differed by 2–81 pts. On the official 18 Dec close (25,729) the close was below the zone, so the down watch would have been off that day.</div>
             </>
           ) : null}
           <div style={{ ...small, marginTop: 10 }}>
