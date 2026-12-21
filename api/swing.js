@@ -12,6 +12,9 @@
  * the Swing levels card (src/swingLevels.js), and `saved` (last date, sessions and trades in the
  * after-close save) to check that save from outside. Read-only.
  *
+ * GET /api/swing?pcr=1 returns the per-minute PCR (with Nifty spot) of recent sessions for the PCR vs
+ * Nifty chart (src/pcrChart.js). Read-only.
+ *
  * GET /api/swing?official=1 is the one exception: it also runs catchUpOfficialAlert, which sends
  * today's or yesterday's official close verdict to Telegram if its push-time alert never went out
  * (one NX claim per date, so it is sent once however often the dashboard reads it).
@@ -24,6 +27,8 @@ import { getSessionKindForDate } from "../src/marketCalendar.js";
 import { evaluateSetupOutcome, tallySetups, getSetupConfig } from "../src/outlookSetups.js";
 import { readSwing, PAPER_FROM } from "../src/swingLevels.js";
 import { OFFICIAL_KEYS, OFFICIAL_SEND_OPTS, catchUpOfficialAlert } from "../src/officialOi.js";
+import { pcrChartDates, pcrDayFromDoc, PCR_FLOW_FROM } from "../src/pcrChart.js";
+import { compactFlowPath } from "../src/holdShadow.js";
 
 export const SWING_API_DEFAULT_DAYS = 30;
 export const SWING_API_MAX_DAYS = 120;
@@ -37,6 +42,7 @@ async function defaultDeps() {
     now: () => Date.now(),
     mget: (ks) => store.mget(ks),
     get: (k) => store.get(k),
+    lrange: (k, a, b) => store.lrange(k, a, b),
     env: () => process.env,
     // Official close alert catch-up only (one SET NX per read; a send at most once per date).
     setNx: async (k, v, ttl) => (await import("./nifty-oi.js")).redisRestSetNx(k, v, ttl),
@@ -107,6 +113,26 @@ export function createSwingHandler(overrides = {}) {
         alert = await catchUpOfficialAlert(official, { todayIso: istOf(nowMs).date, nowMs, setNx: deps.setNx, del: deps.del, mget: deps.mget, sendText: deps.sendText });
       }
       return res.status(200).json({ ok: true, official, alert: alert.status });
+    }
+    // ?pcr=1 → the per-minute PCR path of recent sessions for the PCR vs Nifty chart (src/pcrChart.js):
+    // past days from the day documents (PCR with spot), today from the live flow list (PCR only; the
+    // page adds spot from its own timeline). Read-only.
+    if (String(req.query?.pcr || "") === "1") {
+      try {
+        const today = istOf(deps.now()).date;
+        const dates = pcrChartDates(today);
+        const docs = dates.length ? (await deps.mget(dates.map(scKeys.day))) || [] : [];
+        const days = {};
+        dates.forEach((d, i) => { const p = pcrDayFromDoc(docs[i], d); if (p) days[d] = p; });
+        if (dates[0] === today && !days[today] && typeof deps.lrange === "function") {
+          const f = compactFlowPath(await deps.lrange(scKeys.flow(today), 0, -1));
+          const keep = f.m.map((_, i) => i).filter((i) => f.r[i] !== null);
+          if (keep.length) days[today] = { m: keep.map((i) => f.m[i]), s: null, r: keep.map((i) => f.r[i]) };
+        }
+        return res.status(200).json({ ok: true, from: PCR_FLOW_FROM, days });
+      } catch (e) {
+        return res.status(200).json({ ok: false, error: "store unavailable" });
+      }
     }
     if (String(req.query?.levels || "") === "1") {
       try {
