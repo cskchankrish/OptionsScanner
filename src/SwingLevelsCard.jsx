@@ -4,7 +4,7 @@
  * here from the live timeline. Display only: nothing here feeds a decision, an alert or an order.
  */
 import React, { useEffect, useMemo, useState } from "react";
-import { barsFromTicks, closeText, currentLevels, findSetups, mergeTrades, tallyTrades, PAPER_FROM, PAPER_MIN_SAMPLE } from "./swingLevels.js";
+import { barsFromTicks, closeText, currentLevels, findSetups, mergeTrades, mergeWatch, tallyTrades, tallyWatch, watchAt, watchLog, PAPER_FROM, PAPER_MIN_SAMPLE, WATCH_FROM, WATCH_LOOKBACK } from "./swingLevels.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-IN"));
@@ -93,6 +93,47 @@ function Side({ lv, t, isDark, isMobile }) {
   );
 }
 
+/** Each side's watch from the latest finished close, how the session after it is going, and the paper log. */
+export function latestWatch(days, savedWatch, livePrice = null, side = "SHORT") {
+  const dates = Object.keys(days).sort();
+  let w = null;
+  for (let i = dates.length - 1; i >= 0 && !w; i--) w = watchAt(days, dates[i], side);
+  if (!w) return null;
+  const after = dates.filter((d) => d > w.date);
+  const nextBars = after.length ? days[after[0]] : null;
+  const nextPrice = after.length === 1 && Number(livePrice) > 0 ? Number(livePrice) : nextBars?.length ? nextBars[nextBars.length - 1][4] : null;
+  const log = mergeWatch(savedWatch, watchLog(days));
+  return { ...w, nextOn: after[0] || null, nextMove: nextPrice === null ? null : nextPrice - w.close, tally: tallyWatch(log)[side] };
+}
+
+// Test result per side, 2023-26 (src/swingLevels.js, watchAt).
+const WATCH_TEST = {
+  SHORT: "On 2023–26 the next day closed lower 58–61% of 19–26 times, against 47% on any day and 36–41% when the zone had no build-up. Three days later it was a coin flip (50–54%).",
+  LONG: "On 2023–26 the next day closed higher only 50–54% of 13–14 times, about the same as any day (53%), so it gives no next-day lean. Three days later it was higher 69–71%, against 59–63% when the zone had no build-up: a 3-day lean on very few cases.",
+};
+
+function Watch({ w, t, isMobile }) {
+  const short = w.side === "SHORT";
+  const sub = { fontSize: isMobile ? 11.5 : 12, color: t.textSub, lineHeight: 1.5, marginTop: 4 };
+  const tint = short ? "#d97706" : "#0891b2";
+  const pct = (v) => `${v > 0 ? "+" : ""}${v}%`;
+  const kind = short ? "short build-up" : "long build-up";
+  const move = `spot ${n0(w.closeFrom)} → ${n0(w.close)}, futures OI ${w.oiPct === null ? "—" : pct(w.oiPct)}`;
+  const bu = w.buildUp === null ? "futures OI missing" : `${w.buildUp ? "" : "no "}${kind} (${move})`;
+  const zoneName = short ? "short zone" : "dip-buy zone";
+  const extremeText = short ? "high below 78.6%" : "low above 78.6%";
+  const k = w.tally;
+  const way = short ? "lower" : "higher";
+  return (
+    <div style={{ flex: "1 1 280px", minWidth: 0, border: `1px solid ${w.on ? tint : t.border}`, borderRadius: 8, padding: isMobile ? "10px 12px" : "12px 14px" }}>
+      <div style={{ fontSize: isMobile ? 12.5 : 13.5, fontWeight: 800, color: w.on ? tint : t.text }}>{short ? "Down" : "Up"} watch from the {day(w.date)} close: {w.on ? `ON, leans ${short ? "down" : "up"}` : "off"}</div>
+      <div style={sub}>Close {n0(w.close)}, {short ? "high" : "low"} {n0(w.extreme)}: {w.zone ? `${w.inZone ? "inside" : "not inside"} the ${zoneName} ${n0(w.zone[0])} – ${n0(w.zone[1])}${w.inZone ? `, ${extremeText}` : ` with the ${extremeText}`}` : `no ${zoneName}`}. Last {WATCH_LOOKBACK} sessions ({day(w.from)} → {day(w.date)}): {bu}.</div>
+      {w.on && w.nextOn ? <div style={sub}>{day(w.nextOn)} so far: {signed(w.nextMove)} pts from that close.</div> : null}
+      <div style={sub}><strong style={{ color: t.text }}>Not proven.</strong> ON needs both: a close inside the zone and a {WATCH_LOOKBACK}-session {kind}. {WATCH_TEST[w.side]}</div>
+      <div style={sub}>Paper log since {day(WATCH_FROM)}: {k.flags ? `${k.flags} flag${k.flags === 1 ? "" : "s"}; next day ${way} ${k.with1} of ${k.judged1}, 3 days later ${way} ${k.with3} of ${k.judged3}` : "no flags yet"}.</div>
+    </div>
+  );
+}
 let cache = null; // { at, body } shared across remounts
 
 export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
@@ -125,7 +166,8 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
         if (bars.length) days[today] = bars;
       }
       const trades = mergeTrades(past.trades, findSetups(days, { from: PAPER_FROM }));
-      return { short: currentLevels(days, "SHORT", oiData?.spotPrice), long: currentLevels(days, "LONG", oiData?.spotPrice), trades, tally: tallyTrades(trades) };
+      const watch = ["SHORT", "LONG"].map((s) => { try { return latestWatch(days, past.watch, oiData?.spotPrice, s); } catch (e) { return null; } }).filter(Boolean);
+      return { short: currentLevels(days, "SHORT", oiData?.spotPrice), long: currentLevels(days, "LONG", oiData?.spotPrice), trades, tally: tallyTrades(trades), watch };
     } catch (e) { return null; }
   }, [past, today, oiData?.timestamp]);
 
@@ -140,6 +182,13 @@ export function SwingLevelsCard({ oiData, t, isDark, isMobile }) {
       {!view ? <div style={small}>{failed ? "Could not load past sessions. It tries again in a few minutes." : "Loading past sessions…"}</div> : (
         <>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Side lv={view.short} {...p} /><Side lv={view.long} {...p} /></div>
+          {view.watch.length ? (
+            <>
+              <div style={{ fontSize: 12.5, fontWeight: 800, color: t.text, margin: "10px 0 4px" }}>Next-day watch (both directions)</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{view.watch.map((w) => <Watch key={w.side} w={w} {...p} />)}</div>
+              <div style={{ ...small, marginTop: 4 }}>The two sides tested differently: the down watch leaned for the next day only, the up watch over 3 days only. Neither is proven; both are paper-logged. Built after 18 Dec, which fitted the down watch.</div>
+            </>
+          ) : null}
           <div style={{ ...small, marginTop: 10 }}>
             <strong style={{ color: t.text }}>Not proven.</strong> On 2023–26 data, the short made about +38 pts a trade over only 26 trades, and about 3 in 4 hit the stop. The dip buy lost about 34 pts a trade. The tests below used 2-hour blocks (09:15–11:15, 11:15–13:15, 13:15–15:30), because 5-minute history only starts in Dec 2025. Over that last year, the blocks and 125m candles gave the same swing points bar one.
           </div>

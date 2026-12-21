@@ -244,6 +244,88 @@ export function currentLevels(days, side = "SHORT", livePrice = null) {
   };
 }
 
+/**
+ * Next-day watch (owner 21-Dec-2026, after the 18-Dec close in the zone and a week of futures short build-up
+ * came before a fall on 21-Dec; owner: both directions, always). At a session's close, per side:
+ *   zone     SHORT: the close is inside the short zone (50%..78.6% back up a fall, the leg as it stood at
+ *            that close) and the day's high stayed below 78.6%. LONG: the mirror (50%..78.6% back down a
+ *            rise, the day's low stayed above 78.6%).
+ *   build-up over the last WATCH_LOOKBACK sessions futures OI (near + next, the day's last reading) rose while
+ *            spot closed lower (SHORT: short build-up) or higher (LONG: long build-up); no deadband
+ * Tested 21-Dec-2026 on 2023-26 (2-hour blocks, TradingView OI), with the move in the flag's direction:
+ *   SHORT next day lower 58-61% of 19-26 (any day 47%, zone without build-up 36-41%); 3 days later 50-54%.
+ *   LONG  next day higher 50-54% of 13-14 (any day 53%): nothing; 3 days later higher 69-71% (zone without
+ *         build-up 59-63%, any leg 52-55%).
+ * The two sides do not agree (one leans the next day, the other over 3 days) and the samples are small: not
+ * proven either way. Shown and paper-logged for both sides.
+ */
+export const WATCH_FROM = "2026-12-21"; // paper log: closes after the rule was fixed (18-Dec was the example)
+export const WATCH_LOOKBACK = 5;
+
+const lastOi = (bars) => { for (let i = bars.length - 1; i >= 0; i--) if (num(bars[i][5]) !== null) return Number(bars[i][5]); return null; };
+const finished = (bars) => Boolean(bars?.length) && bars[bars.length - 1][0] >= BLOCK_LAST_BAR[2];
+
+/** The watch of one side at the close of `date` (a finished session in `days`), or null when it cannot be judged. */
+export function watchAt(days, date, side = "SHORT") {
+  const dates = Object.keys(days).sort().filter((d) => d <= date);
+  const bars = days[date];
+  if (dates[dates.length - 1] !== date || !finished(bars) || dates.length <= WATCH_LOOKBACK) return null;
+  const short = side === "SHORT";
+  const upTo = Object.fromEntries(dates.map((d) => [d, days[d]]));
+  const lv = currentLevels(upTo, side);
+  const close = bars[bars.length - 1][4];
+  const extreme = short ? Math.max(...bars.map((b) => b[2])) : Math.min(...bars.map((b) => b[3])); // high for a short, low for a long
+  const ago = dates[dates.length - 1 - WATCH_LOOKBACK];
+  const closeAgo = days[ago][days[ago].length - 1][4];
+  const oiNow = lastOi(bars), oiAgo = lastOi(days[ago]);
+  const buildUp = oiNow !== null && oiAgo !== null ? (short ? close < closeAgo : close > closeAgo) && oiNow > oiAgo : null;
+  const ok = lv.status === "OK";
+  // Real prices: the short zone runs up from zone[0] to zone[1]; the long zone runs down.
+  const inZone = ok && (short ? close >= lv.zone[0] && close < lv.zone[1] && extreme < lv.zone[1] : close <= lv.zone[0] && close > lv.zone[1] && extreme > lv.zone[1]);
+  return {
+    id: `${side}|${date}`, side, date, on: Boolean(inZone && buildUp), inZone, buildUp,
+    close: r2(close), extreme: r2(extreme), zone: ok ? lv.zone : null, fib618: ok ? lv.fib618 : null,
+    from: ago, closeFrom: r2(closeAgo), oiFrom: oiAgo, oiTo: oiNow,
+    oiPct: oiNow !== null && oiAgo ? r2(100 * (oiNow / oiAgo - 1)) : null,
+  };
+}
+
+/** Every finished close from `from` on where a side's watch was ON, with the next close and the close 3 sessions later. */
+export function watchLog(days, from = WATCH_FROM) {
+  const dates = Object.keys(days).sort();
+  const out = [];
+  dates.forEach((d, i) => {
+    if (d < from) return;
+    for (const side of ["SHORT", "LONG"]) {
+      const w = watchAt(days, d, side);
+      if (!w?.on) continue;
+      const later = (k) => (dates[i + k] && finished(days[dates[i + k]]) ? days[dates[i + k]][days[dates[i + k]].length - 1][4] : null);
+      const n1 = later(1), n3 = later(3);
+      out.push({ ...w, next1: n1 === null ? null : r2(n1 - w.close), next3: n3 === null ? null : r2(n3 - w.close), complete: n3 !== null });
+    }
+  });
+  return out;
+}
+
+/** Saved flags first (kept for good), then newer ones; an incomplete saved flag is replaced by a fresher one. */
+export function mergeWatch(saved, fresh) {
+  const key = (x) => x.id || `SHORT|${x.date}`;
+  const by = new Map((Array.isArray(saved) ? saved : []).map((x) => [key(x), x]));
+  for (const x of fresh) if (!by.get(key(x))?.complete) by.set(key(x), x);
+  return [...by.values()].sort((a, b) => `${a.date}${a.side}`.localeCompare(`${b.date}${b.side}`));
+}
+
+/** Per side: flags, and how many moved the flag's way (lower for SHORT, higher for LONG) next day and 3 days later. */
+export function tallyWatch(log) {
+  const out = {};
+  for (const side of ["SHORT", "LONG"]) {
+    const s = log.filter((x) => (x.side || "SHORT") === side);
+    const way = (v) => (side === "SHORT" ? v < 0 : v > 0);
+    const one = s.filter((x) => x.next1 !== null), three = s.filter((x) => x.next3 !== null);
+    out[side] = { flags: s.length, judged1: one.length, with1: one.filter((x) => way(x.next1)).length, judged3: three.length, with3: three.filter((x) => way(x.next3)).length };
+  }
+  return out;
+}
 /** "above 50%, below 61.8%"; above/below flip for the dip-buy side (a fall back into a rise). */
 export function closeText(c, short) {
   const [past, not] = short ? ["above", "below"] : ["below", "above"];
@@ -335,7 +417,7 @@ export async function readSwing({ get, mget, dayKey, officialKey, dates }) {
   const doc = await get(SWING_KEY);
   const kept = Object.keys(doc?.days || {}).sort();
   const saved = { through: kept.length ? kept[kept.length - 1] : null, days: kept.length, trades: (doc?.trades || []).length };
-  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [], saved };
+  return { days: await fillDays(doc?.days, dates, { mget, dayKey, officialKey }), trades: doc?.trades || [], watch: doc?.watch || [], saved: { ...saved, watch: (doc?.watch || []).length } };
 }
 
 /**
@@ -355,8 +437,9 @@ export async function saveSwingDay({ store, date, series, dates, dayKey, officia
     const fresh = findSetups(days, { from: PAPER_FROM }).filter((x) => FINISHED.includes(x.state) && !saved.has(x.id));
     await addVisitPcr(fresh, { mget: store.mget, dayKey });
     const trades = mergeTrades(doc?.trades, fresh);
-    await store.set(SWING_KEY, { days, trades });
-    return { status: "SAVED", days: keep.length, trades: trades.length };
+    const watch = mergeWatch(doc?.watch, watchLog(days));
+    await store.set(SWING_KEY, { days, trades, watch });
+    return { status: "SAVED", days: keep.length, trades: trades.length, watch: watch.length };
   } catch (e) {
     return { status: "ERROR", error: e?.message };
   }

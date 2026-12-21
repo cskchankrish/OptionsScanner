@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { closeText, addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS } from "../src/swingLevels.js";
+import { closeText, addVisitPcr, pcrOfVisit, applyOfficial, barsFromTicks, currentLevels, findSetups, mergeTrades, tallyTrades, readSwing, saveSwingDay, SWING_KEY, SWING_KEEP_DAYS, watchAt, watchLog, mergeWatch, tallyWatch } from "../src/swingLevels.js";
 import { createSwingHandler } from "../api/swing.js";
 
 // One price per 125m candle, each a flat run of 5m bars with a 2-pt range (09:15-11:20, 11:20-13:25, 13:25-15:30).
@@ -149,9 +149,12 @@ test("API: ?levels=1 reads only, and says so when the store is down", async () =
   const ok = await call({});
   assert.equal(ok.ok, true);
   assert.equal(ok.days["2027-01-04"].length, 75);
-  assert.deepEqual(ok.saved, { through: null, days: 0, trades: 0 }); // rebuilt, never saved
-  s.m.set(SWING_KEY, { days: { "2027-01-04": [], "2026-12-31": [] }, trades: [{ id: "a" }] });
-  assert.deepEqual((await call({})).saved, { through: "2027-01-04", days: 2, trades: 1 });
+  assert.deepEqual(ok.saved, { through: null, days: 0, trades: 0, watch: 0 }); // rebuilt, never saved
+  assert.deepEqual(ok.watch, []);
+  s.m.set(SWING_KEY, { days: { "2027-01-04": [], "2026-12-31": [] }, trades: [{ id: "a" }], watch: [{ date: "2027-01-04" }] });
+  const again = await call({});
+  assert.deepEqual(again.saved, { through: "2027-01-04", days: 2, trades: 1, watch: 1 });
+  assert.equal(again.watch.length, 1);
   assert.ok(!s.log.some((l) => l.startsWith("SET")));
   assert.equal((await call({ get: async () => { throw new Error("down"); } })).ok, false);
 });
@@ -192,4 +195,56 @@ test("PCR over a visit: touch, highest, lowest, end; minutes outside the visit i
   const list = [{ id: "a", visit }, { id: "b", visit: null }, { id: "c", visit, pcr: { touch: 9 } }];
   await addVisitPcr(list, { mget: s.mget, dayKey });
   assert.deepEqual([list[0].pcr.high, list[1].pcr, list[2].pcr.touch], [0.95, undefined, 9]);
+});
+
+test("next-day watch: close in the short zone plus a 5-session short build-up", () => {
+  const days = make([...path, 960, 1040]); // bounce from 900; the session closes 1040, high 1041
+  const ds = Object.keys(days).sort();
+  const last = ds[ds.length - 1];
+  const w = watchAt(days, last);
+  assert.equal(w.inZone, true); // zone 1025-1097 of the fall 1151 -> 899
+  assert.equal(w.buildUp, true); // spot 1080 -> 1040, OI rising
+  assert.equal(watchAt(days, last, "LONG").on, false); // falling spot is no long build-up
+  assert.equal(w.on, true);
+  assert.equal(w.from, ds[ds.length - 6]);
+  assert.equal(watchAt(days, ds[ds.length - 2]).on, false); // closed at 900, below the zone
+  const flat = structuredClone(days);
+  flat[last] = flat[last].map((b) => [...b.slice(0, 5), 100000]); // OI fell: no build-up
+  assert.equal(watchAt(flat, last).on, false);
+  const high = make([...path, 1110, 1040]); // high 1111 past 78.6%
+  assert.equal(watchAt(high, Object.keys(high).sort().pop()).inZone, false);
+  const running = structuredClone(days);
+  running[last] = running[last].slice(0, -1); // session not finished
+  assert.equal(watchAt(running, last), null);
+});
+
+test("next-day watch, long mirror: close in the dip-buy zone plus a 5-session long build-up", () => {
+  const days = make(mirror([...path, 960, 1040])); // rise to 1301, dip back to 1160 (low 1159)
+  const last = Object.keys(days).sort().pop();
+  const w = watchAt(days, last, "LONG");
+  assert.deepEqual([w.inZone, w.buildUp, w.on, w.side], [true, true, true, "LONG"]);
+  assert.ok(w.close <= w.zone[0] && w.close > w.zone[1] && w.extreme > w.zone[1]);
+  assert.equal(watchAt(days, last, "SHORT").on, false);
+  const deep = make(mirror([...path, 1110, 1040])); // low 1089 past 78.6%
+  assert.equal(watchAt(deep, Object.keys(deep).sort().pop(), "LONG").inZone, false);
+});
+
+test("next-day watch log: outcome after 1 and 3 sessions, saved flags kept once complete", () => {
+  const days = make([...path, 960, 1040, 1000, 1000, 1000, 990, 990, 990, 1050, 1050, 1050]);
+  const ds = Object.keys(days).sort();
+  const log = watchLog(days, ds[0]).filter((x) => x.date === ds[8] && x.side === "SHORT");
+  assert.equal(log.length, 1);
+  assert.equal(log[0].next1, -40);
+  assert.equal(log[0].next3, 10);
+  assert.equal(log[0].complete, true);
+  assert.deepEqual(tallyWatch(log).SHORT, { flags: 1, judged1: 1, with1: 1, judged3: 1, with3: 0 });
+  const m = make(mirror([...path, 960, 1040, 1000, 1000, 1000, 990, 990, 990, 1050, 1050, 1050]));
+  const up = watchLog(m, ds[0]).filter((x) => x.date === ds[8] && x.side === "LONG");
+  assert.deepEqual([up.length, up[0].next1, up[0].next3], [1, 40, -10]);
+  assert.deepEqual(tallyWatch(up).LONG, { flags: 1, judged1: 1, with1: 1, judged3: 1, with3: 0 });
+  assert.equal(mergeWatch(log, up).length, 2); // same date, two sides
+  const kept = { ...log[0], next3: 999 };
+  assert.equal(mergeWatch([kept], log)[0].next3, 999);
+  assert.equal(mergeWatch([{ ...kept, complete: false }], log)[0].next3, 10);
+  assert.equal(watchLog(days, "2028-01-01").length, 0); // only closes from the start date on
 });

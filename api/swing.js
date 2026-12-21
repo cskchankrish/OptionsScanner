@@ -111,8 +111,8 @@ export function createSwingHandler(overrides = {}) {
     if (String(req.query?.levels || "") === "1") {
       try {
         const dates = lastDates(istOf(deps.now()).date, SWING_LEVEL_DAYS).filter((d) => getSessionKindForDate(d) === "WEEKDAY");
-        const { days, trades, saved } = await readSwing({ get: deps.get, mget: deps.mget, dayKey: scKeys.day, officialKey: swingKeys.day, dates });
-        return res.status(200).json({ ok: true, paperFrom: PAPER_FROM, saved, days, trades });
+        const { days, trades, watch, saved } = await readSwing({ get: deps.get, mget: deps.mget, dayKey: scKeys.day, officialKey: swingKeys.day, dates });
+        return res.status(200).json({ ok: true, paperFrom: PAPER_FROM, saved, days, trades, watch });
       } catch (e) {
         return res.status(200).json({ ok: false, error: "store unavailable" });
       }
