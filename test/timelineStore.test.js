@@ -106,11 +106,11 @@ const morning = (to = NOW_MIN - 1) => { const out = []; for (let m = 555; m <= t
 
 // ── src/timelineStore.js ──
 
-test("mode: blob | both | hash, anything else is both", () => {
-  assert.equal(store.timelineStoreMode({}), "both");
+test("mode: blob | both | hash, anything else is hash", () => {
+  assert.equal(store.timelineStoreMode({}), "hash");
   assert.equal(store.timelineStoreMode({ TIMELINE_STORE: "HASH" }), "hash");
   assert.equal(store.timelineStoreMode({ TIMELINE_STORE: "blob" }), "blob");
-  assert.equal(store.timelineStoreMode({ TIMELINE_STORE: "nonsense" }), "both");
+  assert.equal(store.timelineStoreMode({ TIMELINE_STORE: "nonsense" }), "hash");
 });
 
 test("date keys: d-m-yyyy, dd-mm-yyyy, slashes and ISO all map to one hash per day", () => {
@@ -196,7 +196,7 @@ test("replay: a full day written minute by minute reads back tick for tick", asy
 
 test("both mode: a refresh writes its minute to the hash and the old key; snapshots refer to the hash", async () => {
   const r = fakeRedis();
-  await withEnv(r, undefined, async () => {
+  await withEnv(r, "both", async () => {
     const res = await refresh();
     assert.equal(res.ok, true, res.error);
     const tl = res.payload.intradayTimeline;
@@ -269,6 +269,16 @@ test("hash mode: a backfill push goes to the backfill hash and its count is repo
   });
 });
 
+test("default (unset) is hash-only: no old key written", async () => {
+  const r = fakeRedis();
+  await withEnv(r, undefined, async () => {
+    const res = await refresh();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(r.strings.has(BLOB), false);
+    assert.equal(r.hashTicks(HASH).at(-1).minutes, NOW_MIN);
+  });
+});
+
 test("blob mode: exactly the old behaviour (whole key, timeline inside the snapshot, no hash)", async () => {
   const r = fakeRedis();
   await withEnv(r, "blob", async () => {
@@ -285,7 +295,7 @@ test("blob mode: exactly the old behaviour (whole key, timeline inside the snaps
 test("both mode, day stored before the switch: the old key fills the timeline and seeds the hash", async () => {
   const r = fakeRedis();
   r.strings.set(BLOB, JSON.stringify(morning()));
-  await withEnv(r, undefined, async () => {
+  await withEnv(r, "both", async () => {
     const res = await refresh();
     assert.equal(res.ok, true, res.error);
     assert.equal(res.payload.intradayTimeline.length, NOW_MIN - 555 + 1);

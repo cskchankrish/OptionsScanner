@@ -11,8 +11,9 @@
  *
  * TIMELINE_STORE (Vercel env) picks the mode:
  *   blob  the old whole-array keys only (rollback)
- *   both  default: write the hash AND the old key, read the hash first (old key as fallback)
- *   hash  write the hash only; the old key is read only for days stored before the switch
+ *   both  write the hash AND the old key, read the hash first (old key as fallback); 19-22 Dec 2026
+ *   hash  default since 22-Dec-2026 (after two clean sessions in both): write the hash only; the old
+ *         key is read only for days stored before the switch
  * Pure apart from the injected `command(args)` (Upstash REST command → result).
  */
 
@@ -21,10 +22,10 @@ export const TL_BF_PREFIX = "nifty:tl:bf:";
 export const TL_TTL_SEC = 14 * 86400;
 export const TIMELINE_STORE_MODES = ["blob", "both", "hash"];
 
-/** The configured mode; anything unknown or unset is "both". */
+/** The configured mode; anything unknown or unset is "hash". Rollback: TIMELINE_STORE=both or blob. */
 export function timelineStoreMode(env = process.env) {
   const v = String(env?.TIMELINE_STORE || "").trim().toLowerCase();
-  return TIMELINE_STORE_MODES.includes(v) ? v : "both";
+  return TIMELINE_STORE_MODES.includes(v) ? v : "hash";
 }
 
 /** "19-12-2026", "5-12-2026", "19/12/2026" or "2026-12-19" → "2026-12-19"; null when unreadable. */

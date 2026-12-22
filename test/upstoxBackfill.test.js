@@ -15,6 +15,8 @@ for (const k of [
 const FAKE_REDIS = "https://fake-redis.invalid";
 process.env.UPSTASH_REDIS_REST_URL = FAKE_REDIS;
 process.env.UPSTASH_REDIS_REST_TOKEN = "fake-token";
+// These tests read and write the old whole-array keys; the hash path is covered by timelineStore.test.js.
+process.env.TIMELINE_STORE = "both";
 
 const { convertUpstoxBackfill } = await import("../src/upstoxBackfill.js");
 const { convertUpstoxBundle, PUSH_SOURCE } = await import("../src/upstoxBundle.js");
