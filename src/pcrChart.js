@@ -126,6 +126,33 @@ export function dailyRows(eodHistory) {
   return out.sort((a, b) => (a.date < b.date ? -1 : 1));
 }
 
+/**
+ * Daily rows from the NSE bhavcopy history file (src/data/pcrHistory.json: { fields, rows }), oldest first.
+ * A session is an expiry day when it is the near expiry of an earlier row (history has the real
+ * expiry dates, Thursday before Sep 2025 and Tuesday after), so no weekday rule is needed.
+ */
+export function historyRows(file) {
+  const f = Array.isArray(file?.fields) ? file.fields : [];
+  const iD = f.indexOf("date"), iC = f.indexOf("close"), iP = f.indexOf("pcr"), iE = f.indexOf("exp");
+  if (iD < 0 || iC < 0 || iP < 0) return [];
+  const rows = (Array.isArray(file.rows) ? file.rows : []).filter((r) => Array.isArray(r) && typeof r[iD] === "string");
+  const exps = new Set(iE >= 0 ? rows.map((r) => r[iE]) : []);
+  const out = [];
+  for (const r of rows) {
+    const close = pos(r[iC]), pcr = pos(r[iP]);
+    if (close === null || pcr === null) continue;
+    out.push({ date: r[iD], close, pcr, live: false, expiry: exps.has(r[iD]), src: "nse" });
+  }
+  return out.sort((a, b) => (a.date < b.date ? -1 : 1));
+}
+
+/** History rows, then the dashboard's own rows for sessions after the history ends (today included). */
+export function mergeDaily(hist, recorded) {
+  const h = Array.isArray(hist) ? hist : [];
+  const lastH = h.length ? h[h.length - 1].date : "";
+  return [...h, ...(Array.isArray(recorded) ? recorded : []).filter((r) => r.date > lastH).map((r) => ({ ...r, src: "live" }))];
+}
+
 /** A padded [lo, hi] range over the values, with `minSpan` so a flat line is not blown up. */
 export function niceRange(values, minSpan) {
   const v = values.filter((x) => x !== null && Number.isFinite(x));

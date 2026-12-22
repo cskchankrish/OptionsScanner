@@ -5,7 +5,7 @@
  * Display only: no signal, no order.
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { dayPoints, dailyRows, hhmmOf, niceRange, timelineSpots, SESSION_OPEN, SESSION_CLOSE } from "./pcrChart.js";
+import { dayPoints, dailyRows, historyRows, mergeDaily, hhmmOf, niceRange, timelineSpots, SESSION_OPEN, SESSION_CLOSE } from "./pcrChart.js";
 import { isoOfStamp } from "./SwingLevelsCard.jsx";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -14,8 +14,14 @@ const n0 = (v) => (v === null || v === undefined ? "—" : Math.round(v).toLocal
 const p2 = (v) => (v === null || v === undefined ? "—" : Number(v).toFixed(2));
 // Validated categorical slots 1 and 2 (dataviz default palette), light / dark.
 const COLORS = { nifty: ["#257de0", "#338ced"], pcr: ["#f47230", "#e76624"] };
-// PCR reference lines: 1.0, and the Synergy veto levels (owner rule 8-Dec / 17-Dec-2026).
-const PCR_REFS = [{ v: 1, label: "1.00" }, { v: 0.65, label: "0.65 veto" }, { v: 1.63, label: "1.63 veto" }];
+// PCR reference lines: 1.0, the Synergy veto levels (owner rule 8-Dec / 17-Dec-2026), and the app's
+// "5Y" extremes (capitulation floor ≤ 0.52, peak overbought ≥ 1.65; owner asked for both, 22-Dec-2026).
+const PCR_REFS = [
+  { v: 0.52, label: "0.52 5Y floor", dash: "6 3" }, { v: 0.65, label: "0.65 veto" }, { v: 1, label: "1.00" },
+  { v: 1.63, label: "1.63 veto" }, { v: 1.65, label: "1.65 5Y peak", dash: "6 3" },
+];
+const RANGES = [{ k: "1M", n: 22 }, { k: "3M", n: 65 }, { k: "1Y", n: 250 }, { k: "2Y", n: 520 }];
+let history = null; // the NSE bhavcopy daily history, loaded once on first Daily view
 
 let cache = null; // { at, body }
 
@@ -86,6 +92,7 @@ function PcrPlot({ pts, xDomain, xTicks, markers = [], maxGap, dots, combined, t
   const cN = COLORS.nifty[isDark ? 1 : 0], cP = COLORS.pcr[isDark ? 1 : 0];
   const grid = t.border, muted = t.textMuted || t.textSub;
   const nTicks = 4;
+  const refs = rR ? PCR_REFS.filter((x) => x.v > rR[0] && x.v < rR[1]) : [];
 
   const onMove = (e) => {
     const b = box.current?.getBoundingClientRect();
@@ -125,12 +132,21 @@ function PcrPlot({ pts, xDomain, xTicks, markers = [], maxGap, dots, combined, t
           </g>
         ))}
         {/* PCR reference lines inside the PCR range */}
-        {rR ? PCR_REFS.filter((x) => x.v > rR[0] && x.v < rR[1]).map((x) => (
-          <g key={x.v}>
-            <line x1={PAD_L} x2={W - PAD_R} y1={yROf(x.v)} y2={yROf(x.v)} stroke={cP} strokeOpacity="0.55" strokeWidth="1" strokeDasharray="2 3" />
-            <text x={W - PAD_R - 3} y={yROf(x.v) - 3} fontSize={fs - 1} fill={muted} textAnchor="end">PCR {x.label}</text>
-          </g>
-        )) : null}
+        {refs.map((x) => (
+          <line key={x.v} x1={PAD_L} x2={W - PAD_R} y1={yROf(x.v)} y2={yROf(x.v)} stroke={cP} strokeOpacity="0.55" strokeWidth="1" strokeDasharray={x.dash || "2 3"} />
+        ))}
+        {/* the 5Y lines outside the PCR scale: a small pointer at the edge, so they are never silently missing */}
+        {rR ? (() => {
+          const lo = PCR_REFS.filter((x) => x.dash && x.v <= rR[0]), hi = PCR_REFS.filter((x) => x.dash && x.v >= rR[1]);
+          const bottom = combined ? H1 : H1 + GAP + H2;
+          const top = combined ? LB : H1 + GAP + LB;
+          return (
+            <g fontSize={fs - 1} fill={muted} textAnchor="end">
+              {hi.length ? <text x={W - PAD_R - 3} y={top + fs}>{`↑ PCR ${hi.map((x) => x.label).join(", ")} (above)`}</text> : null}
+              {lo.length ? <text x={W - PAD_R - 3} y={bottom - 4}>{`↓ PCR ${lo.map((x) => x.label).join(", ")} (below)`}</text> : null}
+            </g>
+          );
+        })() : null}
         {/* expiry markers */}
         {markers.map((m) => (
           <g key={m.x}>
@@ -147,6 +163,15 @@ function PcrPlot({ pts, xDomain, xTicks, markers = [], maxGap, dots, combined, t
             {p.r !== null ? <circle cx={xOf(p.x)} cy={yROf(p.r)} r="3.5" fill={p.live ? t.surface : cP} stroke={p.live ? cP : t.surface} strokeWidth="1.5" /> : null}
           </g>
         )) : null}
+        {/* reference-line labels over the series, with a surface halo so a dense line does not hide them;
+            a line just under another (1.63 under 1.65) puts its label below the line */}
+        <g fontSize={fs - 1} fill={muted} textAnchor="end" stroke={t.surface} strokeWidth="3" paintOrder="stroke" strokeLinejoin="round">
+          {refs.map((x, i) => {
+            const y = yROf(x.v), above = refs[i + 1];
+            const below = above && y - yROf(above.v) < fs + 2;
+            return <text key={x.v} x={W - PAD_R - 3} y={below ? y + fs : y - 3}>PCR {x.label}</text>;
+          })}
+        </g>
         {/* legend / panel names (text ink; the line beside carries the colour) */}
         <g fontSize={fs + 1} fontWeight="700" fill={t.text}>
           {combined ? (
@@ -198,7 +223,17 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
   const [body, setBody] = useState(cache?.body || null);
   const [failed, setFailed] = useState(false);
   const [pick, setPick] = useState(null);
+  const [range, setRange] = useState("2Y");
+  const [hist, setHist] = useState(history);
   const today = isoOfStamp(oiData?.timestamp);
+
+  // The 2-year history is a separate chunk, loaded the first time the Daily view opens.
+  useEffect(() => {
+    if (mode !== "daily" || hist) return undefined;
+    let on = true;
+    import("./data/pcrHistory.json").then((m) => { history = historyRows(m.default || m); if (on) setHist(history); }).catch(() => { if (on) setHist([]); });
+    return () => { on = false; };
+  }, [mode, hist]);
 
   useEffect(() => {
     let on = true;
@@ -233,7 +268,9 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
 
   const dates = Object.keys(intraday).sort().reverse();
   const sel = pick && intraday[pick] ? pick : dates[0];
-  const daily = useMemo(() => dailyRows(oiData?.eodHistory), [oiData?.eodHistory]);
+  const recorded = useMemo(() => dailyRows(oiData?.eodHistory), [oiData?.eodHistory]);
+  const allDaily = useMemo(() => mergeDaily(hist, recorded), [hist, recorded]);
+  const daily = allDaily.slice(-(RANGES.find((x) => x.k === range)?.n || 520));
 
   const small = { fontSize: isMobile ? 11.5 : 12, color: t.textSub, lineHeight: 1.5 };
   const btn = (on) => ({
@@ -257,19 +294,34 @@ export function PcrChartCard({ oiData, t, isDark, isMobile }) {
       </>
     );
   } else {
-    const pts = daily.map((r, i) => ({ x: i, s: r.close, r: r.pcr, live: r.live, date: r.date }));
-    const step = Math.max(1, Math.ceil(pts.length / (isMobile ? 5 : 8)));
-    // Every `step` sessions, plus the last one when it is not crowding the one before it.
+    const pts = daily.map((r, i) => ({ x: i, s: r.close, r: r.pcr, live: r.live, date: r.date, src: r.src }));
     const last = pts.length - 1;
-    const ticks = pts.filter((_, i) => (i % step === 0 && last - i >= step) || i === last).map((p) => ({ x: p.x, label: day(p.date) }));
-    const markers = daily.map((r, i) => (r.expiry ? { x: i, label: "exp" } : null)).filter(Boolean);
+    const maxTicks = isMobile ? 4 : 8;
+    let ticks;
+    if (pts.length > 90) {
+      // Long ranges: label month starts ("Mar 25"), every k-th month so the labels do not crowd.
+      const starts = pts.filter((p, i) => i > 0 && p.date.slice(0, 7) !== pts[i - 1].date.slice(0, 7));
+      const k = Math.max(1, Math.ceil(starts.length / maxTicks));
+      ticks = starts.filter((_, i) => i % k === 0).map((p) => ({ x: p.x, label: `${MONTHS[Number(p.date.slice(5, 7)) - 1]} ${p.date.slice(2, 4)}` }));
+    } else {
+      const step = Math.max(1, Math.ceil(pts.length / (isMobile ? 5 : 8)));
+      // Every `step` sessions, plus the last one when it is not crowding the one before it.
+      ticks = pts.filter((_, i) => (i % step === 0 && last - i >= step) || i === last).map((p) => ({ x: p.x, label: day(p.date) }));
+    }
+    // Weekly expiry lines and per-point dots only where they can be read (about 3 months or less).
+    const markers = pts.length <= 70 ? daily.map((r, i) => (r.expiry ? { x: i, label: "exp" } : null)).filter(Boolean) : [];
     chart = pts.length >= 2 ? (
-      <PcrPlot combined={layout === "one"} pts={pts} xDomain={[-0.5, pts.length - 0.5]} xTicks={ticks} markers={markers} maxGap={1} dots t={t} isDark={isDark} isMobile={isMobile}
-        tip={(p) => `${day(p.date)}${p.live ? " (live, not final)" : ""}`} />
-    ) : <div style={small}>Not enough end-of-day rows yet.</div>;
+      <PcrPlot combined={layout === "one"} pts={pts} xDomain={[-0.5, pts.length - 0.5]} xTicks={ticks} markers={markers} maxGap={1} dots={pts.length <= 70} t={t} isDark={isDark} isMobile={isMobile}
+        tip={(p) => `${day(p.date)} ${p.date.slice(0, 4)}${p.live ? " (live, not final)" : p.src === "live" ? " (dashboard)" : ""}`} />
+    ) : <div style={small}>{hist ? "Not enough end-of-day rows yet." : "Loading…"}</div>;
+    const firstLive = allDaily.find((r) => r.src === "live");
     note = (
       <>
-        <div style={small}>One point per session: the closing PCR and the Nifty close. A hollow point is today, still live. PCR is per expiry, so it jumps when the near expiry rolls over after each weekly expiry (dashed lines); compare points within a week, not across the lines.</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          {RANGES.map((x) => <button key={x.k} type="button" style={btn(range === x.k)} onClick={() => setRange(x.k)}>{x.k}</button>)}
+        </div>
+        <div style={small}>One point per session: the PCR and the Nifty close. History is from NSE's end-of-day F&O file (official close, near-expiry put OI ÷ call OI after that day's expiry rolls off){firstLive ? `; from ${day(firstLive.date)} it is the dashboard's own reading at the close` : ""}. A hollow point is today, still live. PCR is per expiry, so it jumps at each weekly expiry; compare points within a week, not across the jumps.</div>
+        <div style={small}>5Y lines (0.52 floor, 1.65 peak) are the app's existing labels. From Dec 2024 to Dec 2026 the near-expiry PCR closed at or below 0.52 on 13 of 507 days and at or above 1.65 on 6. Neither showed the move its label suggests: after ≤ 0.52 Nifty was up 5 days later 6 times of 13 (average −0.45%, about the same as any day), and after ≥ 1.65 it was up 4 times of 6 (average +1.1%), not down. Too few cases to prove anything either way.</div>
         {daily.length ? (
           <details style={{ marginTop: 4 }}>
             <summary style={{ ...small, cursor: "pointer" }}>Table</summary>

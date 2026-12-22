@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dayPoints, dailyRows, pcrChartDates, pcrDayFromDoc, weeklyExpiryOf, isExpiryDay, niceRange, timelineSpots } from "../src/pcrChart.js";
+import { dayPoints, dailyRows, historyRows, mergeDaily, pcrChartDates, pcrDayFromDoc, weeklyExpiryOf, isExpiryDay, niceRange, timelineSpots } from "../src/pcrChart.js";
 import { createSwingHandler } from "../api/swing.js";
 
 test("dayPoints lines PCR up with the last spot at or before each minute, keeps spot-only minutes", () => {
@@ -83,4 +83,17 @@ test("GET /api/swing?pcr=1 serves past days from documents and today from the fl
   assert.equal(b.days["2026-12-17"], undefined);
   const bad = await call({ mget: async () => { throw new Error("down"); } });
   assert.equal(bad.ok, false);
+});
+
+test("historyRows reads the NSE history file and marks real expiry days; mergeDaily appends newer dashboard rows", () => {
+  const file = { fields: ["date", "close", "pcr", "exp"], rows: [
+    ["2025-08-28", 24500, 0.9, "2025-09-02"], ["2025-08-27", 24600, 1.1, "2025-08-28"], ["2025-08-29", 0, 0.8, "2025-09-02"], [null, 1, 1, "x"],
+  ] };
+  const h = historyRows(file);
+  assert.deepEqual(h.map((r) => [r.date, r.expiry, r.src]), [["2025-08-27", false, "nse"], ["2025-08-28", true, "nse"]], "sorted, zero close and bad rows dropped, Thursday expiry found from the data");
+  assert.deepEqual(historyRows(null), []);
+  assert.deepEqual(historyRows({ fields: ["date"], rows: [["2025-01-01"]] }), [], "a file without close or pcr gives nothing");
+  const m = mergeDaily(h, [{ date: "2025-08-28", close: 1, pcr: 1 }, { date: "2025-09-01", close: 24700, pcr: 0.7, live: true }]);
+  assert.deepEqual(m.map((r) => [r.date, r.src]), [["2025-08-27", "nse"], ["2025-08-28", "nse"], ["2025-09-01", "live"]], "history wins where both have the day");
+  assert.deepEqual(mergeDaily(null, [{ date: "2026-12-22" }]).map((r) => r.src), ["live"]);
 });
