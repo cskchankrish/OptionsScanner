@@ -499,6 +499,22 @@ test("Pine v4.3.1: each candidate grade appears once, in an alert() guarded by w
   for (const g of ["SYNERGY_BULL", "SYNERGY_BEAR", "BEAR_TRAP_BUY", "BULL_TRAP_SELL"]) assert.equal(lines.filter((l) => l.includes(`f_json("${g}",`)).length, 1, g);
 });
 
+test("Pine v4.3.3: signals read settled futures data, and labels wait for the candle to close", () => {
+  const src = readFileSync(path.join(ROOT, "strategy_dashboard_v4_3_1_candidates.pine"), "utf8").replace(/\r\n/g, "\n");
+  // The premium pairs futures and spot from the same finished minute, at least 60 s before the close.
+  assert.match(src, /^int settleBy = time_close - 120000/m);
+  assert.match(src, /^float fLast\s+= hasFutFeed \? \(hasSettled \? setFut : futC\) : close$/m);
+  assert.match(src, /^float refSpotC = hasSettled \? setSpot : /m);
+  assert.match(src, /^float totalRealOiC\s+= hasRealNearOi \? \(useNearOi /m);
+  assert.match(src, /^float fVol\s+= hasFutFeed \? nz\(setVol, futVol\) /m);
+  // Every signal label, long and short, is drawn only on a closed candle: the moment its alert is sent.
+  assert.match(src, /^bool lblReady\s+= barstate\.isconfirmed$/m);
+  for (const v of ["hasSwTop", "hasSwBot", "hasBullTrap", "hasBearTrap", "hasBearSyn", "hasBullSyn"]) {
+    assert.match(src, new RegExp(`^bool ${v}\\s+= lblReady and `, "m"), v);
+  }
+  assert.ok(src.includes(`"v":"4.3.3"`));
+});
+
 test("Pine: the original v4.3 file is unchanged", (t) => {
   const file = readFileSync(path.join(ROOT, "strategy_dashboard_v4_3_real_oi.pine"), "utf8").replace(/\r\n/g, "\n");
   let head;

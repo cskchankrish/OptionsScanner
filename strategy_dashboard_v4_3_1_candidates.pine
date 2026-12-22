@@ -19,8 +19,8 @@
 // ═══════════════════════════════════════════════════════════════════
 
 //@version=6
-indicator("Strategy Dashboard v4.3.2 (Smart Money Real Futures OI + Webhook Bridge Fusion + Shadow Candidates)",
-     shorttitle       = "SD v4.3.2 Real-OI",
+indicator("Strategy Dashboard v4.3.3 (Smart Money Real Futures OI + Webhook Bridge Fusion + Shadow Candidates)",
+     shorttitle       = "SD v4.3.3 Real-OI",
      overlay          = true,
      max_bars_back    = 500,
      max_lines_count  = 150,
@@ -871,20 +871,78 @@ string nextOiTicker = futNextTicker + "_OI"
 [nextOiC, nextOiO] = request.security(
      nextOiTicker, timeframe.period, [close, open], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
-bool  hasRealNearOi = useRealFutOi and not na(nearOiC) and nearOiC > 0
-bool  hasRealNextOi = useRealFutOi and useRolloverOi and not na(nextOiC) and nextOiC > 0
-float totalRealOiC  = hasRealNearOi ? (nearOiC + (hasRealNextOi ? nextOiC : 0.0)) : na
-float totalRealOiO  = hasRealNearOi ? (nz(nearOiO, nearOiC) + (hasRealNextOi ? nz(nextOiO, nextOiC) : 0.0)) : na
+// ── Settled futures inputs (v4.3.3): the same numbers live and after a chart reload ──
+// When a candle closes, the live futures feed can still be up to a minute behind; a reloaded chart uses the
+// final price instead. On 22-Dec-2026 the 09:30 premium was 46.80 live and 56.80 after a reload, enough to draw
+// two BEAR SYNERGY labels that had never sent an alert. So every futures reading below now stops at the last
+// 1-minute candle that finished at least 60 seconds before this candle's close, and the premium pairs it with
+// the spot of the SAME minute. By then the minute is final, so the alert and the chart read the same numbers.
+// Used on 3-minute to intraday charts, wherever TradingView still has 1-minute history. Elsewhere (Daily and
+// higher, 1-minute charts, old bars) the values are as in v4.3.2.
+bool   useSettled = timeframe.isintraday and timeframe.in_seconds(timeframe.period) >= 180
+string settleTf   = useSettled ? "1" : timeframe.period
+[sfT, sfC, sfV] = request.security_lower_tf(futTicker, settleTf, [time, close, volume], ignore_invalid_symbol=true)
+[ssT, ssC]      = request.security_lower_tf(spotTicker, settleTf, [time, close], ignore_invalid_symbol=true)
+[snT, snC]      = request.security_lower_tf(nearOiTicker, settleTf, [time, close], ignore_invalid_symbol=true)
+[sxT, sxC]      = request.security_lower_tf(nextOiTicker, settleTf, [time, close], ignore_invalid_symbol=true)
+int settleBy = time_close - 120000 // latest allowed OPEN time of a 1-minute candle
+
+// Latest minute that both futures and spot have, no later than settleBy.
+f_settledPair() =>
+    float f = na
+    float s = na
+    int   i = array.size(sfT) - 1
+    int   j = array.size(ssT) - 1
+    while useSettled and na(f) and i >= 0 and j >= 0
+        int a = array.get(sfT, i)
+        int b = array.get(ssT, j)
+        if a > settleBy or a > b
+            i -= 1
+        else if b > a
+            j -= 1
+        else
+            f := array.get(sfC, i)
+            s := array.get(ssC, j)
+            i -= 1
+    [f, s]
+f_settledLast(array<int> t, array<float> v) =>
+    float r = na
+    int   i = array.size(t) - 1
+    while useSettled and na(r) and i >= 0
+        if array.get(t, i) <= settleBy
+            r := array.get(v, i)
+        i -= 1
+    r
+f_settledVol() =>
+    float r = na
+    if useSettled and array.size(sfT) > 0
+        for i = 0 to array.size(sfT) - 1
+            if array.get(sfT, i) <= settleBy
+                r := nz(r) + nz(array.get(sfV, i))
+    r
+[setFut, setSpot] = f_settledPair()
+float setNearOi   = f_settledLast(snT, snC)
+float setNextOi   = f_settledLast(sxT, sxC)
+float setVol      = f_settledVol()
+bool  hasSettled  = not na(setFut) and not na(setSpot) and setFut > 0 and setSpot > 0
+float useNearOi   = nz(setNearOi, nearOiC)
+float useNextOi   = nz(setNextOi, nextOiC)
+
+bool  hasRealNearOi = useRealFutOi and not na(useNearOi) and useNearOi > 0
+bool  hasRealNextOi = useRealFutOi and useRolloverOi and not na(useNextOi) and useNextOi > 0
+float totalRealOiC  = hasRealNearOi ? (useNearOi + (hasRealNextOi ? useNextOi : 0.0)) : na
+float totalRealOiO  = hasRealNearOi ? (nz(nearOiO, useNearOi) + (hasRealNextOi ? nz(nextOiO, useNextOi) : 0.0)) : na
 string futOiSource  = hasRealNearOi ? (hasRealNextOi ? "REAL_1_2" : "REAL_1") : "PROXY"
 
 float chartVolSma = nz(ta.sma(volume, 20), 0)
 bool  hasFutFeed  = not na(futC) and futC > 0
-float fLast       = hasFutFeed ? futC : close
+float fLast       = hasFutFeed ? (hasSettled ? setFut : futC) : close
 float fOpenBar    = hasFutFeed ? futO : open
 float fHighBar    = hasFutFeed ? futH : high
 float fLowBar     = hasFutFeed ? futL : low
-float fVol        = hasFutFeed ? futVol : nz(volume, 0)
-float fVolSma     = hasFutFeed ? futVolSma : chartVolSma
+float fVol        = hasFutFeed ? nz(setVol, futVol) : nz(volume, 0)
+float setVolSma   = nz(ta.sma(fVol, 20), 0) // same minutes left out of every candle, so like is compared with like
+float fVolSma     = hasFutFeed ? (useSettled ? setVolSma : futVolSma) : chartVolSma
 
 // Auto-DTE from the NSE monthly expiry calendar (v4.3.2). The syminfo expiration of the continuous
 // NIFTY1! symbol is not available on TradingView, so it is only a last resort.
@@ -914,7 +972,7 @@ bool isExpiryDay = dteEff <= 1
 // Query Spot Index explicitly so Basis (Futures - Spot) works on both NSE:NIFTY and NSE:NIFTY1! charts
 [spotO, spotC] = request.security(
      spotTicker, timeframe.period, [open, close], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
-float refSpotC = (not na(spotC) and spotC > 0) ? spotC : close
+float refSpotC = hasSettled ? setSpot : (not na(spotC) and spotC > 0) ? spotC : close // same minute as fLast (v4.3.3)
 float refSpotO = (not na(spotO) and spotO > 0) ? spotO : open
 
 var int realOiBarsCount = 0
@@ -1202,12 +1260,15 @@ bool  synergyBearTrigger = isBearSynergy and not isBearSynergy[1]
 string effLblSize = lblSizeInput == "tiny" ? size.tiny :
      lblSizeInput == "normal" ? size.normal : size.small
 
-bool hasSwTop     = showSwingLbl and confirmTop
-bool hasSwBot     = showSwingLbl and confirmBottom
-bool hasBullTrap  = showTrapLbl and bullTrapSig
-bool hasBearTrap  = showTrapLbl and bearTrapSig
-bool hasBearSyn   = showTrapLbl and synergyBearTrigger
-bool hasBullSyn   = showTrapLbl and synergyBullTrigger
+// v4.3.3: a label is drawn only once its candle has closed, the same moment the alert is sent. Before, a label
+// could show on a candle still forming and vanish by the close, with no alert.
+bool lblReady     = barstate.isconfirmed
+bool hasSwTop     = lblReady and showSwingLbl and confirmTop
+bool hasSwBot     = lblReady and showSwingLbl and confirmBottom
+bool hasBullTrap  = lblReady and showTrapLbl and bullTrapSig
+bool hasBearTrap  = lblReady and showTrapLbl and bearTrapSig
+bool hasBearSyn   = lblReady and showTrapLbl and synergyBearTrigger
+bool hasBullSyn   = lblReady and showTrapLbl and synergyBullTrigger
 // Clean higher-timeframe charts: the stand-alone BEAR TRAP and BEAR SYNERGY labels draw only below
 // 125m (15m, 5m, 1h ...). Hidden on 125m, Daily, Weekly and Monthly. Confluence labels are unchanged
 // and still appear on every timeframe. Labels only: signals, alerts and webhooks are not affected.
@@ -2050,7 +2111,7 @@ f_json(string _grade, string _dir, float _sl, int _sig, int _reType, string _swi
     string t2DistStr   = _hasSL ? str.tostring(t2P, "0.00") : "null"
     string t1Str       = _hasSL ? str.tostring(t1Prc, "0.00") : "null"
     string t2Str       = _hasSL ? str.tostring(t2Prc, "0.00") : "null"
-    '{"secret":"' + webhookSecret + '","v":"4.3.2","sym":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","swingTf":"' + evalHtfLabel + '","dir":"' + _dir + '","grade":"' + _grade +
+    '{"secret":"' + webhookSecret + '","v":"4.3.3","sym":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","swingTf":"' + evalHtfLabel + '","dir":"' + _dir + '","grade":"' + _grade +
      '","score":' + str.tostring(sc) +
      ',"sig":'    + str.tostring(_sig) +
      ',"reType":' + str.tostring(_reType) +

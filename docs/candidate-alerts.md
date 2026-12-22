@@ -185,3 +185,46 @@ on 3 bars (16-Nov, DTE 7).
 **To use it:** paste the script into TradingView (it is not deployed from this repo) and recreate
 the alerts, since an alert stays bound to the script version it was created with. Set the webhook
 secret in the alert yourself.
+
+## Indicator v4.3.3 (22-Dec-2026): chart labels and alerts read the same data
+
+**Problem.** On 22-Dec the chart showed two BEAR SYNERGY labels (12:00 and 12:45 closes) that never
+sent an alert, so the scanner had nothing to judge and no Telegram went out. When a candle closes, the
+live futures feed can be up to a minute behind; a reloaded chart uses the final price. The 09:30 premium
+was 46.80 live and 56.80 after a reload. That is the day's starting value for the put/call-writing
+proxy, whose limit is 5 points, so both labels appeared only on the reloaded chart. It works the same
+way for bull signals, and the other way round (an alert with no label).
+
+**Fix.** On intraday charts of 3 minutes and up:
+
+- Futures price, volume and open interest stop at the last 1-minute candle that finished at least 60
+  seconds before the chart candle closes. The premium uses the spot of that same minute.
+- Swing, trap and synergy labels are drawn only when the candle has closed, the moment the alert is
+  sent. They no longer flash on a candle that is still forming.
+
+Inputs, stops, targets, thresholds and the scanner's rules are unchanged. Bars older than TradingView's
+1-minute history, 1-minute charts and Daily or higher charts work as in v4.3.2.
+
+**Check.** The futures/premium/OI block was run on TradingView from 22-Jul to 22-Dec-2026, once with
+final data and once with the newest minute missing (a feed one minute late: the worst case, not every
+candle is late):
+
+| Chart | Rule | Bull synergies | Differ when late | Bear synergies | Differ when late |
+|---|---|---|---|---|---|
+| 15m (2,531 candles) | v4.3.2 | 82 | 88 | 69 | 98 |
+| 15m | v4.3.3 | 79 | 0 | 65 | 0 |
+| 1h (647 candles) | v4.3.2 | 28 | 14 | 18 | 24 |
+| 1h | v4.3.3 | 25 | 0 | 14 | 0 |
+
+"Differ" counts both a label with no alert and an alert with no label. Trap flow and the synergy
+candidates also gave 0 differences with v4.3.3.
+
+**What it does not do.** It does not make the signals better. A 5-point premium move is close to normal
+minute-to-minute noise, so v4.3.3 often picks a different candle: on 15m, 41 of the 82 old bull and 23 of
+the 69 old bear synergies fall on the same candle. No edge has been shown for either version.
+
+**Not covered:** a feed more than a minute late, and an alert that TradingView itself fails to send.
+
+**To use it:** same as above: paste, save, then delete and recreate each alert. No input was added,
+removed or moved, so the settings on the chart carry over; check the webhook secret before creating
+the alerts.
