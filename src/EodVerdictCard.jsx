@@ -15,6 +15,9 @@ export function EodVerdictCard({ card, t, isDark, isMobile }) {
       <div style={{ fontSize: isMobile ? 26 : 34, fontWeight: 900, color: card.color, letterSpacing: 0.5, lineHeight: 1.1 }}>
         {card.headline}
       </div>
+      {card.heldNote && (
+        <div data-testid="eod-held-note" style={{ fontSize: isMobile ? 11 : 12, fontWeight: 700, color: t.textSub, marginTop: 4 }}>{card.heldNote}</div>
+      )}
       <div style={{ fontSize: isMobile ? 12.5 : 14, fontWeight: 700, color: t.text, marginTop: 6 }}>
         {card.scoreLine}
         {card.agreementLine && <span style={{ color: t.textSub, fontWeight: 600 }}> · {card.agreementLine}</span>}
@@ -40,6 +43,9 @@ export function EodVerdictCard({ card, t, isDark, isMobile }) {
       </div>
       {card.dataLine && (
         <div style={{ marginTop: 4, fontSize: isMobile ? 11 : 12, color: t.textMuted }}><strong>Data:</strong> {card.dataLine}</div>
+      )}
+      {card.afterWindow && (
+        <div data-testid="eod-after-window" style={{ marginTop: 6, fontSize: isMobile ? 11 : 12, fontWeight: 700, color: t.textMuted, fontStyle: "italic" }}>{card.afterWindow}</div>
       )}
       {card.caveat && (
         <div style={{ marginTop: 6, fontSize: isMobile ? 11 : 12, fontWeight: 700, color: isDark ? "#fbbf24" : "#b45309" }}>{card.caveat}</div>

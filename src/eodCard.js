@@ -94,11 +94,13 @@ export function formatEodCardLines(card) {
   const rows = card.rows.map((r) => `  ${md(r.group)} ${md(r.label)}: \`${mdCode(r.contributionText)}\` — ${md(r.reason)}${r.unverified ? " · UNVERIFIED" : ""}`);
   return [
     `*${String(card.headline ?? "").replace(/\*/g, "")}*`,
+    card.heldNote ? `_${String(card.heldNote).replace(/_/g, " ")}_` : null,
     `• ${md(card.scoreLine)}${card.agreementLine ? ` · ${md(card.agreementLine)}` : ""}`,
     ...rows,
     `• *Stop:* ${card.stop != null ? `\`${mdCode(card.stop)}\`` : "—"}${card.contract ? ` · *Contract:* ${md(card.contract)}` : ""}`,
     `• *Carry automation:* ${md(card.automation?.text || "status unavailable")}`,
     card.dataLine ? `• *Data:* ${md(card.dataLine)}` : null,
+    card.afterWindow ? `• ${md(card.afterWindow)}` : null,
     card.caveat ? `• ${md(card.caveat)}` : null,
   ].filter(Boolean);
 }

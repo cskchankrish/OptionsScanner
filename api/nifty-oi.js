@@ -53,6 +53,7 @@ import { stepPositioning, positioningKey, positioningLastKey } from "../src/opti
 import { computeDayType } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { saveSwingDay } from "../src/swingLevels.js";
+import { holdEodAfterWindow } from "../src/eodHold.js";
 import {
   timelineStoreMode, isoOfDateKey, tlHashKey, tlBackfillHashKey, TL_TTL_SEC, readHashTicks, readHashMissing,
   writeHashTicks, readDayTimeline, ticksToWrite, stripTimelineForStore,
@@ -4252,6 +4253,21 @@ async function refreshLiveSnapshotCore({
       }
     }
 
+    // Hold the official 15:38 verdict on screen (src/eodHold.js): from 15:38 the card shows the
+    // decision of the first refresh at or after 15:38 (what the carry automation and the track record
+    // act on); a later reading that differs is shown beside it as "after the window, not acted on".
+    // Display only — every decision above already used this refresh's own eodDecision.
+    let shownEodDecision = eodDecision;
+    if (REDIS_URL && REDIS_TOKEN && !isEodTest && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday) {
+      shownEodDecision = await holdEodAfterWindow({
+        store: scStoreFromCommand(redisRestCommand),
+        date: getISTIsoDateStr(),
+        nowMins: getISTMinutes(),
+        decision: eodDecision,
+      });
+      smartMoney.eodDecision = shownEodDecision;
+    }
+
     // Positioning + day range for the Fusion section (display only, after every decision above).
     const posView = nseBundle && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday
       ? await buildPositioning({
@@ -4316,7 +4332,7 @@ async function refreshLiveSnapshotCore({
       smartMoney,
       futures: futuresMetrics,
       fusion,
-      eodDecision,
+      eodDecision: shownEodDecision, // the held 15:38 verdict after the window (src/eodHold.js)
       eodHistory,
       intradayTimeline: timeline,
       // Crude oil + USDINR (display only). Present only when this refresh's VM push carried them.
