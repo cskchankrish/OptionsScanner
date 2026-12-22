@@ -80,17 +80,26 @@ export function buildEodCard({ bias, score, thresh, conviction, thresholdDistanc
 }
 
 /** Plain-text lines of the card (EOD Telegram header block; Markdown-safe values only). */
+/**
+ * Free text for Telegram legacy Markdown: `_ * \` [` are escaped so they print as written. An
+ * unpaired "_" (22-Dec-2026: "Not sent: EOD verdict is NO_CARRY") otherwise makes Telegram reject
+ * the whole message with 400 "can't parse entities".
+ */
+const md = (v) => String(v ?? "").replace(/([_*`[])/g, "\\$1");
+/** Text inside a `code` span: only a backtick would end it early. */
+const mdCode = (v) => String(v ?? "").replace(/`/g, "'");
+
 export function formatEodCardLines(card) {
   if (!card) return [];
-  const rows = card.rows.map((r) => `  ${r.group} ${r.label}: \`${r.contributionText}\` — ${r.reason}${r.unverified ? " · UNVERIFIED" : ""}`);
+  const rows = card.rows.map((r) => `  ${md(r.group)} ${md(r.label)}: \`${mdCode(r.contributionText)}\` — ${md(r.reason)}${r.unverified ? " · UNVERIFIED" : ""}`);
   return [
-    `*${card.headline}*`,
-    `• ${card.scoreLine}${card.agreementLine ? ` · ${card.agreementLine}` : ""}`,
+    `*${String(card.headline ?? "").replace(/\*/g, "")}*`,
+    `• ${md(card.scoreLine)}${card.agreementLine ? ` · ${md(card.agreementLine)}` : ""}`,
     ...rows,
-    `• *Stop:* ${card.stop != null ? `\`${card.stop}\`` : "—"}${card.contract ? ` · *Contract:* ${card.contract}` : ""}`,
-    `• *Carry automation:* ${card.automation?.text || "status unavailable"}`,
-    card.dataLine ? `• *Data:* ${card.dataLine}` : null,
-    card.caveat ? `• ${card.caveat}` : null,
+    `• *Stop:* ${card.stop != null ? `\`${mdCode(card.stop)}\`` : "—"}${card.contract ? ` · *Contract:* ${md(card.contract)}` : ""}`,
+    `• *Carry automation:* ${md(card.automation?.text || "status unavailable")}`,
+    card.dataLine ? `• *Data:* ${md(card.dataLine)}` : null,
+    card.caveat ? `• ${md(card.caveat)}` : null,
   ].filter(Boolean);
 }
 

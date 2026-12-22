@@ -188,3 +188,33 @@ test("sendTelegramText: network error or 5xx retries once only with { retry: tru
     assert.equal(calls.length, 1, "a 403 is not retried");
   });
 });
+
+test("EOD carry radar: free text with _ * [ (22-Dec 15:35 'NO_CARRY') is escaped and accepted", async () => {
+  const eod = {
+    verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -4, conviction: 75, sizing: "1 lot",
+    agreement: { groupsAgreeing: ["A", "C"] },
+    action: "Short STBT_PE carry [PCR_WARNING: tighten stop] *now*",
+    targetContract: "29-Dec-2026", target: 25400, stopLoss: 25700,
+    audit: [{ isGroupSummary: true, group: "A", label: "Options_positioning", status: "BEAR_ISH", impact: "-2 (call_writing)", detail: "net -5.9k" },
+      { isGroupSummary: true, group: "B", label: "Closing flow", status: "0", impact: "0", detail: "no_flow [quiet]" }],
+    card: {
+      headline: "STBT · BUY PE", scoreLine: "Score −4 · needs ≤ −3 for STBT", agreementLine: "Agreement 75/100",
+      rows: [{ group: "A", label: "Options positioning", contributionText: "−2", reason: "Call_writing dominates; *PCR* bearish" }],
+      stop: 25700, contract: "29-Dec-2026 (expiry-day rollover)",
+      automation: { text: "Not sent: EOD verdict is NO_CARRY" }, dataLine: "NSE data 22-Dec-2026 15:45:19", caveat: null,
+    },
+  };
+  await withFetch([200], async (calls) => {
+    await webhook.sendTelegramEODAlert(eod, 25570.6, 25500, 25600, "15:35", { isLastScheduled: true });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].parse_mode, "Markdown");
+    assert.equal(legacyMarkdownError(calls[0].text), null, calls[0].text);
+    assert.ok(calls[0].text.includes("NO\\_CARRY"));
+  });
+  await withFetch([400, 200], async (calls) => {
+    await webhook.sendTelegramEODAlert(eod, 25570.6, 25500, 25600, "15:35", { isLastScheduled: true });
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].text.includes("EOD verdict is NO_CARRY"), "plain fallback keeps the underscore");
+    assert.ok(!calls[1].text.includes("\\_"), "no stray backslashes in plain text");
+  });
+});

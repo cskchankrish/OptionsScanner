@@ -1377,7 +1377,7 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
     header,
     `• *${isFinalDirective ? "Official Verdict" : "Interim Verdict"}:* \`${eodDecision.verdict}\``,
     eodDecision.bias === "NEUTRAL" || eodDecision.conviction == null
-      ? `• *Score vs thresholds:* ${eodDecision.thresholdDistance?.text || `Score ${eodDecision.score}`} (no carry: no agreement figure)`
+      ? `• *Score vs thresholds:* ${mdEscape(eodDecision.thresholdDistance?.text || `Score ${eodDecision.score}`)} (no carry: no agreement figure)`
       : `• *Bias & Agreement:* ${eodDecision.bias} (Score: \`${eodDecision.score >= 0 ? "+" + eodDecision.score : eodDecision.score}\` | Agreement: \`${eodDecision.conviction}/100\` — rule-based, not a probability${eodDecision.agreement ? `; ${eodDecision.agreement.groupsAgreeing.length}/3 evidence groups agree` : ""})`,
     `• *Recommended Sizing:* \`${eodDecision.sizing}\``,
     `• *Spot Index:* \`₹${Math.round(spot)}\`${isSpotFrozenAt(slotClockMins(slotTimeStr)) ? ` ❄ _(${closingAuctionNote()})_` : ""} | *Corridor:* Floor \`${floorStrike}\` ↔ Roof \`${roofStrike}\``,
@@ -1393,17 +1393,17 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
     if (eodDecision.stopLoss) lines.push(`• *Strict SL:* \`₹${eodDecision.stopLoss}\``);
   }
 
-  lines.push(`• *Action Guidance:* ${eodDecision.action}`);
+  lines.push(`• *Action Guidance:* ${mdEscape(eodDecision.action)}`);
 
   if (eodDecision.audit && eodDecision.audit.length > 0) {
     lines.push(`• *Institutional Evidence:*`);
     // Grouped audit: one line per independent evidence group, then any veto guardrails.
     const grouped = eodDecision.audit.filter(a => a.isGroupSummary || a.group === "GUARD");
     (grouped.length > 0 ? grouped : eodDecision.audit.slice(0, 4)).forEach(a => {
-      lines.push(`  - ${a.label}: \`${a.status}\` (${a.impact})`);
+      lines.push(`  - ${mdEscape(a.label)}: \`${String(a.status ?? "").replace(/`/g, "'")}\` (${mdEscape(a.impact)})`);
     });
     const closingGroup = eodDecision.audit.find(a => a.isGroupSummary && a.group === "B");
-    if (closingGroup?.detail) lines.push(`  - Closing flow: ${closingGroup.detail}`);
+    if (closingGroup?.detail) lines.push(`  - Closing flow: ${mdEscape(closingGroup.detail)}`);
   }
 
   if (!isScheduledSlot) {
@@ -1439,8 +1439,8 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
     }
     const errText = await res.text();
     console.error("Telegram Markdown Send Error:", res.status, errText);
-    // Robust fallback: strip markdown markup and send clean plain text
-    const plainText = rawText.replace(/[*`_]/g, "");
+    // Fallback: plain text. Escaped characters keep their character; bare markers are dropped.
+    const plainText = rawText.replace(/\\([_*`[])|[*`_]/g, (m, esc) => esc || "");
     const retryRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1449,6 +1449,7 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
         text: plainText,
       }),
     });
+    if (!retryRes.ok) console.error("Telegram EOD plain-text fallback also failed:", retryRes.status);
     return retryRes.ok;
   } catch (err) {
     console.error("Telegram EOD alert error:", err.message);
