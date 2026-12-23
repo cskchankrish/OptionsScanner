@@ -585,6 +585,23 @@ test("poll: snapshot 10s old whose latest tick is the current minute -> FRESH_EN
   assert.equal(state.heartbeats[0].status, "FRESH_ENOUGH");
 })));
 
+test("poll: carryRead (BTST/STBT read for the VM's carry choice) on FRESH_ENOUGH and LIVE_POLL_SUCCESS", pollCase({
+  now: () => NOW_1000_30,
+}, withMinInterval(undefined, async (handler, state) => {
+  const eod = { bias: "BULLISH", verdict: "CARRY NIFTY CE (BTST)", score: 4, agreement: { value: 75 }, stopLoss: 24900, unverifiedGroups: [] };
+  state.flowSnapshot = { snapshotAt: NOW_1000_30 - 10_000, intradayTimeline: [ptick(600)], smartMoney: { eodDecision: eod } };
+  let res = await callPoll(handler, AUTH);
+  assert.equal(res.body.status, "FRESH_ENOUGH");
+  assert.deepEqual([res.body.carryRead.category, res.body.carryRead.agreement, res.body.carryRead.stopLoss, res.body.carryRead.time], ["BTST", 75, 24900, "10:00"]);
+  state.flowSnapshot = { snapshotAt: NOW_1000_30 - 10_000, intradayTimeline: [ptick(600)] };
+  res = await callPoll(handler, AUTH);
+  assert.equal(res.body.carryRead, undefined);                  // no reading → no key
+  state.flowSnapshot = { snapshotAt: NOW_1000_30 - 10_000, intradayTimeline: [ptick(598)] };
+  res = await callPoll(handler, AUTH);
+  assert.equal(res.body.status, "LIVE_POLL_SUCCESS");
+  assert.equal(res.body.carryRead, undefined);                  // refresh payload has no smartMoney here
+})));
+
 test("poll: snapshot 10s old with missing / empty / malformed intradayTimeline -> refresh runs", pollCase({
   now: () => NOW_1000_30,
 }, withMinInterval(undefined, async (handler, state) => {

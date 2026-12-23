@@ -526,3 +526,22 @@ because of them.
 
 No server-side running total of trade P&L exists today. The dashboard's carry win rate and net
 points come from the EOD *signal* track record (`eodHistory.gapPts`), not from executed trades.
+
+## Owner's carry-or-close choice (Algo-originated carry, 2026-12-23)
+
+The Algo can ask the owner on Telegram at 15:20 whether to carry an open intraday flow position
+overnight (nifty-algo `docs/flow-bridge.md` §15). Scanner side:
+
+- `/api/poll` answers with `carryRead` (`src/carryBridge.js` `buildCarryRead`): the latest
+  `eodDecision` as `{category BTST|STBT|NO_CARRY, verdict, score, agreement, stopLoss,
+  unverifiedGroups, closingFlowPending, at, time}`. The VM poller keeps the last one. Only present
+  when the snapshot has an EOD decision.
+- When the owner chose Carry, the Algo converts the position and sends `CARRY_FILLED` with
+  `origin: "owner_choice"` and `ownerChoice {verdict, dir, spot, sl, score, agreement, flowId,
+  readCategory, readTime, readStatus, stopSource, tapped}`. No `CARRY_ENTRY` came from here, so
+  `handleCarrySync` adopts it as `nifty:carry:active` (status FILLED, `origin: "owner_choice"`),
+  Telegram "CARRY HELD BY YOUR CHOICE". From then on it is an ordinary open carry: the scanner's
+  own dispatch is blocked ("previous carry … is still open") and the next morning's `CARRY_EXIT`
+  closes it into the history and scorecard.
+- Refused while another carry is open (409 `CARRY_ALREADY_OPEN`, loud Telegram; state unchanged).
+  A `CARRY_FILLED` for an unknown id without `origin` is still `TRADE_ID_MISMATCH`.
