@@ -114,6 +114,11 @@ HTTP 200 with `{ "status":"accepted"|"rejected"|"duplicate", "reason":…, "mode
 actionable alerts, exactly one gets `OK`. The others become `BLOCKED_BY_ACTIVE_TRADE`, get no
 trade id and send no dispatch.
 
+A blocked signal keeps the scanner's own decision in `wouldBe` (`decision`, `tier`, `reasoning`), and
+its Telegram message shows it: "Passed all scanner checks · HIGH CONVICTION Synergy", or which veto it
+would have hit. This is information only: the signal stays at 0 lots, and nothing reads `wouldBe` to
+make a decision. The Algo's own checks are not included, because a blocked signal is never sent to it.
+
 - When the bridge will dispatch, the claimed record carries `execution.status = "PENDING"`. If
   the function dies mid-dispatch, the trade therefore stays bridge-owned and locked.
 - If Redis is not configured or the claim errors, the bridge does **not** dispatch

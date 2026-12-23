@@ -76,6 +76,26 @@ test("every alert branch stays valid with underscores, asterisks, backticks and 
   }
 });
 
+test("blocked message says what the scanner's own decision was, above the block reason", () => {
+  const line = (decision, reasoning = "HIGH CONVICTION BEAR SYNERGY VERIFIED: ok (ΔPCR=0.73). Sized to 1 Lot. Last 30 min futures: NEUTRAL_CHOP.") => {
+    const txt = webhook.formatTelegramAlert(fusedWith({ decision: "BLOCKED_BY_ACTIVE_TRADE", recommendedLots: 0, reasoning: BLOCKED_REASON, snapshotProvenance: "VM push (Upstox) · age 2s", wouldBe: { decision, tier: "X", reasoning } }));
+    assert.equal(legacyMarkdownError(txt), null, txt);
+    assert.ok(txt.indexOf("If no trade was open") < txt.indexOf("*Verdict:*"), "own decision first, block reason after");
+    assert.ok(txt.includes("Strictly 1 position at a time"), "still a block");
+    assert.doesNotMatch(txt, /Sized to|Recommended Size|Lot\(s\)/, "no size advice on a trade that cannot be taken");
+    return txt;
+  };
+  assert.match(line("EXECUTE_HIGH_CONVICTION_SYNERGY"), /✅ Passed all scanner checks · HIGH CONVICTION Synergy/);
+  assert.match(line("EXECUTE_MODERATE_SYNERGY"), /✅ Passed all scanner checks · MODERATE Synergy/);
+  assert.match(line("EXECUTE_TIER1_SCOUT"), /✅ Passed all scanner checks · TIER-1 Trap Scout/);
+  assert.match(line("VETO_EXTREME_PCR"), /❌ Would have been VETOED · PCR at an extreme/);
+  assert.match(line("VETO_DIVERGENT_SYNERGY"), /❌ Would have been VETOED · option chain or futures disagree/);
+  assert.match(line("VETO_SIGNAL"), /❌ Would have been VETOED · option chain and futures disagree/);
+  assert.match(line("EXECUTE_HIGH_CONVICTION_SYNERGY"), /ΔPCR `1\.4` \| PCR `N\/A` \| Floor `25200` \| Roof `25400` \| Futures `LONG_BUILDUP`/);
+  assert.equal(legacyMarkdownError(line("EXECUTE_SOMETHING_NEW", "odd_ *text [x `y")), null, "an unknown decision is shown as it is, escaped");
+  assert.doesNotMatch(webhook.formatTelegramAlert(blocked()), /If no trade was open/, "a record saved before this change has no such line");
+});
+
 test("mdEscape escapes exactly _ * ` [", () => {
   assert.equal(webhook.mdEscape("a_b*c`d[e]f"), "a\\_b\\*c\\`d\\[e]f");
   assert.equal(webhook.mdEscape(null), "");

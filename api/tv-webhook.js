@@ -66,6 +66,7 @@ import {
 import { ivShadowFromSnapshot } from "../src/ivShadow.js";
 import { flowShadowOf } from "../src/holdShadow.js";
 import { dayRangeNote, dayRangeLine } from "../src/dayRangeNote.js";
+import { wouldBeOf, describeWouldBe } from "../src/blockedVerdict.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
 async function scRecord(redis, event) {
@@ -1109,10 +1110,15 @@ export function formatTelegramAlert(fused) {
       `• *Status:* Informational alert logged for review. Forward paper trading strictly executes Traps & Verified Synergy.`,
     ].filter(Boolean);
   } else if (fused.decision === "BLOCKED_BY_ACTIVE_TRADE") {
+    const own = describeWouldBe(fused.wouldBe);
+    const m = fused.liveOptionChainMetrics || {};
     lines = [
       `${icon} *BLOCKED_BY_ACTIVE_TRADE* · \`${fused.grade}\` (${fused.direction})`,
       `• *Symbol / TF:* ${mdEscape(fused.symbol)} (${fused.timeframe}m)`,
       `• *Signal Close:* \`${fused.entryPrice}\``,
+      own ? `• *If no trade was open:* ${own.passed ? "✅" : "❌"} ${mdEscape(own.text)}` : null,
+      own ? `• *Option Chain:* ΔPCR \`${m.deltaPCR ?? "N/A"}\` | PCR \`${m.pcr ?? "N/A"}\` | Floor \`${m.floorStrike ?? "N/A"}\` | Roof \`${m.roofStrike ?? "N/A"}\` | Futures \`${m.liveFutQuad ?? "N/A"}\`` : null,
+      own?.why ? `• *Why:* ${mdEscape(own.why)}` : null,
       `• *Verdict:* ${mdEscape(fused.reasoning)}`,
       `• *Rule:* Strictly 1 position at a time (as backtested). Close existing trade before entering a new one.`,
     ].filter(Boolean);
@@ -2763,6 +2769,7 @@ export default async function handler(req, res) {
             } catch (e) {}
           }
           const blockAsActive = (t) => {
+            fusedVerdict.wouldBe = wouldBeOf(fusedVerdict); // shown in the message, read by no decision
             fusedVerdict.decision = "BLOCKED_BY_ACTIVE_TRADE";
             fusedVerdict.recommendedLots = 0;
             fusedVerdict.reasoning = t

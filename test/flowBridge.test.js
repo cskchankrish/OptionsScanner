@@ -607,6 +607,44 @@ test("stuck ACCEPTED: one Telegram across repeated lifecycle checks and webhooks
   assert.equal(calls.length, 0);
 }));
 
+// What a blocked signal would have been (23-Dec-2026): shown and stored, never acted on.
+const bullAlert = (extra = {}) => bearAlert({ dir: "LONG", grade: "SYNERGY_BULL", sl: 24895, cappedSl: 24895, ...extra });
+const chain = (deltaPCR, pcr, quadrant) => snapshot({ pcr, corridor: { deltaPCR, floorStrike: 24700, roofStrike: 25200 }, futures: { quadrant } });
+for (const [name, alert, snap, decision, shown] of [
+  ["bear, chain confirms", bearAlert(), chain(0.73, 0.75, "SHORT_BUILDUP"), "EXECUTE_HIGH_CONVICTION_SYNERGY", /✅ Passed all scanner checks · HIGH CONVICTION Synergy/],
+  ["bear, chain neutral", bearAlert(), chain(0.76, 0.74, "SHORT_BUILDUP"), "EXECUTE_MODERATE_SYNERGY", /✅ Passed all scanner checks · MODERATE Synergy/],
+  ["bear, low PCR", bearAlert(), chain(0.6, 0.5, "SHORT_BUILDUP"), "VETO_EXTREME_PCR", /❌ Would have been VETOED · PCR at an extreme/],
+  ["bear, futures disagree", bearAlert(), chain(0.6, 0.9, "LONG_BUILDUP"), "VETO_DIVERGENT_SYNERGY", /❌ Would have been VETOED · option chain or futures disagree/],
+  ["bull, chain confirms", bullAlert(), chain(1.3, 1.2, "LONG_BUILDUP"), "EXECUTE_HIGH_CONVICTION_SYNERGY", /✅ Passed all scanner checks · HIGH CONVICTION Synergy/],
+  ["bull, chain neutral", bullAlert(), chain(1.1, 1.2, "LONG_BUILDUP"), "EXECUTE_MODERATE_SYNERGY", /✅ Passed all scanner checks · MODERATE Synergy/],
+  ["bull, high PCR", bullAlert(), chain(1.3, 1.7, "LONG_BUILDUP"), "VETO_EXTREME_PCR", /❌ Would have been VETOED · PCR at an extreme/],
+  ["bull, futures disagree", bullAlert(), chain(1.3, 1.2, "SHORT_BUILDUP"), "VETO_DIVERGENT_SYNERGY", /❌ Would have been VETOED · option chain or futures disagree/],
+  ["bull trap sell", bearAlert({ grade: "BULL_TRAP_SELL" }), chain(0.8, 0.9, "SHORT_BUILDUP"), "EXECUTE_TIER1_SCOUT", /✅ Passed all scanner checks · TIER-1 Trap Scout/],
+  ["bear trap buy", bullAlert({ grade: "BEAR_TRAP_BUY" }), chain(1.2, 1.2, "LONG_BUILDUP"), "EXECUTE_TIER1_SCOUT", /✅ Passed all scanner checks · TIER-1 Trap Scout/],
+]) {
+  test(`blocked signal keeps the scanner's own decision: ${name}`, bridgeCase({ env: BRIDGE_ON, snap, initial: { [KEY]: JSON.stringify(ownedTrade("FILLED")) } }, async ({ redis, calls }) => {
+    const before = redis.store[KEY];
+    const { body } = await post(alert);
+    assert.equal(body.decision, "BLOCKED_BY_ACTIVE_TRADE");
+    assert.equal(body.recommendedLots, 0, "still 0 lots");
+    assert.equal(calls.length, 0, "still not sent to the Algo");
+    assert.equal(redis.store[KEY], before, "the open trade is untouched");
+    assert.equal(body.fusedVerdict.wouldBe.decision, decision);
+    assert.match(webhook.formatTelegramAlert(body.fusedVerdict), shown);
+    assert.equal(JSON.parse(redis.lists["nifty:tv:signals:master_archive"][0]).wouldBe.decision, decision, "archived for later review");
+  }));
+}
+
+test("no block, no wouldBe: an approved signal is unchanged; a stale chain is still its own veto", bridgeCase({ env: BRIDGE_ON }, async ({ redis }) => {
+  const ok = await post(bearAlert());
+  assert.equal(ok.body.decision, "EXECUTE_HIGH_CONVICTION_SYNERGY");
+  assert.equal(ok.body.fusedVerdict.wouldBe, undefined);
+  redis.store["nifty:flow:latest"] = JSON.stringify(snapshot({ snapshotAt: Date.now() - 3600_000 }));
+  const stale = await post(bearAlert()); // the first trade is still open
+  assert.equal(stale.body.decision, "VETO_STALE_OPTION_CHAIN");
+  assert.equal(stale.body.fusedVerdict.wouldBe, undefined, "an unchecked chain never reads as passed");
+}));
+
 test("stuck guard: quiet within FLOW_BRIDGE_FILL_WAIT_SEC, and for FILLED / UNKNOWN / PENDING", bridgeCase({ env: { FLOW_BRIDGE_FILL_WAIT_SEC: "600" }, initial: { [KEY]: JSON.stringify(acceptedAgo(300)) } }, async ({ redis, sent }) => {
   await webhook.evaluateActiveTradeLifecycle(24950, 24950, 24950, redis);
   assert.equal(sent.length, 0, "300s < 600s");
