@@ -228,3 +228,40 @@ the 69 old bear synergies fall on the same candle. No edge has been shown for ei
 **To use it:** same as above: paste, save, then delete and recreate each alert. No input was added,
 removed or moved, so the settings on the chart carry over; check the webhook secret before creating
 the alerts.
+
+## Indicator v4.3.4 (25-Dec-2026): the old 385m session choices are removed
+
+NIFTY futures have traded 09:15–15:45 (390 minutes) since 7-Dec-2026. The setting "Session & HTF Alignment"
+still listed two choices for the earlier 15:40 close: "Extended 385m Futures" with 77m and with 55m. They are
+gone from the list, the code and the tooltips. What is left:
+
+| Choice | Chart | Higher timeframe | Lookback / break bars (defaults) |
+|---|---|---|---|
+| Standard 375m (NIFTY spot) | 15m | 125m | 9 / 3 |
+| Extended 390m Futures | 13m | 65m | 18 / 6 |
+| Extended 390m Futures | 13m | 78m | 15 / 5 |
+
+These three work exactly as before. A 390m choice also fits futures history before 7-Dec: `NIFTY1!` has 30
+candles of 13m, 6 of 65m and 5 of 78m on the old days as well (only the last candle of the day is 5 minutes
+shorter).
+
+**Label without an alert, futures charts only.** From 15:30 to 15:45 the spot index is stale, so the futures
+premium is ignored. A candle that opens before 15:30 and closes after it (13m: 15:19–15:32; the last 65m and 78m
+candles) was treated that way live, but not after the chart was reloaded, so a label could appear that never
+fired an alert. A finished candle is now judged by its closing time as well, long and short alike. NIFTY spot
+charts are not affected: their last candle closes at 15:30.
+
+One label was also out of date. "CAS: measure gap vs 15:15 close" has measured from 15:30 since 7-Dec, and now
+says so. Its calculation did not change.
+
+**To use it:**
+
+1. Paste the whole of `strategy_dashboard_v4_3_1_candidates.pine` (the file keeps its old name) over the
+   indicator that is on the chart, and save. The chart legend must show **SD v4.3.4 Real-OI**.
+2. Open the settings. If "Session & HTF Alignment" was on a 385m choice, set it again: a 390m choice, on a
+   **13m** chart. The other settings carry over from v4.3.2 or v4.3.3 (no input was added, removed or moved).
+3. **Delete each alert and create it again.** An alert keeps the script and the settings it was created with,
+   including a 385m choice. Check the webhook secret in the settings first.
+
+The backtest file `strategy_dashboard_v4_4_backtest_strategy.pine` has the same change. Its name on the chart is
+still "SD v4.4 Strategy", so check the list instead: three choices mean the new version.

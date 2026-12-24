@@ -512,7 +512,79 @@ test("Pine v4.3.3: signals read settled futures data, and labels wait for the ca
   for (const v of ["hasSwTop", "hasSwBot", "hasBullTrap", "hasBearTrap", "hasBearSyn", "hasBullSyn"]) {
     assert.match(src, new RegExp(`^bool ${v}\\s+= lblReady and `, "m"), v);
   }
-  assert.ok(src.includes(`"v":"4.3.3"`));
+});
+
+test("Pine v4.3.4: the title, the chart legend and the alert payload carry the same version", () => {
+  const src = readFileSync(path.join(ROOT, "strategy_dashboard_v4_3_1_candidates.pine"), "utf8").replace(/\r\n/g, "\n");
+  assert.equal(src.match(/^indicator\("Strategy Dashboard v([\d.]+) /m)?.[1], "4.3.4");
+  assert.equal(src.match(/^\s+shorttitle\s+= "SD v([\d.]+) Real-OI"/m)?.[1], "4.3.4");
+  assert.equal(src.match(/"v":"([\d.]+)"/)?.[1], "4.3.4");
+});
+
+// NIFTY futures trade 09:15-15:45 (390 minutes) from 7-Dec-2026, so the choices for the old 385-minute session
+// are gone. The frozen v4.3 file still lists them and is not checked here.
+for (const file of ["strategy_dashboard_v4_3_1_candidates.pine", "strategy_dashboard_v4_4_backtest_strategy.pine"]) {
+  test(`Pine session choices: 375m and two 390m only, each with its own HTF and lookbacks (${file})`, () => {
+    const src = readFileSync(path.join(ROOT, file), "utf8").replace(/\r\n/g, "\n");
+    const S375 = "Standard 375m (125m HTF / 15m Exec)";
+    const S390_65 = "Extended 390m Futures (65m HTF / 13m Exec)";
+    const S390_78 = "Extended 390m Futures (78m HTF / 13m Exec)";
+
+    const input = src.match(/^sessionType\s+= input\.string\("([^"]+)", "Session & HTF Alignment",\n\s+options=\[([^\]]+)\]/m);
+    assert.ok(input, "the Session & HTF Alignment input");
+    assert.equal(input[1], S375, "default choice");
+    assert.deepEqual(JSON.parse(`[${input[2]}]`), [S375, S390_65, S390_78]);
+    // Nor in a tooltip, a label or a comment.
+    assert.deepEqual(src.split("\n").filter((l) => /\b(385|77|55)m\b/.test(l)), []);
+
+    // Run the script's own lines, so the test sees what each choice really selects.
+    const NAMES = ["evalHtf", "evalHtfLabel", "lbScale", "activeLb", "activeBrk"];
+    const body = NAMES.map((name) => {
+      const m = src.match(new RegExp(`^(?:string|int|float)\\s+${name}\\s*= (.+(?:\\n {5}.+)*)`, "m"));
+      assert.ok(m, name);
+      return `const ${name} = ${m[1].replace(/\bnot /g, "!").replace(/\bint\(math\.round\b/g, "(Math.round")};`;
+    }).join("\n");
+    const evaluate = new Function("sessionType", "isDailyChart", "scaleLbPerDay", "lookback125", "breakBars125", "lookback1D", "breakBars1D",
+      `${body}\nreturn [evalHtf, evalHtfLabel, activeLb, activeBrk];`);
+    const run = (choice, { daily = false, scale = true } = {}) => evaluate(choice, daily, scale, 9, 3, 7, 2); // the script's default lookbacks
+
+    assert.deepEqual(run(S375), ["125", "125m", 9, 3]);
+    assert.deepEqual(run(S390_65), ["65", "65m", 18, 6]);
+    assert.deepEqual(run(S390_78), ["78", "78m", 15, 5]);
+    assert.deepEqual(run(S390_65, { scale: false }), ["65", "65m", 9, 3]);
+    assert.deepEqual(run(S390_78, { scale: false }), ["78", "78m", 9, 3]);
+    for (const c of [S375, S390_65, S390_78]) assert.deepEqual(run(c, { daily: true }), ["D", "1D", 7, 2], `Daily chart, ${c}`);
+  });
+}
+
+test("Pine v4.3.4: a finished candle gets the same closing-auction answer live and after a reload", () => {
+  const src = readFileSync(path.join(ROOT, "strategy_dashboard_v4_3_1_candidates.pine"), "utf8").replace(/\r\n/g, "\n");
+  const expr = (name) => {
+    const m = src.match(new RegExp(`^(?:int|bool)\\s+${name}\\s*= (.+(?:\\n {5}.+)*)`, "m"));
+    assert.ok(m, name);
+    return m[1].replace(/\band\b/g, "&&").replace(/\bor\b/g, "||").replace(/\bnot /g, "!");
+  };
+  // The script's own lines, for a day after 7-Dec-2026.
+  const frozen = new Function("barOpenMinsIst", "barCloseMinsIst", "nowMinsIst", "barstate",
+    `const casV2 = true, freezeGuard = true, timeframe = { isintraday: true };
+     ${["frzBarFrom", "frzBarTo", "closedInFreeze", "inAuctionFreeze"].map((n) => `const ${n} = ${expr(n)};`).join("\n")}
+     return inAuctionFreeze;`);
+  const LIVE = { isrealtime: true, ishistory: false }, RELOADED = { isrealtime: false, ishistory: true };
+  const OPEN = 9 * 60 + 15;
+  const charts = [[15 * 60 + 45, [3, 5, 13, 15, 30, 39, 60, 65, 78, 130]], [15 * 60 + 30, [5, 15, 25, 75, 125]]]; // futures, spot
+  const frozenCloses = new Set();
+  for (const [end, steps] of charts) {
+    for (const step of steps) {
+      for (let open = OPEN; open < end; open += step) {
+        const close = Math.min(open + step, end);
+        const live = frozen(open, close, close, LIVE);
+        for (const laterClock of [600, 940, 1200]) assert.equal(frozen(open, close, laterClock, RELOADED), live, `${step}m candle ${open}-${close}`);
+        if (live) frozenCloses.add(close);
+        if (end === 15 * 60 + 30) assert.equal(live, false, "a spot candle is never in the window");
+      }
+    }
+  }
+  assert.ok(frozenCloses.has(15 * 60 + 32) && frozenCloses.has(15 * 60 + 45), "the 13m 15:32 close and the 15:45 close are in the window");
 });
 
 test("Pine: the original v4.3 file is unchanged", (t) => {

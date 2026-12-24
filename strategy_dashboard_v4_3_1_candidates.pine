@@ -19,8 +19,8 @@
 // ═══════════════════════════════════════════════════════════════════
 
 //@version=6
-indicator("Strategy Dashboard v4.3.3 (Smart Money Real Futures OI + Webhook Bridge Fusion + Shadow Candidates)",
-     shorttitle       = "SD v4.3.3 Real-OI",
+indicator("Strategy Dashboard v4.3.4 (Smart Money Real Futures OI + Webhook Bridge Fusion + Shadow Candidates)",
+     shorttitle       = "SD v4.3.4 Real-OI",
      overlay          = true,
      max_bars_back    = 500,
      max_lines_count  = 150,
@@ -78,11 +78,13 @@ showRS     = input.bool(false, "Show R/S levels (daily, current day only)", grou
 
 GBT = "⑨ Concrete Base & Top Engine (125m Intraday / Pure 1D on Daily)"
 btEnabled     = input.bool(true,  "Enable Base & Top Engine", group=GBT)
+// v4.3.4: the two choices for the shorter futures session, which ended on 4-Dec-2026, were removed. A chart
+// saved with one of them must be set again: a 390m choice, on a 13m chart.
 sessionType   = input.string("Standard 375m (125m HTF / 15m Exec)", "Session & HTF Alignment",
-     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 390m Futures (65m HTF / 13m Exec)", "Extended 390m Futures (78m HTF / 13m Exec)", "Extended 385m Futures (77m HTF / 11m Exec)", "Extended 385m Futures (55m HTF / 11m Exec)"], group=GBT,
-     tooltip="Standard 375m (09:15-15:30, NIFTY spot) uses 125m (3 bars/day). NIFTY futures trade 09:15-15:45 (390m) from 7-Dec-2026: on a 13m chart use 65m (6 bars/day) or 78m (5 bars/day), both divide 390 evenly. The 385m (09:15-15:40) options are for futures history up to 4-Dec-2026. Note: NIFTY1! still ends at 15:30 on its monthly expiry day. On the Daily chart, it ALWAYS uses pure 1D structure.")
+     options=["Standard 375m (125m HTF / 15m Exec)", "Extended 390m Futures (65m HTF / 13m Exec)", "Extended 390m Futures (78m HTF / 13m Exec)"], group=GBT,
+     tooltip="Standard 375m (09:15-15:30, NIFTY spot) uses 125m (3 bars/day). NIFTY futures trade 09:15-15:45 (390m) from 7-Dec-2026: on a 13m chart use 65m (6 bars/day) or 78m (5 bars/day), both divide 390 evenly. Note: NIFTY1! still ends at 15:30 on its monthly expiry day. On the Daily chart, it ALWAYS uses pure 1D structure.")
 scaleLbPerDay = input.bool(true,  "390m options: scale the 125m day-counted lookbacks to bars/day", group=GBT,
-     tooltip="The 125m lookback (9 = 3 days) and break bars (3 = 1 day) count 125m bars. With this ON, the 65m and 78m options scale them to the same number of DAYS (65m: x2 = 18 / 6; 78m: x5/3 = 15 / 5). The 77m and 55m options are never scaled (unchanged behaviour).")
+     tooltip="The 125m lookback (9 = 3 days) and break bars (3 = 1 day) count 125m bars. With this ON, the 65m and 78m options scale them to the same number of DAYS (65m: x2 = 18 / 6; 78m: x5/3 = 15 / 5).")
 lookback125   = input.int(9,      "125m Lookback Bars (9 = 3 Trading Days)", minval=4, maxval=30, group=GBT)
 lookback1D    = input.int(7,      "Daily Lookback Bars (7 Trading Days)",    minval=4, maxval=20, group=GBT)
 pivLeft       = input.int(3,      "Pivot Left Bars (HTF Structure)",         minval=2, maxval=10, group=GBT)
@@ -195,12 +197,10 @@ isDontShow = displayMode == "Don't Show"
 isMinimal  = displayMode == "Minimal (125m Swing & OI)"
 isCompact  = displayMode == "Compact (14 Rows)"
 
-// Auto-route HTF: Pure "D" on Daily chart, "125" (or "65"/"78" for 390m Futures, "77"/"55" for 385m) on Intraday charts
+// Auto-route HTF: Pure "D" on Daily chart, "125" (or "65"/"78" for 390m Futures) on Intraday charts
 string evalHtf = isDailyChart ? "D" :
      sessionType == "Extended 390m Futures (65m HTF / 13m Exec)" ? "65" :
-     sessionType == "Extended 390m Futures (78m HTF / 13m Exec)" ? "78" :
-     sessionType == "Extended 385m Futures (77m HTF / 11m Exec)" ? "77" :
-     sessionType == "Extended 385m Futures (55m HTF / 11m Exec)" ? "55" : "125"
+     sessionType == "Extended 390m Futures (78m HTF / 13m Exec)" ? "78" : "125"
 
 string evalHtfLabel = isDailyChart ? "1D" : evalHtf + "m"
 // Bars/day relative to 125m (3/day): 65m = 6/day (x2), 78m = 5/day (x5/3). Only the 390m options scale.
@@ -1014,8 +1014,13 @@ int  nowMinsIst      = hour(timenow, "Asia/Kolkata") * 60 + minute(timenow, "Asi
 bool casV2           = time >= timestamp("Asia/Kolkata", 2026, 12, 7, 0, 0)
 int  frzBarFrom      = casV2 ? 930 : 915
 int  frzBarTo        = casV2 ? 945 : 930
+// v4.3.4: on a futures chart a candle can open before 15:30 and close inside the window (13m: 15:19–15:32; the last
+// 65m and 78m candles close at 15:45). It was frozen live but not after a reload, which could draw a label that
+// never fired an alert. A finished candle is now judged by its closing time as well, so both answers agree.
+int  barCloseMinsIst = hour(time_close, "Asia/Kolkata") * 60 + minute(time_close, "Asia/Kolkata")
+bool closedInFreeze  = casV2 and barstate.ishistory and barCloseMinsIst >= frzBarFrom + 1 and barCloseMinsIst < frzBarTo + 1
 bool inAuctionFreeze = freezeGuard and timeframe.isintraday and
-     ((barOpenMinsIst >= frzBarFrom and barOpenMinsIst < frzBarTo) or (barstate.isrealtime and nowMinsIst >= frzBarFrom + 1 and nowMinsIst < frzBarTo + 1))
+     ((barOpenMinsIst >= frzBarFrom and barOpenMinsIst < frzBarTo) or closedInFreeze or (barstate.isrealtime and nowMinsIst >= frzBarFrom + 1 and nowMinsIst < frzBarTo + 1))
 
 // 1. Fair-Value Cost-of-Carry Basis Math (r = 6.5% benchmark minus ~1.3% NIFTY dividend yield = 5.2% net carry)
 bool  hasDistinctFut      = hasFutFeed and math.abs(fLast - refSpotC) > 0.05
@@ -1960,7 +1965,7 @@ GG = "Gap-Day Pullback Entries"
 gapEnabled  = input.bool(true,  "Enable gap-day pullback entries", group=GG)
 gapMinPts   = input.float(100,  "Min gap size (pts)", minval=10, group=GG)
 gapSlBufPct = input.float(0.10, "SL buffer beyond 34 EMA (%)", step=0.05, group=GG)
-casGapFix   = input.bool(false, "CAS: measure gap vs 15:15 close (OFF = use standard candle close)", group=GG,
+casGapFix   = input.bool(false, "CAS: measure gap vs 15:30 close (15:15 up to 4-Dec-2026; OFF = use standard candle close)", group=GG,
      tooltip="OFF by default: uses standard TradingView candle close (`dPivC`) without interrupting CAS.")
 
 var float contCloseToday = na
@@ -2111,7 +2116,7 @@ f_json(string _grade, string _dir, float _sl, int _sig, int _reType, string _swi
     string t2DistStr   = _hasSL ? str.tostring(t2P, "0.00") : "null"
     string t1Str       = _hasSL ? str.tostring(t1Prc, "0.00") : "null"
     string t2Str       = _hasSL ? str.tostring(t2Prc, "0.00") : "null"
-    '{"secret":"' + webhookSecret + '","v":"4.3.3","sym":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","swingTf":"' + evalHtfLabel + '","dir":"' + _dir + '","grade":"' + _grade +
+    '{"secret":"' + webhookSecret + '","v":"4.3.4","sym":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","swingTf":"' + evalHtfLabel + '","dir":"' + _dir + '","grade":"' + _grade +
      '","score":' + str.tostring(sc) +
      ',"sig":'    + str.tostring(_sig) +
      ',"reType":' + str.tostring(_reType) +
