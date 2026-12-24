@@ -1,7 +1,7 @@
 /**
  * Weekly Astro Lock (1-Dec-2026): the Locked Astro Grid is parsed from the appendix, every row is stored
  * the first time a pre-open snapshot sees it, and each day's ASTRO cell is compared with that first-seen
- * row. A changed call is measured but never counted. Also: probability buckets for MARKET and ASTRO.
+ * row. A changed call is measured but never counted.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -282,21 +282,23 @@ test("pre-open snapshot → events → measurement → aggregate: a changed ASTR
   assert.match(thuAstro.reason, /differs from the first-seen locked grid row; not counted/);
   assert.equal(wed.outcomes["PLAN_DOC:FIRST:555:"].tracks.ASTRO.status, "MEASURED");
 
-  const s = sc.aggregate([wed, thu]).sections.PLAN_DOC;
+  // The same two days under the current plan (the section counts from 22-Dec-2026).
+  const agg = sc.aggregate([{ ...wed, date: "2026-12-30" }, { ...thu, date: "2026-12-31" }]);
+  const s = agg.sections.PLAN_DOC;
   // ASTRO: Wed FIRST BEARISH hit, Wed SECOND BEARISH miss, Thu SECOND BEARISH miss; Thu FIRST not counted.
-  assert.deepEqual([s.byTrack.ASTRO.hits, s.byTrack.ASTRO.measurable], [1, 3]);
   assert.deepEqual([s.byAstroLock.LOCKED.hits, s.byAstroLock.LOCKED.measurable, s.byAstroLock.CHANGED.events, s.byAstroLock.CHANGED.measurable], [1, 3, 1, 0]);
   assert.equal(s.byAstroLock.NO_GRID.events, 0);
-  // Per-track calibration buckets: ASTRO 50–59 = three 55% calls (one not counted), ASTRO 60–69 = Wed SECOND.
-  assert.deepEqual([s.byTrackProbability["ASTRO 50-59"].events, s.byTrackProbability["ASTRO 50-59"].measurable, s.byTrackProbability["ASTRO 60-69"].measurable], [3, 2, 1]);
-  // MARKET: first halves BULLISH 60% (both missed: the window fell); second halves NO CALL (not bucketed).
-  assert.deepEqual([s.byTrackProbability["MARKET 60-69"].hits, s.byTrackProbability["MARKET 60-69"].measurable, s.byTrackProbability["MARKET NOT_STATED"].events], [0, 2, 0]);
-  const csv = sc.aggregateToCsv(sc.aggregate([wed, thu]));
-  assert.match(csv, /PLAN_DOC,trackProbability:ASTRO 50-59/);
-  assert.match(csv, /PLAN_DOC,astroLock:LOCKED/);
+  // Each side is compared with its own stated odds: ASTRO 55 / 60 / 55%, MARKET 60% twice (the window fell).
+  assert.deepEqual(s.byAstroLock.LOCKED.stated, { n: 3, avgPct: 56.7, edgePp: -23.3 });
+  assert.deepEqual(s.byAstroLock.CHANGED.stated, { n: 0, avgPct: null, edgePp: null });
+  assert.deepEqual([s.byTrack.MARKET.hits, s.byTrack.MARKET.measurable, s.byTrack.MARKET.stated], [0, 2, { n: 2, avgPct: 60, edgePp: -60 }]);
+  assert.match(sc.aggregateToCsv(agg), /PLAN_DOC,astroLock:LOCKED/);
+  // On their real dates both days belong to the closed record, whatever their lock says.
+  const old = sc.aggregate([wed, thu]).sections.PLAN_DOC;
+  assert.deepEqual([old.events, old.byAstroLock.LOCKED.events, old.closed.events], [0, 0, 4]);
 });
 
-test("older snapshots without a lock: ASTRO counted as before and reported as NO_GRID", () => {
+test("older snapshots without a lock: the stored outcome is unchanged and the day is in the closed record", () => {
   const session = v2.parseCalibratedPlan(doc("Monday, Dec 7, 2026", "BEARISH (55%) — a", "BEARISH (55%) — b").replace(/Locked Astro Grid[^]*$/, ""))[0];
   const snap = pd.buildPlanSnapshot({ isoDate: "2026-12-07", session, fetchedAtMs: ist("2026-12-07", "08:50"), source: "google_doc_live" });
   const ev = sc.buildPlanEvents(snap);
@@ -308,5 +310,5 @@ test("older snapshots without a lock: ASTRO counted as before and reported as NO
   assert.equal(out.tracks.ASTRO.status, "MEASURED");
   assert.equal(out.tracks.ASTRO.lock, undefined, "no lock key on unlocked-era outcomes (stored outcomes stay byte-identical)");
   const s = sc.aggregate([{ date: "2026-12-07", events: ev, outcomes: { [ev[0].id]: out, [ev[1].id]: sc.measureEvent(ev[1], series) }, series }]).sections.PLAN_DOC;
-  assert.equal(s.byAstroLock.NO_GRID.measurable, 2);
+  assert.deepEqual([s.byAstroLock.NO_GRID.events, s.events, s.closed.events], [0, 0, 2]);
 });

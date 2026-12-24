@@ -4159,6 +4159,7 @@ async function refreshLiveSnapshotCore({
             store: scStore,
             date: scDate,
             futuresExpiry: futuresMetrics?.expiryDate || null,
+            spotOpen: nseBundle?.allIndices?.data?.[0]?.open ?? null, // official open, already in the pushed bundle
             deps: {
               getTimeline: async () => timeline,
               computeDataQuality: (tl) => computeDataQuality({ timeline: tl, nowMins: Math.min(scMins, fnoCloseMinsFor(scDate)), isSunday: false, isLive: false, isoDate: scDate }),

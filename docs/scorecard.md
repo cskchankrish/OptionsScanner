@@ -162,6 +162,7 @@ These are fixed in code (`HIT_RULES`) and decided before any data was seen.
 | EOD final, NO CARRY | The next session's 09:20 futures price is within ±0.35% of the reference: no carry-worthy move was missed. |
 | TradingView signals | The futures-equivalent T1 is reached before the stop, in the same session. |
 | Algo trades | The Algo-reported rupee result is above zero. It counts only when `pnlKnown` is true. |
+| Claude Duet evening plan (from 22-Dec-2026) | From the start to the end of the half, futures rise 0.15% or more (BULLISH), fall 0.15% or more (BEARISH), or stay between (RANGE). Rules, stated ranges and the weekly astro lock: [plan-doc-shadow.md](plan-doc-shadow.md). |
 
 Why these rules:
 - **±0.20% within 60 minutes** is about 50 points. That is larger than one-minute print noise, and
@@ -194,6 +195,10 @@ rolling aggregate now carries three comparators (src/scorecardBaseline.js; measu
 - `lateUnresolved` / `hitRateLateAsMiss`: directional events whose 60-minute window was cut by the
   15:38 close before either band was reached are unmeasurable and stay out of the hit rate; they are
   counted, and the alternative rate counts them as misses.
+
+The evening plan's rows (since 22-Dec-2026) carry one of their own instead, because the plan states odds:
+- `stated`: `avgPct` is the average odds the plan gave for its measured calls, and `edgePp` = hit rate −
+  `avgPct`. In the rolling CSV: `plan_stated_n`, `plan_stated_rate`, `plan_edge_pp`.
 
 The Scorecard page shows them under each hit rate; the rolling CSV has them as extra columns.
 

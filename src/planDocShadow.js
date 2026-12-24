@@ -1,10 +1,11 @@
 /**
- * Plan document (Gemini weekly plan in a Google Doc) — SHADOW MEASUREMENT ONLY.
+ * Plan document (Google Doc: Claude Duet's evening plan and weekly astro grid since 22-Dec-2026, Gemini's
+ * before) — SHADOW MEASUREMENT ONLY.
  *
  * Before the open, the poller stores a verbatim snapshot of today's entry of the plan document
  * (api/argon.js parses the document). At the first live poll of the day the snapshot's half-day
  * calls are appended to the scorecard as PLAN_DOC events, and the scorecard measures each window on
- * NIFTY futures. Later edits to the document are deliberately ignored: only the snapshot is scored.
+ * NIFTY futures (the plan's stated ± range on Nifty spot). Later edits to the document are deliberately ignored: only the snapshot is scored.
  *
  * Nothing here feeds a decision, order, veto, EOD score or Telegram message.
  * See docs/plan-doc-shadow.md.
@@ -137,6 +138,7 @@ const v2Call = (c) => (V2_CALLS.has(c) ? c : "UNPARSED");
 const v2Prob = (p) => (Number.isFinite(Number(p)) && p !== null ? Number(p) : null);
 const v2Band = (b) => (b && Number.isFinite(Number(b.low)) && Number.isFinite(Number(b.high)) && Number(b.high) > Number(b.low) ? { low: Number(b.low), high: Number(b.high) } : null);
 const v2Track = (t) => ({ call: v2Call(t?.call), prob: v2Prob(t?.prob), band: v2Band(t?.band) });
+const v2Range = (r) => (Number(r?.pct) > 0 ? { pct: Number(r.pct), claimedPct: v2Prob(r.claimedPct) } : null);
 
 /**
  * Calls of a calibrated-format session (src/planDocV2.js): one per half, the FINAL call scored as
@@ -157,6 +159,7 @@ function parseCalibratedCalls(session) {
     }
     const final = v2Track(h?.final);
     const finalText = String(h?.final?.text || "");
+    const statedRange = v2Range(h?.statedRange);
     calls.push({
       half,
       phrase: finalText.length > 200 ? `${finalText.slice(0, 199)}…` : finalText,
@@ -167,6 +170,7 @@ function parseCalibratedCalls(session) {
       prob: final.prob,
       band: final.band,
       tracks: { MARKET: v2Track(h?.market), ASTRO: v2Track(h?.astro) },
+      ...(statedRange ? { statedRange } : {}),
     });
   }
   return { format: "CALIBRATED_V2", conviction: null, calls };
@@ -175,7 +179,8 @@ function parseCalibratedCalls(session) {
 /**
  * Half-day calls of one plan-document session.
  * @returns {{ conviction, calls: [{ half, phrase, call, reason, startMins, endMins }] }}
- *   Calibrated sessions also carry `format` and, per call, `prob`, `band` and `tracks`.
+ *   Calibrated sessions also carry `format` and, per call, `prob`, `band`, `tracks` and, when the plan
+ *   states one, `statedRange` { pct, claimedPct }.
  */
 export function parsePlanCalls(session) {
   if (session?.format === "CALIBRATED_V2" && Array.isArray(session.halves)) return parseCalibratedCalls(session);
@@ -329,7 +334,42 @@ function withTracks(result, call, outcome, problem, endSpot) {
   return { ...result, tracks };
 }
 
+/**
+ * Did the half end inside the ± range the plan stated for it? Its own question, asked whatever the call
+ * was (also for NO CALL); it never changes the call's hit. The plan words the range on Nifty spot ("of the
+ * open", "of the 12:30 price"), so unlike the call it is measured on spot: from the official open for a half
+ * that starts with the session (cfg.spotOpen; the first spot tick when the day has none), else from the spot
+ * price at the start, to the spot price at the end of the half. `held` is null when a price is missing.
+ */
+function withStatedRange(result, call, series, cfg) {
+  const range = v2Range(call?.statedRange);
+  if (!range) return result;
+  const start = Number(call.startMins);
+  const end = Number(call.endMins);
+  const tol = PLAN_DOC_EDGE_TOLERANCE_MIN;
+  let ref = null;
+  let fin = null;
+  (series?.m || []).forEach((raw, i) => {
+    const t = { minutes: Number(raw), price: Number(series.s?.[i]) };
+    if (!(t.price > 0) || !Number.isFinite(t.minutes)) return;
+    if (t.minutes >= start && t.minutes <= start + tol && (!ref || t.minutes < ref.minutes)) ref = t;
+    if (t.minutes <= end && t.minutes >= end - tol && (!fin || t.minutes >= fin.minutes)) fin = t;
+  });
+  const open = Number(cfg?.spotOpen);
+  // More than 10% away from the end of the half is not today's open.
+  const useOpen = start === PLAN_DOC_OPEN_MINS && open > 0 && fin !== null && Math.abs(open / fin.price - 1) < 0.1;
+  if (!fin || !(useOpen || (ref && fin.minutes > ref.minutes))) return { ...result, statedRange: { ...range, held: null } };
+  const from = useOpen ? open : ref.price;
+  const spotMovePct = Math.round(((fin.price - from) / from) * 100 * 10000) / 10000;
+  return { ...result, statedRange: { ...range, held: Math.abs(spotMovePct) <= range.pct, spotMovePct, from: useOpen ? "OPEN" : hhmm(ref.minutes), to: hhmm(fin.minutes) } };
+}
+
+/** cfg = { bandPct, spotOpen }: the flat band of the call, and the day's official Nifty open for the stated range. */
 export function measurePlanCall(call, series, cfg = {}) {
+  return withStatedRange(measureCallWindow(call, series, cfg), call, series, cfg);
+}
+
+function measureCallWindow(call, series, cfg) {
   const bandPct = Number(cfg?.bandPct) > 0 ? Number(cfg.bandPct) : PLAN_DOC_BAND_PCT;
   const start = Number(call?.startMins);
   const end = Number(call?.endMins);
@@ -395,7 +435,7 @@ function withTimeout(promise, ms, label = "timeout") {
 /**
  * Weekly Astro Lock check (since 1-Dec-2026). The document's "Locked Astro Grid" is written on Sunday,
  * blind to the week's prices, and each night's ASTRO cell must repeat it verbatim. The document itself
- * cannot prove that: Gemini could rewrite Thursday's grid row on Wednesday night. So every grid row is
+ * cannot prove that: its writer could rewrite Thursday's grid row on Wednesday night. So every grid row is
  * stored the FIRST time a pre-open snapshot sees it (setNx, never overwritten; past dates are never
  * recorded), and the day's ASTRO cell is compared with that first-seen row.
  *

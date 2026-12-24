@@ -1,6 +1,7 @@
-# Plan document (Gemini) — shadow measurement
+# Evening plan (Claude Duet) — shadow measurement
 
-The dashboard shows a weekly plan written by an LLM (Gemini) in a Google Doc (`api/argon.js`). It mixes
+The dashboard shows a plan kept in a Google Doc (`api/argon.js`). Claude Duet rewrites it every evening
+for the next session and writes the weekly astro grid; Gemini wrote it until 21-Dec-2026. It mixes
 ordinary price levels with astrological timing. Before anything of it is allowed near a decision, its
 daily half-day calls are **measured**. This feature is measurement only:
 
@@ -9,7 +10,59 @@ daily half-day calls are **measured**. This feature is measurement only:
 - a failure anywhere in it never changes a poll's status code or body (beyond one informational field).
 
 Code: `src/planDocShadow.js` (parsing, snapshot, measurement, orchestration), `api/poll.js` (when),
-`src/scorecard.js` (`PLAN_DOC` section), `src/ScorecardView.jsx` (display).
+`src/scorecard.js` (`PLAN_DOC` section), `src/planScoreRows.js` (who writes the plan, the start date and
+every label), `src/ScorecardView.jsx` (display).
+
+## What the scorecard counts (since 22-Dec-2026)
+
+**Start date.** 22-Dec-2026 is the first session whose plan was wholly Claude Duet's (`PLAN_WRITER_START`).
+The 21-Dec snapshot still held Gemini's market text, so it belongs to the old plan. Plans before the start
+date are shown as one closed line and are never added to the rows above it. The section key (`PLAN_DOC`),
+event ids and Redis keys are unchanged.
+
+**The call.** Unchanged: on futures, from the start of the half to its end, BULLISH needs a rise of 0.15% or
+more, BEARISH a fall of 0.15% or more, RANGE anything between. NO CALL and unreadable calls are not scored.
+Details under "Hit rule" below. The plan uses the same ±0.15% test in its own score table, but on Nifty spot,
+from the official open and to the official close, so the two can differ on a close call. The plan names this
+scorecard as the official record. For 22–24 Dec both give the same six answers.
+
+**What a hit rate is compared with.** The plan splits its odds three ways (up, down, flat), so an ordinary call
+carries about 40%, not 50%. Every row therefore has `stated`: the average odds the plan gave for the calls
+that were measured, and `edgePp`, the hit rate minus that average. An edge near 0 means the plan is
+honest about its odds, not that it can tell direction.
+
+**Stated range.** Each half also names a move it should stay inside, with a claim, e.g. "1st half likely within
+±0.49% of the open (held 70% out of sample)". `statedRangeOf` (src/planDocV2.js) reads it from that half's own
+cells. `byRange` asks whether the half *ended* inside it and compares the result with the claim. It is asked
+for a NO CALL too, and it never changes the call's hit.
+- **On Nifty spot, unlike the call**, because the plan words it that way ("of the open", "of the 12:30 price").
+  The first half starts from the official open, which finalisation keeps on the day document (`spotOpen`, from
+  the index quote at the close); a day without it uses the first spot tick, and the day table says which. The
+  second half starts from the 12:30 spot price and ends at the 15:30 price, not at the official close.
+- Why not futures: over the 22 sessions to 24 Dec, futures gave a different answer from spot in 4 of 22 first
+  halves and 4 of 22 second halves.
+- The plan's "close likely within ± points" is not scored.
+- The plans of 22, 23 and 24 Dec stated ±0.49% (70%) and ±0.37% (64%), but those days were stored before the
+  range was read. The six ranges and three official opens are filled in on read (`PLAN_RANGE_BACKFILL`,
+  `PLAN_OPEN_BACKFILL`); nothing is written.
+- Day CSV columns: `plan_range_pct`, `plan_range_held`, `plan_range_spot_move_pct`.
+
+**Rows.** Final calls by half and by direction (Bullish and Bearish are both always shown), by stated
+probability (under 45%, 45–54%, 55% or more, not stated), the stated range by half, the market side, and the
+weekly astro calls by lock status. Dropped: conviction, agreement, the separate FINAL row and the ten
+probability rows per side, which this plan leaves empty or which repeat another row.
+
+**Weekly astro.** A call counts only when it matches the grid row first seen before an open (see "Weekly Astro
+Lock"). The grid of 22–24 Dec was rewritten during the session of Mon 21 Dec, after the 09:00 sighting, so
+those six calls are listed as not counted. For a week to count, its grid must be final before the week's
+first pre-open check (from 08:45 on its first session) and must not be edited afterwards.
+
+**First three days (22–24 Dec), as an example of reading it:** 2 of 6 calls right (33%, against 38.7% stated);
+3 of 6 ranges held (first half 1 of 3 against a claimed 70%, second half 2 of 3 against 64%); no astro call
+counted. Six calls prove nothing. The plan also said the same thing each day: first half BEARISH about 40%,
+second half RANGE 37%. By its own figures those are simply the usual odds (2024–26: first half down 40%, up
+32%, flat 28%; second half flat 37%, down 32%, up 31%). While that lasts, its direction rows cannot show an
+edge, and the stated ranges are the part worth watching.
 
 ## What is snapshotted, and when
 
@@ -83,8 +136,8 @@ FULL is always 09:15–15:30.
 
 ### Calibrated format (since 29-Nov-2026)
 
-The owner's revised prompt makes Gemini rewrite the document every evening with ONE next-session
-plan: a `Next Session Plan — Monday, Nov 30, 2026` heading and a table with one row per half
+The document is rewritten every evening with ONE next-session plan: a
+`Next Session Plan — Monday, Nov 30, 2026` heading and a table with one row per half
 (`1st Half (09:15–12:30 IST)`, `2nd Half (12:30–15:30 IST)`) and three cells — `MARKET_BIAS` (no
 astrology), `ASTRO_BIAS` (no market data) and `FINAL` — each starting with `BULLISH`, `BEARISH`,
 `RANGE [low–high]` or `NO CALL`, then the stated probability, e.g. `BEARISH (65%) — Reasons: …`.
@@ -102,21 +155,20 @@ header cells before the first row; blank cells keep their column; bold markers a
 document whose heading is there but whose table gives no readable FINAL call (mid-edit, not pasted
 yet, export changed) is treated as no plan: the endpoint keeps its last good cache and the pre-open
 snapshot retries rather than freezing an all-UNPARSED day. A missing probability is flagged in the
-call's reason and counted under `byProbability.NOT_STATED`. The dashboard badges the plan from its
+call's reason and listed under `byProbability.NOT_STATED`. The dashboard badges the plan from its
 own date: TODAY, NEXT (e.g. Monday's plan on Friday evening) or STALE (not rewritten yet).
 
 Scoring: the event is the FINAL call, measured with the hit rule below; `NO CALL` is `NOT_SCORED`.
 The MARKET and ASTRO calls of the same half ride in `data.tracks` and are scored on the same window
-and the same outcome (`outcome.tracks`) — ASTRO is scored even when FINAL is NO CALL. The aggregate
-adds, for new-format days only, `byTrack` (FINAL / MARKET / ASTRO), `byProbability` (FINAL stated
-50–59 / 60–69 / 70–80 / OTHER) and `byAgreement` (FINAL when MARKET and ASTRO agree or disagree).
-A RANGE call's stated band is informational (`bandCheck`: spot at the window's last tick inside it);
+and the same outcome (`outcome.tracks`) — ASTRO is scored even when FINAL is NO CALL. In the aggregate
+the MARKET side is `byTrack.MARKET` and the ASTRO side is `byAstroLock`. A RANGE call's stated band is
+informational (`bandCheck`: spot at the window's last tick inside it);
 the hit stays the ±0.15% FLAT rule so every document is judged the same way. Per-astro-factor tallies
-are not parsed (free text); Gemini keeps those in the document itself.
+are not parsed (free text); they stay in the document itself.
 
 ### Weekly Astro Lock (since 1-Dec-2026)
 
-The Sunday run writes a `Locked Astro Grid — Week N (written <date>; …)` table in the Weekly Overview
+The weekly astro update writes a `Locked Astro Grid — Week N (written <date>; …)` table in the Weekly Overview
 Appendix: one row per trading day and half (`Wednesday, Dec 2 — 1st Half (09:15–12:30 IST)`) with
 the astro call, written blind to that week's prices. Each nightly run must copy the next session's
 two rows verbatim into the ASTRO_BIAS column.
@@ -125,7 +177,7 @@ two rows verbatim into the ASTRO_BIAS column.
   with different calls is a conflict (the first row is kept). The session carries `isoDate`,
   `astroGrid` (rows without their text) and, per half, `astroLock` (does the cell repeat the row in
   THIS document — shown on the dashboard as "🔒 locked" or "⚠ differs from locked grid").
-- The document alone cannot prove the lock: Gemini could rewrite Thursday's row on Wednesday night.
+- The document alone cannot prove the lock: its writer could rewrite Thursday's row on Wednesday night.
   `recordAstroLocks` (src/planDocShadow.js) therefore stores every grid row for today or later the
   FIRST time a pre-open snapshot sees it (`nifty:plan:astro_lock:<date>:<half>`, set-if-absent, 400
   days) and compares the day's ASTRO cell with that first-seen row. The result is
@@ -144,9 +196,8 @@ two rows verbatim into the ASTRO_BIAS column.
   labels and the written date accept ordinals and day-first dates; a year-less row takes its year from
   the written date, else the plan's date, across the Dec/Jan boundary.
 - Scoring: an ASTRO call that is not counted is still measured, but its track status is `UNLOCKED`, so
-  it never counts in `byTrack.ASTRO`. `byAstroLock` splits ASTRO calls by lock status (`LOCKED` is the
-  clean blind test). `byTrackProbability` gives MARKET and ASTRO their own calibration buckets
-  (`MARKET 50-59` … `ASTRO NOT_STATED`, scored calls only), next to FINAL's `byProbability`.
+  it never counts. `byAstroLock` splits ASTRO calls by lock status: `LOCKED` is the clean blind test and
+  the only one that counts; a call with no lock record is `UNKNOWN` and does not count.
 - Dashboard (2-Dec-2026): the plan card shows the whole grid as **🪐 Weekly Astro Forecast** under
   Sectors Guidance (`src/WeeklyAstroGrid.jsx`, rows from `weeklyAstroDays`): one row per day with both
   halves, today highlighted, past days dimmed, and each row's reasons behind "Why". Grid entries on the
@@ -188,11 +239,11 @@ recorded for the base rate).
 
 ## Reading the hit rate: the outcome mix
 
-The `PLAN_DOC` section shows the hit rate by half, by call and by conviction **and** the outcome mix:
+The `PLAN_DOC` section shows the hit rate by half and by call **and** the outcome mix:
 how many measured windows went up, down or stayed flat. That mix is the base rate. A call type that is
 right only as often as its outcome happens anyway has no edge — e.g. if 45% of windows are DOWN, a
 BEARISH hit rate of 45% means the document adds nothing. Also mind the sample: two calls a day means 30
-sessions ≈ 60 calls in total, split across three call types and three conviction levels.
+sessions ≈ 60 calls in total, split across three call types.
 
 ## Re-parsing from stored raw text
 

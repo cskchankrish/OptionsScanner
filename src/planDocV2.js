@@ -1,5 +1,6 @@
 /**
- * Plan document, calibrated format (owner's revised Gemini prompt, first issue 29-Nov-2026).
+ * Plan document, calibrated format (first issue 29-Nov-2026; written by Claude Duet since 22-Dec-2026,
+ * by Gemini before).
  *
  * The document holds ONE next-session plan, rewritten every evening:
  *   "Next Session Plan — Monday, Nov 30, 2026"
@@ -103,6 +104,34 @@ export function parseCallCell(cell) {
   return { call, prob, band, text: clip(text), reason: `stated ${call.replace("_", " ")}${prob !== null ? ` (${prob}%)` : ""}${noProb}` };
 }
 
+const HALF_WITHIN = (names) => new RegExp(`\\b(?:${names})[\\s-]*half\\s+likely\\s+within\\s*(?:±|\\+\\s*/?\\s*-)\\s*(\\d{1,2}(?:\\.\\d+)?)\\s*%`, "i");
+const STATED_RANGE_RE = { FIRST: HALF_WITHIN("1st|first"), SECOND: HALF_WITHIN("2nd|second") };
+/** The claim must follow its range in the same sentence: "… of the open (held 70% out of sample)". */
+const RANGE_CLAIM_RE = /^[^.;(]{0,60}\((?:[^()]*?\b)?held\s+(\d{1,3}(?:\.\d+)?)\s*%/i;
+
+/**
+ * The move a half is expected to stay inside, as the plan states it since 22-Dec-2026:
+ * "Band: 1st half likely within ±0.49% of the open (held 70% out of sample)" → { pct: 0.49, claimedPct: 70 }.
+ * `texts` are that half's own cells, FINAL first; the claim usually stands in the ASTRO cell only, and
+ * counts only next to the same ± figure. A sentence about the other half is ignored. Null without a range.
+ */
+export function statedRangeOf(half, texts) {
+  const re = STATED_RANGE_RE[half];
+  if (!re) return null;
+  let pct = null;
+  let claimedPct = null;
+  for (const raw of Array.isArray(texts) ? texts : []) {
+    const text = squash(unescape(raw));
+    const m = re.exec(text);
+    const p = m ? Number(m[1]) : NaN;
+    if (!(p > 0) || (pct !== null && p !== pct)) continue;
+    pct = p;
+    const c = RANGE_CLAIM_RE.exec(text.slice(m.index + m[0].length));
+    if (claimedPct === null && c && Number(c[1]) > 0 && Number(c[1]) <= 100) claimedPct = Number(c[1]);
+  }
+  return pct === null ? null : { pct, claimedPct };
+}
+
 /**
  * Column order of the forecast table, read ONCE from the header cells just before the first half row
  * (never from result cells, which may mention "MARKET_BIAS" in their text); default MARKET, ASTRO, FINAL.
@@ -178,14 +207,17 @@ export function parseCalibratedPlan(text) {
     const b = Number(m[4]) * 60 + Number(m[5]);
     const okWindow = Number(m[3]) < 60 && Number(m[5]) < 60 && b > a;
     const tracks = {};
+    const cellOf = {};
     let rowEnded = false;
     order.forEach((track, k) => {
       const idx = i + 1 + k;
       // The next row label (or the end of the text) ends a short row: never read across rows.
       if (idx >= cells.length || HALF_ROW_RE.test(labelOf(cells[idx]))) rowEnded = true;
       tracks[track] = rowEnded ? UNPARSED_TRACK("cell missing") : parseCallCell(cells[idx]);
+      if (!rowEnded) cellOf[track] = cells[idx];
     });
-    found[half] = { half, window: okWindow ? { startMins: a, endMins: b } : null, label: first, tracks };
+    const statedRange = statedRangeOf(half, [cellOf.FINAL, cellOf.MARKET, cellOf.ASTRO]);
+    found[half] = { half, window: okWindow ? { startMins: a, endMins: b } : null, label: first, tracks, statedRange };
   }
 
   const halves = ["FIRST", "SECOND"].map((half) => {
@@ -197,7 +229,7 @@ export function parseCalibratedPlan(text) {
       headerNote,
     ].filter(Boolean);
     const note = notes.length ? notes.join("; ") : null;
-    return { half, window: f.window, label: f.label, market: f.tracks.MARKET, astro: f.tracks.ASTRO, final: f.tracks.FINAL, note };
+    return { half, window: f.window, label: f.label, market: f.tracks.MARKET, astro: f.tracks.ASTRO, final: f.tracks.FINAL, note, ...(f.statedRange ? { statedRange: f.statedRange } : {}) };
   });
   // A heading with no readable FINAL call (table not pasted yet, mid-edit, export changed) is not a
   // plan: return nothing, so the endpoint keeps its last good cache and the pre-open snapshot retries

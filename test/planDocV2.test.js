@@ -312,7 +312,7 @@ test("RANGE: the hit stays the ±0.15% FLAT rule; a stated band only adds an inf
   assert.equal(r.tracks.ASTRO.bandCheck, undefined);
 });
 
-test("buildPlanEvents + aggregate: byTrack, byProbability and byAgreement over new-format days only", () => {
+test("buildPlanEvents + aggregate: one calibrated day scored per side and by stated probability", () => {
   const snap = pd.buildPlanSnapshot({ isoDate: "2026-11-30", session: SESSION(), fetchedAtMs: ist("2026-11-30", "08:50"), source: "google_doc_live" });
   const events = sc.buildPlanEvents(snap);
   assert.equal(events.length, 2);
@@ -321,34 +321,32 @@ test("buildPlanEvents + aggregate: byTrack, byProbability and byAgreement over n
     ["PLAN_DOC:SECOND:750:", null, "CALIBRATED_V2", 55, "BULLISH"],
   ]);
   const outcomes = Object.fromEntries(events.map((e) => [e.id, sc.measureEvent(e, VEE)]));
-  const day = { date: "2026-11-30", events, outcomes, series: VEE };
-  // An old-format day alongside: counted in the section totals, never in byTrack.
+  // The same calls on a day of the current plan (the section counts from 22-Dec-2026).
+  const day = { date: "2026-12-28", events, outcomes, series: VEE };
+  // An older day alongside is only in the closed record.
   const oldEv = { id: "PLAN_DOC:FIRST:555:", t: 0, time: "09:15", minutes: 555, section: "PLAN_DOC", type: "FIRST", direction: "BULLISH", data: { half: "FIRST", call: "BULLISH", conviction: "HIGH", startMins: 555, endMins: 720 }, dq: { ok: true } };
   const oldDay = { date: "2026-11-27", events: [oldEv], outcomes: { [oldEv.id]: sc.measureEvent(oldEv, VEE) }, series: VEE };
   const s = sc.aggregate([day, oldDay]).sections.PLAN_DOC;
-  assert.deepEqual([s.measurable, s.hits], [2, 1]); // 30-Nov FIRST hit; 27-Nov BULLISH into a falling morning missed
-  assert.deepEqual(Object.fromEntries(Object.entries(s.byTrack).map(([k, v]) => [k, [v.hits, v.measurable]])), { FINAL: [1, 1], MARKET: [1, 1], ASTRO: [2, 2] });
-  assert.deepEqual([s.byProbability["60-69"].measurable, s.byProbability["50-59"].measurable, s.byProbability.OTHER.measurable], [1, 0, 0]);
-  assert.deepEqual([s.byAgreement.AGREE.measurable, s.byAgreement.DISAGREE.measurable], [1, 0]);
+  assert.deepEqual([s.measurable, s.hits], [1, 1]); // BEARISH into a falling morning
+  assert.deepEqual([s.closed.measurable, s.closed.hits, s.closed.from, s.closed.to], [1, 0, "2026-11-27", "2026-11-27"]); // BULLISH, missed
+  assert.deepEqual([s.byTrack.MARKET.hits, s.byTrack.MARKET.measurable], [1, 1]);
+  assert.deepEqual([s.byProbability["55_UP"].measurable, s.byProbability["45-54"].measurable, s.byProbability.UNDER_45.measurable], [1, 0, 0]);
+  assert.equal(s.byProbability["55_UP"].events, 1, "a NO CALL has no probability group");
   assert.equal(s.notScored, 1);
-  // Old-format-only windows have no byTrack at all (the dashboard shows nothing new for them).
-  assert.equal(sc.aggregate([oldDay]).sections.PLAN_DOC.byTrack, undefined);
+  // These events carry no lock record: the astro calls are listed as not checked and never counted.
+  assert.deepEqual([s.byAstroLock.UNKNOWN.events, s.byAstroLock.UNKNOWN.measurable, s.byAstroLock.LOCKED.events], [2, 0, 0]);
   // The re-measure on read keeps the tracks.
   const re = sc.withRemeasuredPlanDoc(day);
   assert.equal(re.outcomes["PLAN_DOC:SECOND:750:"].tracks.ASTRO.hit, true);
   // CSV carries the new rows.
   const csv = sc.aggregateToCsv(sc.aggregate([day]));
-  assert.match(csv, /PLAN_DOC,track:ASTRO/);
-  assert.match(csv, /PLAN_DOC,probability:60-69/);
-  assert.match(csv, /PLAN_DOC,agreement:AGREE/);
+  assert.match(csv, /PLAN_DOC,track:MARKET/);
+  assert.match(csv, /PLAN_DOC,probability:55_UP/);
+  assert.doesNotMatch(csv, /PLAN_DOC,closed:/);
 });
 
-test("planProbBand / planTracksAgreement", () => {
-  assert.deepEqual([50, 59.9, 60, 69, 70, 80, 81, 45, null, undefined, "x"].map(sc.planProbBand), ["50-59", "50-59", "60-69", "60-69", "70-80", "70-80", "OTHER", "OTHER", "NOT_STATED", "NOT_STATED", "NOT_STATED"]);
-  assert.equal(sc.planTracksAgreement({ MARKET: { call: "BEARISH" }, ASTRO: { call: "BEARISH" } }), "AGREE");
-  assert.equal(sc.planTracksAgreement({ MARKET: { call: "BEARISH" }, ASTRO: { call: "RANGE" } }), "DISAGREE");
-  assert.equal(sc.planTracksAgreement({ MARKET: { call: "NO_CALL" }, ASTRO: { call: "BULLISH" } }), null);
-  assert.equal(sc.planTracksAgreement(null), null);
+test("planProbBand: groups for odds split three ways", () => {
+  assert.deepEqual([0, 37, 44.9, 45, 54.9, 55, 80, null, undefined, "", "x"].map(sc.planProbBand), ["UNDER_45", "UNDER_45", "UNDER_45", "45-54", "45-54", "55_UP", "55_UP", "NOT_STATED", "NOT_STATED", "NOT_STATED", "NOT_STATED"]);
 });
 
 test("pre-open snapshot end to end: the calibrated document is TAKEN for its own date and NO_ENTRY on another", async () => {

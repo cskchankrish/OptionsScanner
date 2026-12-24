@@ -654,7 +654,7 @@ test("scorecard: PLAN_DOC events measured through measureEvent / buildDayDoc (ev
   assert.deepEqual(pub.outcomes, doc.outcomes);
   // Day CSV has the plan columns.
   const csv = sc.dayToCsv(doc);
-  assert.match(csv.split("\n")[0], /,plan_move_pct,plan_outcome$/);
+  assert.match(csv.split("\n")[0], /,plan_move_pct,plan_outcome,plan_range_pct,plan_range_held,plan_range_spot_move_pct$/);
   assert.match(csv, /PLAN_DOC,FIRST,BULLISH/);
   // Wed: the TRAP half is NOT_SCORED.
   const wed = sc.buildPlanEvents(snapOf(WED, "2026-11-18"));
@@ -662,39 +662,42 @@ test("scorecard: PLAN_DOC events measured through measureEvent / buildDayDoc (ev
   assert.equal(sc.measureEvent(wed[0], daySeries(25000, 25100, 24950)).status, "NOT_SCORED");
 });
 
-test("scorecard: aggregate PLAN_DOC byHalf / byCall / byConviction / outcomeMix; old docs; CSV", () => {
+test("scorecard: aggregate PLAN_DOC byHalf / byCall / outcomeMix and the closed record; old docs; CSV", () => {
   const mk = (session, date, s) => {
     const events = sc.buildPlanEvents(snapOf(session, date));
     return sc.buildDayDoc({ date, events, finalEvent: null, series: s, settings: {}, dataQuality: null, nowMs: 0 });
   };
   const days = [
-    mk(MON, "2026-11-16", daySeries(25000, 25100, 24950)), // FIRST BULLISH UP hit · SECOND BEARISH DOWN hit
-    mk(TUE, "2026-11-17", daySeries(25000, 25010, 25200)), // RANGE 555–780 / RANGE 780–930
-    mk(WED, "2026-11-18", daySeries(25000, 25100, 25300)), // FIRST UNPARSED (UP, not scored) · SECOND BEARISH (UP → miss)
+    mk(MON, "2026-12-28", daySeries(25000, 25100, 24950)), // FIRST BULLISH UP hit · SECOND BEARISH DOWN hit
+    mk(TUE, "2026-12-29", daySeries(25000, 25010, 25200)), // RANGE 555–780 / RANGE 780–930
+    mk(WED, "2026-12-30", daySeries(25000, 25100, 25300)), // FIRST UNPARSED (UP, not scored) · SECOND BEARISH (UP → miss)
     { date: "2026-10-01", events: [{ id: "x", section: "SIGNAL", type: "BULL_TRAP_SELL", minutes: 600, data: { category: "VETOED" } }], outcomes: {} }, // old doc
     { date: "2026-10-02" },
   ];
   const agg = sc.aggregate(days);
   const s = agg.sections.PLAN_DOC;
-  assert.ok(s.rule.includes("UNPARSED"));
+  assert.match(s.rule, /Claude Duet/);
   assert.equal(s.events, 6);
   assert.equal(s.notScored, 1);
   assert.equal(s.measurable, 5);
   const tue = days[1].outcomes;
   const tueHits = Object.values(tue).filter((o) => o.hit).length;
   assert.equal(s.hits, 2 + tueHits);
-  assert.deepEqual(Object.keys(s.byHalf), ["FIRST", "SECOND", "FULL"]);
+  assert.deepEqual(Object.keys(s.byHalf), ["FIRST", "SECOND"], "a whole-day row only when the plan made such a call");
   assert.deepEqual(Object.keys(s.byCall), ["BULLISH", "BEARISH", "RANGE"]);
-  assert.deepEqual(Object.keys(s.byConviction), ["HIGHEST", "HIGH", "MEDIUM", "LOW"]);
   assert.equal(s.byCall.BULLISH.measurable, 1);
   assert.equal(s.byCall.BULLISH.hits, 1);
   assert.equal(s.byCall.BEARISH.measurable, 2);
   assert.equal(s.byCall.BEARISH.hits, 1);
   assert.equal(s.byCall.RANGE.measurable, 2);
   assert.equal(s.byHalf.FIRST.events, 3);
-  assert.equal(s.byHalf.FULL.events, 0);
-  assert.equal(s.byConviction.HIGHEST.events, 2);
-  assert.equal(s.byConviction.HIGH.events, 4);
+  assert.equal(s.closed, undefined, "nothing before the current plan in this window");
+  // The same three days before 22-Dec-2026: one closed record, nothing in the current rows.
+  const past = sc.aggregate([mk(MON, "2026-11-16", daySeries(25000, 25100, 24950)), mk(TUE, "2026-11-17", daySeries(25000, 25010, 25200)), mk(WED, "2026-11-18", daySeries(25000, 25100, 25300))]);
+  const p = past.sections.PLAN_DOC;
+  assert.deepEqual([p.closed.events, p.closed.measurable, p.closed.hits, p.closed.from, p.closed.to], [6, 5, s.hits, "2026-11-16", "2026-11-18"]);
+  assert.deepEqual([p.events, p.measurable, p.notScored, p.byCall.BULLISH.events, p.outcomeMix.windows], [0, 0, 0, 0, 0]);
+  assert.match(sc.aggregateToCsv(past), /PLAN_DOC,closed:2026-11-16 to 2026-11-18,3,6,5/);
   // Base rate over every measured window, including the not-scored one.
   const outs = days.slice(0, 3).flatMap((d) => Object.values(d.outcomes)).map((o) => o.outcome);
   const count = (k) => outs.filter((x) => x === k).length;
@@ -706,7 +709,7 @@ test("scorecard: aggregate PLAN_DOC byHalf / byCall / byConviction / outcomeMix;
   assert.deepEqual(old.sections.PLAN_DOC.outcomeMix, { UP: 0, DOWN: 0, FLAT: 0, windows: 0 });
   // CSV rows.
   const csv = sc.aggregateToCsv(agg);
-  for (const k of ["half:FIRST", "half:SECOND", "half:FULL", "call:BULLISH", "call:BEARISH", "call:RANGE", "conviction:HIGHEST", "conviction:HIGH", "outcome:UP", "outcome:DOWN", "outcome:FLAT"]) {
+  for (const k of ["half:FIRST", "half:SECOND", "call:BULLISH", "call:BEARISH", "call:RANGE", "range:FIRST", "range:SECOND", "outcome:UP", "outcome:DOWN", "outcome:FLAT"]) {
     assert.ok(csv.includes(`PLAN_DOC,${k},`), k);
   }
   assert.ok(csv.includes(`PLAN_DOC,outcome:UP,,${s.outcomeMix.UP}`));

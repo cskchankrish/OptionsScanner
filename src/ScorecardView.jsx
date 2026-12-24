@@ -12,9 +12,11 @@ import { HoldShadowPanel } from "./HoldShadowPanel.jsx";
 import { CandidatePaperPanel } from "./CandidatePaperPanel.jsx";
 import { OverrideCostPanel } from "./OverrideCostPanel.jsx";
 import { CarryCheckPanel } from "./CarryCheckPanel.jsx";
+import { explanationOf } from "./planDocV2.js";
+import { PLAN_SECTION_LABEL, planDayLabel, planEventNotes, planHalfLabel, planScoreRows, shortDate } from "./planScoreRows.js";
 
 const VARIANT_LABEL = { BEAR_TRAP_BASE: "Bear trap — current rule", BEAR_TRAP_STRICT: "Bear trap — tighter (shadow)", BULL_TRAP_BASE: "Bull trap — current rule", BULL_TRAP_STRICT: "Bull trap — tighter (shadow)" };
-const SECTION_LABEL = { FUSION: "Fusion (whole day)", TURN: "Turn Tracker", RADAR: "30-min radar", TRAP_SHADOW: "Trap rules — current vs tighter (shadow)", EOD: "EOD final verdict", EOD_SLOT: "EOD slots / flips", SIGNAL: "TradingView signals", CANDIDATE: "Candidate alerts — real-chain verdict (shadow, no orders)", TRADE: "Algo trades (₹)", PLAN_DOC: "Plan document (Gemini) — half-day calls, shadow" };
+const SECTION_LABEL = { FUSION: "Fusion (whole day)", TURN: "Turn Tracker", RADAR: "30-min radar", TRAP_SHADOW: "Trap rules — current vs tighter (shadow)", EOD: "EOD final verdict", EOD_SLOT: "EOD slots / flips", SIGNAL: "TradingView signals", CANDIDATE: "Candidate alerts — real-chain verdict (shadow, no orders)", TRADE: "Algo trades (₹)", PLAN_DOC: PLAN_SECTION_LABEL };
 const SPLIT_LABEL = {
   "category:CONFIRMED": "Confirmed by the real chain",
   "category:UNCONFIRMED": "Let through, not confirmed by the chain",
@@ -24,42 +26,6 @@ const SPLIT_LABEL = {
   "grade:SYNERGY_BEAR_CAND": "Bear synergy candidates",
   "grade:BEAR_TRAP_BUY_CAND": "Bear trap (buy) candidates",
   "grade:BULL_TRAP_SELL_CAND": "Bull trap (sell) candidates",
-  "half:FIRST": "First-half calls",
-  "half:SECOND": "Second-half calls",
-  "half:FULL": "Whole-day calls",
-  "call:BULLISH": "Bullish calls (hit = window went up)",
-  "call:BEARISH": "Bearish calls (hit = window went down)",
-  "call:RANGE": "Range calls (hit = window stayed flat)",
-  "conviction:HIGHEST": "Conviction HIGHEST",
-  "conviction:HIGH": "Conviction HIGH",
-  "conviction:MEDIUM": "Conviction MEDIUM",
-  "conviction:LOW": "Conviction LOW",
-  "track:FINAL": "New format — FINAL calls",
-  "track:MARKET": "New format — MARKET_BIAS calls (no astrology)",
-  "track:ASTRO": "New format — ASTRO_BIAS calls (no market data)",
-  "probability:50-59": "FINAL stated 50–59%",
-  "probability:60-69": "FINAL stated 60–69%",
-  "probability:70-80": "FINAL stated 70–80%",
-  "probability:OTHER": "FINAL stated outside 50–80%",
-  "probability:NOT_STATED": "FINAL with no probability stated (format slip)",
-  "agreement:AGREE": "FINAL when MARKET and ASTRO agree",
-  "agreement:DISAGREE": "FINAL when MARKET and ASTRO disagree",
-  "trackProbability:MARKET 50-59": "MARKET stated 50–59%",
-  "trackProbability:MARKET 60-69": "MARKET stated 60–69%",
-  "trackProbability:MARKET 70-80": "MARKET stated 70–80%",
-  "trackProbability:MARKET OTHER": "MARKET stated outside 50–80%",
-  "trackProbability:MARKET NOT_STATED": "MARKET with no probability stated",
-  "trackProbability:ASTRO 50-59": "ASTRO stated 50–59%",
-  "trackProbability:ASTRO 60-69": "ASTRO stated 60–69%",
-  "trackProbability:ASTRO 70-80": "ASTRO stated 70–80%",
-  "trackProbability:ASTRO OTHER": "ASTRO stated outside 50–80%",
-  "trackProbability:ASTRO NOT_STATED": "ASTRO with no probability stated",
-  "astroLock:LOCKED": "ASTRO calls matching the locked weekly grid (the blind test)",
-  "astroLock:LATE_ROW": "ASTRO calls whose grid row first appeared on its own day (not counted)",
-  "astroLock:CHANGED": "ASTRO calls that differ from the locked grid (not counted)",
-  "astroLock:NOT_IN_GRID": "ASTRO calls on a day missing from the grid (not counted)",
-  "astroLock:NO_GRID": "ASTRO calls without a grid (counted only before 2-Dec-2026)",
-  "astroLock:UNKNOWN": "ASTRO calls whose lock could not be checked (not counted)",
 };
 /** IV-band sub-rows (SIGNAL / CANDIDATE), labelled with the window's cut-offs. Shadow measurement. */
 function ivSplitsOf(s, cuts) {
@@ -73,15 +39,13 @@ function ivSplitsOf(s, cuts) {
   return Object.entries(s.byIv).map(([k, v]) => [`iv:${k}`, label[k] || k, v]);
 }
 
-/** Sub-rows of a section: [key, label, stats]. CANDIDATE has two splits (category and grade). */
-function splitsOf(s, cuts = null) {
+/** Sub-rows of a section: [key, label, stats, extra]. CANDIDATE has two splits (category and grade). */
+function splitsOf(sec, s, cuts = null) {
+  if (sec === "PLAN_DOC") return planScoreRows(s).map((r) => [r.key, r.label, r.stats, r]);
   return [...baseSplitsOf(s), ...ivSplitsOf(s, cuts)];
 }
 
 function baseSplitsOf(s) {
-  if (s.byHalf || s.byCall || s.byConviction) {
-    return ["half", "call", "conviction", "track", "probability", "agreement", "trackProbability", "astroLock"].flatMap((p) => Object.entries(s[`by${p[0].toUpperCase()}${p.slice(1)}`] || {}).map(([k, v]) => [`${p}:${k}`, SPLIT_LABEL[`${p}:${k}`] || k, v]));
-  }
   if (s.byCategory || s.byGrade) {
     return [
       ...Object.entries(s.byCategory || {}).map(([k, v]) => [`category:${k}`, SPLIT_LABEL[`category:${k}`] || k, v]),
@@ -111,7 +75,7 @@ function Rate({ s, t }) {
   );
 }
 
-/** Same-day random-entry baseline, independent calls and late-unresolved count (12-Dec-2026). */
+/** Same-day random-entry baseline, independent calls and late-unresolved count (12-Dec-2026); for the plan, the odds it stated. */
 function Comparators({ s, t }) {
   const b = s?.baseline;
   const ind = s?.independent;
@@ -122,9 +86,17 @@ function Comparators({ s, t }) {
   if (ind?.n > 0 && ind.n !== s.measurable) {
     parts.push(`directional independent calls ${ind.hits}/${ind.n} (${pct(ind.hitRate)}, ${ind.days} day(s))${ind.sameBarDuplicates ? ` · ${ind.sameBarDuplicates} same-bar duplicate(s)` : ""}`);
   }
+  if (s?.stated?.n > 0) parts.push(`plan said ${s.stated.avgPct}% → ${s.stated.edgePp > 0 ? "+" : ""}${s.stated.edgePp} pp (n=${s.stated.n})`);
   if (s?.lateUnresolved > 0) parts.push(`${s.lateUnresolved} late unresolved → ${pct(s.hitRateLateAsMiss)} if counted as misses`);
   if (!parts.length) return null;
-  return <div style={{ fontSize: 10.5, color: t?.textMuted, marginTop: 2 }}>{parts.join(" · ")}</div>;
+  return <div style={{ fontSize: 10.5, color: s?.stated ? t?.textSub : t?.textMuted, marginTop: 2 }}>{parts.join(" · ")}</div>;
+}
+
+/** Hits cell of a sub-row. A plan row that never counts, or has nothing measured yet, says so in words. */
+function SplitRate({ s, extra, t }) {
+  if (extra?.uncounted) return <span>not counted · {s.events} call{s.events === 1 ? "" : "s"}</span>;
+  if (extra && !s.measurable) return <span>{s.events ? "nothing measured yet" : "none yet"}</span>;
+  return <Rate s={s} t={t} />;
 }
 
 export function ScorecardView({ t, isDark }) {
@@ -210,8 +182,8 @@ export function ScorecardView({ t, isDark }) {
                   ))}
                   {s.outcomeMix && (
                     <div style={{ fontSize: 11, color: t.textSub, marginTop: 2 }}>
-                      Windows went up {s.outcomeMix.UP} · down {s.outcomeMix.DOWN} · flat {s.outcomeMix.FLAT}
-                      {s.notScored ? ` · ${s.notScored} unparsed call(s) not scored` : ""}{s.late ? ` · ${s.late} from late snapshots` : ""}
+                      Half-days since {shortDate(s.from)}: went up {s.outcomeMix.UP} · down {s.outcomeMix.DOWN} · flat {s.outcomeMix.FLAT}
+                      {s.notScored ? ` · ${s.notScored} no-call or unreadable, not scored` : ""}{s.late ? ` · ${s.late} from late snapshots` : ""}
                     </div>
                   )}
                 </td>
@@ -225,10 +197,13 @@ export function ScorecardView({ t, isDark }) {
                 <td style={cell}>{pts(s.meanExcursion60.mfePts)}</td>
                 <td style={cell}>{pts(s.meanExcursion60.maePts)}</td>
               </tr>,
-              ...splitsOf(s, agg.ivBands).map(([k, label, v]) => (
+              ...splitsOf(sec, s, agg.ivBands).flatMap(([k, label, v, extra], i, all) => [
+                extra && extra.group !== all[i - 1]?.[3]?.group ? (
+                  <tr key={`${sec}:${k}:group`}><td colSpan={10} style={{ ...cell, paddingLeft: 14, fontSize: 11, fontWeight: 800, color: t.textSub }}>{extra.group}</td></tr>
+                ) : null,
                 <tr key={`${sec}:${k}`} style={{ color: t.textSub }}>
                   <td style={{ ...cell, paddingLeft: 22 }}>{label}</td>
-                  <td style={cell}><Rate s={v} t={t} /></td>
+                  <td style={cell}><SplitRate s={v} extra={extra} t={t} /></td>
                   <td style={cell}>{v.excludedUnmeasurable}</td>
                   <td style={cell}>{v.events}</td>
                   <td style={cell}>{pts(v.meanForward.m15.pts)}</td>
@@ -237,8 +212,8 @@ export function ScorecardView({ t, isDark }) {
                   <td style={cell}>{pts(v.meanForward.close.pts)}</td>
                   <td style={cell}>{pts(v.meanExcursion60.mfePts)}</td>
                   <td style={cell}>{pts(v.meanExcursion60.maePts)}</td>
-                </tr>
-              )),
+                </tr>,
+              ]),
             ])}
           </tbody>
         </table>
@@ -266,14 +241,13 @@ export function ScorecardView({ t, isDark }) {
             {rows.map(({ e, o }) => (
               <tr key={e.id}>
                 <td style={cell}>{e.time}</td>
-                <td style={cell}>{SECTION_LABEL[e.section] || e.section}</td>
+                <td style={cell}>{e.section === "PLAN_DOC" ? planDayLabel(day?.date || date) : SECTION_LABEL[e.section] || e.section}</td>
                 <td style={cell}>
-                  {e.type.replace(/_/g, " ")}{e.data?.category ? ` · ${e.data.category}` : ""}
+                  {e.section === "PLAN_DOC" ? planHalfLabel(e.type) : e.type.replace(/_/g, " ")}{e.data?.category ? ` · ${e.data.category}` : ""}
                   {e.section === "PLAN_DOC" && (
                     <div style={{ fontSize: 10.5, color: t.textMuted }}>
-                      {e.data?.call}{e.data?.prob != null ? ` ${e.data.prob}%` : ""} · {e.data?.phrase}{e.data?.conviction ? ` · ${e.data.conviction}` : ""}{e.data?.late ? " · late snapshot" : ""}
-                      {e.data?.tracks && ` · MARKET ${e.data.tracks.MARKET?.call || "?"}${o?.tracks?.MARKET?.status === "MEASURED" ? (o.tracks.MARKET.hit ? " ✓" : " ✗") : ""} · ASTRO ${e.data.tracks.ASTRO?.call || "?"}${o?.tracks?.ASTRO?.status === "MEASURED" ? (o.tracks.ASTRO.hit ? " ✓" : " ✗") : o?.tracks?.ASTRO?.status === "UNLOCKED" ? ` (${(o.tracks.ASTRO.lock || "unlocked").toLowerCase().replace(/_/g, " ")}, not counted)` : ""}${e.data?.astroLock?.status === "LOCKED" ? " 🔒" : ""}`}
-                      {o?.outcome ? ` · window ${o.refAt}–${o.endAt} ${o.movePct > 0 ? "+" : ""}${o.movePct}% (${o.outcome})` : ""}
+                      <div>{[`${e.data?.call}${e.data?.prob != null ? ` ${e.data.prob}%` : ""}`, e.data?.conviction, e.data?.late ? "late snapshot" : null, ...planEventNotes(e, o)].filter(Boolean).join(" · ")}</div>
+                      {e.data?.phrase && <div>{explanationOf(e.data.phrase)}</div>}
                     </div>
                   )}
                   {e.section === "TURN" && e.data?.stop && (

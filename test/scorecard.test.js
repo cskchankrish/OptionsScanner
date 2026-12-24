@@ -532,8 +532,10 @@ test("re-measure on read: a stored false PLAN_DOC hit is corrected in the aggreg
   const before = JSON.stringify(doc);
   const planId = "PLAN_DOC:FIRST:555:";
   const agg = sc.aggregate([doc]);
-  assert.deepEqual([agg.sections.PLAN_DOC.measurable, agg.sections.PLAN_DOC.hits], [1, 0]);
-  assert.deepEqual(agg.sections.PLAN_DOC.outcomeMix, { UP: 0, DOWN: 0, FLAT: 1, windows: 1 });
+  assert.deepEqual([agg.sections.PLAN_DOC.closed.measurable, agg.sections.PLAN_DOC.closed.hits], [1, 0]);
+  // The same day under the current plan (counted from 22-Dec-2026) is corrected in the live rows too.
+  const cur = sc.aggregate([{ ...doc, date: "2026-12-28" }]).sections.PLAN_DOC;
+  assert.deepEqual([cur.measurable, cur.hits, cur.outcomeMix], [1, 0, { UP: 0, DOWN: 0, FLAT: 1, windows: 1 }]);
   const pub = sc.publicDayView(doc);
   const o = pub.outcomes[planId];
   assert.deepEqual([o.refPrice, o.refAt, o.outcome, o.hit, o.remeasured, o.storedHit, o.storedRefPrice, o.refShifted, o.staleSkipped], [25275, "09:16", "FLAT", false, true, true, 25175, true, 1]);
@@ -550,7 +552,7 @@ test("re-measure on read: a stored false PLAN_DOC hit is corrected in the aggreg
   const noSeries = storedNov16Doc({ withSeries: false });
   assert.equal(sc.publicDayView(noSeries).outcomes[planId].hit, true);
   assert.equal("remeasured" in sc.publicDayView(noSeries).outcomes[planId], false);
-  assert.equal(sc.aggregate([noSeries]).sections.PLAN_DOC.hits, 1);
+  assert.equal(sc.aggregate([noSeries]).sections.PLAN_DOC.closed.hits, 1);
 
   // API (public and authenticated day view, aggregate): corrected, nothing written.
   const prev = process.env.TV_WEBHOOK_SECRET;
@@ -566,7 +568,7 @@ test("re-measure on read: a stored false PLAN_DOC hit is corrected in the aggreg
       for (const e of doc.events.filter((x) => x.section !== "PLAN_DOC")) assert.equal(JSON.stringify(r.body.outcomes[e.id]), JSON.stringify(doc.outcomes[e.id]));
     }
     const a = await call(h, { days: "30" });
-    assert.equal(a.body.sections.PLAN_DOC.hits, 0);
+    assert.deepEqual([a.body.sections.PLAN_DOC.closed.measurable, a.body.sections.PLAN_DOC.closed.hits], [1, 0]);
     assert.equal(JSON.stringify(store.kv[sc.keys.day("2026-11-11")]), stored, "no write");
   } finally {
     if (prev === undefined) delete process.env.TV_WEBHOOK_SECRET; else process.env.TV_WEBHOOK_SECRET = prev;

@@ -23,6 +23,7 @@ import { windowCoverage, hhmm, DQ_GAP_LIST_MIN, DQ_GAP_ALERT_MIN, DQ_WINDOW_MAX_
 import { getSessionKindForDate } from "./marketCalendar.js";
 import { TRAP_SHADOW_ENV_KEYS } from "./trapShadow.js";
 import { measurePlanCall, getPlanDocConfig, PLAN_DOC_ENV_KEYS } from "./planDocShadow.js";
+import { PLAN_RULE, PLAN_WRITER_START, isCurrentPlanDate } from "./planScoreRows.js";
 import { firstLiveIndex } from "./sessionOpen.js";
 import { isCandidateTelegramEnabled, formatCandidateOutcomeLine } from "./candidateShadow.js";
 import { ivCuts, ivBandOf, IV_BANDS } from "./ivShadow.js";
@@ -92,7 +93,7 @@ export const HIT_RULES = {
   SIGNAL: "Futures-equivalent T1 is reached before the stop, within the same session (approved and vetoed alike).",
   CANDIDATE: "Same rule as SIGNAL: futures-equivalent T1 is reached before the stop, within the same session. Shadow candidate alerts judged against the real option chain — no orders, no Telegram.",
   TRADE: "The Algo-reported rupee result is above zero, counted only when the Algo says every account's exit price is known.",
-  PLAN_DOC: "Plan document (Gemini) half-day call vs the futures move over its window (first tick at/after the start → last tick at/before the end, ±0.15% band): BULLISH = UP, BEARISH = DOWN, RANGE = FLAT. UNPARSED and NO CALL are not scored. New-format documents (MARKET / ASTRO / FINAL per half) are scored on the FINAL call, with MARKET and ASTRO scored on the same window in byTrack. Compare with the outcome mix (base rate). Shadow — feeds nothing.",
+  PLAN_DOC: PLAN_RULE,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -386,6 +387,8 @@ export function buildPlanEvents(snapshot) {
         startMins, endMins: Number(c.endMins), late, source: snapshot.source ?? null,
         // Calibrated format: stated probability, RANGE band and the MARKET / ASTRO calls of this half.
         ...(snapshot.parsed?.format ? { format: snapshot.parsed.format, prob: c.prob ?? null, band: c.band ?? null, tracks: c.tracks ?? null } : {}),
+        // The ± move this half was expected to stay inside (stated by the plan since 22-Dec-2026).
+        ...(c.statedRange ? { statedRange: c.statedRange } : {}),
         // Weekly Astro Lock status of this half's ASTRO call (src/planDocShadow.js recordAstroLocks).
         ...(snapshot.parsed?.format && snapshot.astroLock ? { astroLock: snapshot.astroLock[c.half] ?? null } : {}),
       },
@@ -683,7 +686,7 @@ export function measureEvent(event, series, cfg = getScorecardConfig()) {
   }
   if (event.section === "EOD") return { status: "PENDING", reason: "waiting for the next session's 09:20 futures price" };
   // Plan document: own window rule (start → end of the half), independent of event.minutes.
-  if (event.section === "PLAN_DOC") return measurePlanCall(event.data || {}, series, { bandPct: cfg?.planBandPct ?? getPlanDocConfig().bandPct });
+  if (event.section === "PLAN_DOC") return measurePlanCall(event.data || {}, series, { bandPct: cfg?.planBandPct ?? getPlanDocConfig().bandPct, spotOpen: cfg?.spotOpen ?? null });
   const out = measureDirectional(event, series, { bandPct: cfg.bandPct });
   // Turn stops (since 1-Dec-2026): measured alongside, never changing the directional hit.
   if (event.section === "TURN" && event.data?.stop && out && typeof out === "object") return { ...out, stop: measureTurnStop(event, series) };
@@ -745,28 +748,75 @@ export function statsFor(rows, { minSample = SC_MIN_SAMPLE } = {}) {
 const SECTIONS = ["FUSION", "TURN", "RADAR", "TRAP_SHADOW", "EOD", "EOD_SLOT", "SIGNAL", "CANDIDATE", "TRADE", "PLAN_DOC"];
 export const PLAN_DOC_HALVES = ["FIRST", "SECOND", "FULL"];
 export const PLAN_DOC_CALLS = ["BULLISH", "BEARISH", "RANGE"];
-export const PLAN_DOC_CONVICTIONS = ["HIGHEST", "HIGH", "MEDIUM", "LOW"];
-export const PLAN_DOC_TRACKS = ["FINAL", "MARKET", "ASTRO"];
 export const PLAN_DOC_ASTRO_LOCK = ["LOCKED", "LATE_ROW", "CHANGED", "NOT_IN_GRID", "NO_GRID", "UNKNOWN"];
-/** FINAL-call probability bands; the prompt asks for 50–80%, anything else is OTHER, none is NOT_STATED. */
-export const PLAN_DOC_PROB_BANDS = ["50-59", "60-69", "70-80", "OTHER", "NOT_STATED"];
+/** FINAL-call probability groups. The plan splits the odds three ways, so its usual call is about 40%. */
+export const PLAN_DOC_PROB_BANDS = ["UNDER_45", "45-54", "55_UP", "NOT_STATED"];
 export function planProbBand(prob) {
   if (prob === null || prob === undefined || prob === "") return "NOT_STATED";
   const p = Number(prob);
   if (!Number.isFinite(p)) return "NOT_STATED";
-  if (p >= 50 && p < 60) return "50-59";
-  if (p >= 60 && p < 70) return "60-69";
-  if (p >= 70 && p <= 80) return "70-80";
-  return "OTHER";
+  return p < 45 ? "UNDER_45" : p < 55 ? "45-54" : "55_UP";
 }
 
-/** AGREE when MARKET and ASTRO made the same scored call, DISAGREE when both were scored and differ, else null. */
-export function planTracksAgreement(tracks) {
-  const a = tracks?.MARKET?.call;
-  const b = tracks?.ASTRO?.call;
-  const scoredCall = (c) => c === "BULLISH" || c === "BEARISH" || c === "RANGE";
-  if (!scoredCall(a) || !scoredCall(b)) return null;
-  return a === b ? "AGREE" : "DISAGREE";
+const round1 = (v) => Math.round(v * 10) / 10;
+
+/**
+ * Stats of plan rows, compared with the odds the plan itself stated instead of the same-day baseline:
+ * `stated` = { n, avgPct, edgePp } over the measured rows for which `statedPct(row)` is a number.
+ */
+function planStats(rows, statedPct, minSample) {
+  const { baseline, independent, lateUnresolved: late, hitRateLateAsMiss, ...stats } = statsFor(rows, { minSample });
+  const known = rows
+    .filter((x) => x.outcome?.status === "MEASURED")
+    .map((x) => ({ hit: x.outcome.hit === true ? 1 : 0, pct: statedPct(x) }))
+    .filter((x) => typeof x.pct === "number" && Number.isFinite(x.pct));
+  const avg = (k) => known.reduce((sum, x) => sum + x[k], 0) / known.length;
+  return { ...stats, stated: known.length ? { n: known.length, avgPct: round1(avg("pct")), edgePp: round1(avg("hit") * 100 - avg("pct")) } : { n: 0, avgPct: null, edgePp: null } };
+}
+
+/**
+ * The plan's section: only the current writer's plans count (from PLAN_WRITER_START, src/planScoreRows.js).
+ * Earlier plans stay visible as one `closed` record, never added to the rows above it.
+ */
+function planSection(rows, minSample) {
+  const finalPct = (x) => x.event.data?.prob ?? null;
+  const cur = rows.filter((x) => isCurrentPlanDate(x.date));
+  const old = rows.filter((x) => !isCurrentPlanDate(x.date));
+  const split = (names, of) => Object.fromEntries(names.map((k) => [k, planStats(cur.filter((x) => of(x) === k), finalPct, minSample)]));
+  const byHalf = split(PLAN_DOC_HALVES, (x) => x.event.data?.half);
+  if (!byHalf.FULL.events) delete byHalf.FULL; // a whole-day call only appears when the plan's format slips
+
+  // Did the half end inside the ± range the plan gave (on spot)? Compared with how often the plan says it holds.
+  const rangeRows = cur.filter((x) => x.outcome?.statedRange).map((x) => {
+    const { held, claimedPct } = x.outcome.statedRange;
+    return { ...x, claimedPct, outcome: held === null ? { status: "UNMEASURABLE", reason: "no spot price at the start or end of the half" } : { status: "MEASURED", hit: held } };
+  });
+  const byRange = Object.fromEntries(["FIRST", "SECOND"].map((h) => [h, planStats(rangeRows.filter((x) => x.event.data?.half === h), (x) => x.claimedPct, minSample)]));
+
+  // One side of the half (MARKET / ASTRO), scored on the same window with its own stated odds.
+  const sideRows = (k) => cur
+    .filter((x) => PLAN_DOC_CALLS.includes(x.event.data?.tracks?.[k]?.call))
+    .map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null }));
+  const sidePct = (k) => (x) => x.event.data.tracks[k].prob ?? null;
+  // Astro calls count only when they match the first-seen weekly grid; no lock record means not counted.
+  const lockOf = (x) => x.event.data.astroLock?.status || "UNKNOWN";
+  const astroRows = sideRows("ASTRO").map((x) => (lockOf(x) === "LOCKED" ? x : { ...x, outcome: { status: "UNLOCKED" } }));
+
+  const dates = old.map((x) => x.date).sort();
+  return {
+    ...planStats(cur, finalPct, minSample),
+    from: PLAN_WRITER_START,
+    notScored: cur.filter((x) => x.outcome?.status === "NOT_SCORED").length,
+    late: cur.filter((x) => x.event.data?.late === true).length,
+    outcomeMix: planOutcomeMix(cur),
+    byHalf,
+    byCall: split(PLAN_DOC_CALLS, (x) => x.event.data?.call),
+    byProbability: split(PLAN_DOC_PROB_BANDS, (x) => (PLAN_DOC_CALLS.includes(x.event.data?.call) ? planProbBand(x.event.data?.prob) : null)),
+    byRange,
+    byTrack: { MARKET: planStats(sideRows("MARKET"), sidePct("MARKET"), minSample) },
+    byAstroLock: Object.fromEntries(PLAN_DOC_ASTRO_LOCK.map((st) => [st, planStats(astroRows.filter((x) => lockOf(x) === st), sidePct("ASTRO"), minSample)])),
+    ...(old.length ? { closed: { ...planStats(old, finalPct, minSample), from: dates[0], to: dates[dates.length - 1] } } : {}),
+  };
 }
 
 /**
@@ -809,6 +859,18 @@ export const CANDIDATE_SC_CATEGORIES = ["CONFIRMED", "UNCONFIRMED", "REJECTED", 
 export const CANDIDATE_SC_GRADES = ["SYNERGY_BULL_CAND", "SYNERGY_BEAR_CAND", "BEAR_TRAP_BUY_CAND", "BULL_TRAP_SELL_CAND"];
 
 /**
+ * The plans of 22, 23 and 24 Dec 2026 stated a range, but those days were stored before the scorecard read
+ * it or kept the official open. All three gave the same two figures (checked against the stored pre-open
+ * snapshots); the opens are the official Nifty ones.
+ */
+const PLAN_RANGE_BACKFILL = { FIRST: { pct: 0.49, claimedPct: 70 }, SECOND: { pct: 0.37, claimedPct: 64 } };
+const PLAN_OPEN_BACKFILL = { "2026-12-22": 25570.9, "2026-12-23": 25409.6, "2026-12-24": 25490.45 };
+function planCallWithRange(data, date) {
+  const range = !data?.statedRange && PLAN_OPEN_BACKFILL[date] ? PLAN_RANGE_BACKFILL[data?.half] : null;
+  return range ? { ...data, statedRange: range } : data || {};
+}
+
+/**
  * Read-time correction for PLAN_DOC outcomes only: a stored day document keeps the outcome measured at
  * finalisation, which may have used a carry-over quote at the open as the reference. When the document
  * carries its own series, each PLAN_DOC event is re-measured with the current rule; when the answer
@@ -827,7 +889,7 @@ export function withRemeasuredPlanDoc(doc) {
       const stored = outcomes[ev.id];
       try {
         const bandPct = Number(stored?.bandPct) > 0 ? Number(stored.bandPct) : getPlanDocConfig().bandPct;
-        const fresh = measurePlanCall(ev.data || {}, doc.series, { bandPct });
+        const fresh = measurePlanCall(planCallWithRange(ev.data, doc.date), doc.series, { bandPct, spotOpen: doc.spotOpen ?? PLAN_OPEN_BACKFILL[doc.date] ?? null });
         if (!fresh || typeof fresh !== "object") continue;
         if (stored && JSON.stringify(stored) === JSON.stringify(fresh)) continue; // same answer: keep the stored outcome as-is
         const o = { ...fresh, remeasured: true };
@@ -880,35 +942,7 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
       out.sections[sec].byGrade = Object.fromEntries(CANDIDATE_SC_GRADES.map((g) => [g, statsFor(r.filter((x) => x.event.type === g), { minSample })]));
     }
     if (sec === "SIGNAL" || sec === "CANDIDATE") out.sections[sec].byIv = byIv(r);
-    if (sec === "PLAN_DOC") {
-      const s = out.sections[sec];
-      s.notScored = r.filter((x) => x.outcome?.status === "NOT_SCORED").length;
-      s.late = r.filter((x) => x.event.data?.late === true).length;
-      s.byHalf = Object.fromEntries(PLAN_DOC_HALVES.map((h) => [h, statsFor(r.filter((x) => x.event.data?.half === h), { minSample })]));
-      s.byCall = Object.fromEntries(PLAN_DOC_CALLS.map((c) => [c, statsFor(r.filter((x) => x.event.data?.call === c), { minSample })]));
-      s.byConviction = Object.fromEntries(PLAN_DOC_CONVICTIONS.map((c) => [c, statsFor(r.filter((x) => x.event.data?.conviction === c), { minSample })]));
-      s.outcomeMix = planOutcomeMix(r);
-      // Calibrated format only (MARKET / ASTRO / FINAL per half): same windows, scored per track.
-      const v2 = r.filter((x) => x.event.data?.tracks);
-      if (v2.length) {
-        s.byTrack = Object.fromEntries(PLAN_DOC_TRACKS.map((k) => [k, statsFor(k === "FINAL" ? v2 : v2.map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null })), { minSample })]));
-        s.byProbability = Object.fromEntries(PLAN_DOC_PROB_BANDS.map((b) => [b, statsFor(v2.filter((x) => planProbBand(x.event.data?.prob) === b), { minSample })]));
-        s.byAgreement = Object.fromEntries(["AGREE", "DISAGREE"].map((a) => [a, statsFor(v2.filter((x) => planTracksAgreement(x.event.data.tracks) === a), { minSample })]));
-        // Calibration of the MARKET and ASTRO tracks (their own stated probability vs their own hit),
-        // scored calls only (BULLISH / BEARISH / RANGE).
-        const trackRows = (k) => v2
-          .filter((x) => ["BULLISH", "BEARISH", "RANGE"].includes(x.event.data.tracks?.[k]?.call))
-          .map((x) => ({ ...x, outcome: x.outcome?.tracks?.[k] || null }));
-        s.byTrackProbability = {};
-        for (const k of ["MARKET", "ASTRO"]) {
-          const rowsK = trackRows(k);
-          for (const b of PLAN_DOC_PROB_BANDS) s.byTrackProbability[`${k} ${b}`] = statsFor(rowsK.filter((x) => planProbBand(x.event.data.tracks[k].prob) === b), { minSample });
-        }
-        // ASTRO calls by Weekly Astro Lock status: LOCKED is the clean blind test; CHANGED is never counted.
-        const astroRows = trackRows("ASTRO");
-        s.byAstroLock = Object.fromEntries(PLAN_DOC_ASTRO_LOCK.map((st) => [st, statsFor(astroRows.filter((x) => (x.event.data.astroLock?.status || "NO_GRID") === st), { minSample })]));
-      }
-    }
+    if (sec === "PLAN_DOC") out.sections[sec] = { rule: HIT_RULES[sec], ...planSection(r, minSample) };
   }
   return out;
 }
@@ -916,9 +950,11 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
 // ─────────────────────────────────────────────────────────────────────────────
 //  Day document, Telegram text, CSV (pure)
 // ─────────────────────────────────────────────────────────────────────────────
-export function buildDayDoc({ date, events, finalEvent, series, settings, dataQuality, cfg = getScorecardConfig(), backfilled = false, notes = [], futuresExpiry = null, flowPath = null, nowMs = Date.now() }) {
+export function buildDayDoc({ date, events, finalEvent, series, settings, dataQuality, cfg = getScorecardConfig(), backfilled = false, notes = [], futuresExpiry = null, flowPath = null, spotOpen = null, nowMs = Date.now() }) {
+  // The day's official Nifty open: where the evening plan's first-half range starts.
+  const open = Number(spotOpen) > 0 ? r2(spotOpen) : null;
   const outcomes = {};
-  for (const ev of events) outcomes[ev.id] = measureEvent(ev, series, cfg);
+  for (const ev of events) outcomes[ev.id] = measureEvent(ev, series, open ? { ...cfg, spotOpen: open } : cfg);
   return {
     v: 1,
     date,
@@ -928,6 +964,7 @@ export function buildDayDoc({ date, events, finalEvent, series, settings, dataQu
     settings,
     dataQuality: dataQuality ? { state: dataQuality.state, coveragePct: dataQuality.coveragePct, ticksToday: dataQuality.ticksToday, expectedTicks: dataQuality.expectedTicks, gaps: dataQuality.gaps } : null,
     futuresExpiry,
+    ...(open ? { spotOpen: open } : {}),
     series,
     ...(flowPath?.m?.length ? { flowPath } : {}),
     events,
@@ -1027,20 +1064,21 @@ const csvEsc = (v) => {
 };
 
 export function dayToCsv(doc, { authed = false } = {}) {
-  const head = ["date", "time", "section", "type", "direction", "futPrice", "status", "hit", "reason", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts", "band60_first", "signal_first", "eod_move0920_pct", "pnlInr", "dq_ok", "data", "plan_move_pct", "plan_outcome"];
+  const head = ["date", "time", "section", "type", "direction", "futPrice", "status", "hit", "reason", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts", "band60_first", "signal_first", "eod_move0920_pct", "pnlInr", "dq_ok", "data", "plan_move_pct", "plan_outcome", "plan_range_pct", "plan_range_held", "plan_range_spot_move_pct"];
   const rows = rowsOf(doc).map(({ ev, out }) => [
     doc.date, ev.time, ev.section, ev.type, ev.direction, ev.futPrice, out?.status, out?.hit, out?.reason,
     out?.horizons?.[15]?.pts, out?.horizons?.[30]?.pts, out?.horizons?.[60]?.pts, out?.horizons?.close?.pts,
     out?.excursion60?.mfePts, out?.excursion60?.maePts, out?.band60?.first, out?.first, out?.move0920Pct,
     authed ? ev.data?.pnlInr : null, ev.dq?.ok, ev.section === "TRADE" && !authed ? { ...ev.data, pnlInr: undefined, accounts: undefined } : ev.data,
     ev.section === "PLAN_DOC" ? out?.movePct : null, ev.section === "PLAN_DOC" ? out?.outcome : null,
+    out?.statedRange?.pct, out?.statedRange?.held, out?.statedRange?.spotMovePct,
   ]);
   return [head.join(","), ...rows.map((r) => r.map(csvEsc).join(","))].join("\n");
 }
 
 export function aggregateToCsv(agg) {
-  const head = ["section", "split", "sessions", "events", "measurable", "excludedUnmeasurable", "pending", "hits", "hitRate", "wilsonLo", "wilsonHi", "tooFewToJudge", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts", "baseline_matched", "baseline_expected_rate", "edge_pp", "independent_n", "independent_hits", "independent_rate", "same_bar_duplicates", "late_unresolved", "hit_rate_late_as_miss"];
-  const line = (sec, split, s) => [sec, split, s.sessions, s.events, s.measurable, s.excludedUnmeasurable, s.pending, s.hits, s.hitRate, s.wilson95.lo, s.wilson95.hi, s.tooFewToJudge, s.meanForward.m15.pts, s.meanForward.m30.pts, s.meanForward.m60.pts, s.meanForward.close.pts, s.meanExcursion60.mfePts, s.meanExcursion60.maePts, s.baseline?.matched ?? "", s.baseline?.expectedRate ?? "", s.baseline?.edgePp ?? "", s.independent?.n ?? "", s.independent?.hits ?? "", s.independent?.hitRate ?? "", s.independent?.sameBarDuplicates ?? "", s.lateUnresolved ?? "", s.hitRateLateAsMiss ?? ""];
+  const head = ["section", "split", "sessions", "events", "measurable", "excludedUnmeasurable", "pending", "hits", "hitRate", "wilsonLo", "wilsonHi", "tooFewToJudge", "m15_pts", "m30_pts", "m60_pts", "close_pts", "mfe60_pts", "mae60_pts", "baseline_matched", "baseline_expected_rate", "edge_pp", "independent_n", "independent_hits", "independent_rate", "same_bar_duplicates", "late_unresolved", "hit_rate_late_as_miss", "plan_stated_n", "plan_stated_rate", "plan_edge_pp"];
+  const line = (sec, split, s) => [sec, split, s.sessions, s.events, s.measurable, s.excludedUnmeasurable, s.pending, s.hits, s.hitRate, s.wilson95.lo, s.wilson95.hi, s.tooFewToJudge, s.meanForward.m15.pts, s.meanForward.m30.pts, s.meanForward.m60.pts, s.meanForward.close.pts, s.meanExcursion60.mfePts, s.meanExcursion60.maePts, s.baseline?.matched ?? "", s.baseline?.expectedRate ?? "", s.baseline?.edgePp ?? "", s.independent?.n ?? "", s.independent?.hits ?? "", s.independent?.hitRate ?? "", s.independent?.sameBarDuplicates ?? "", s.lateUnresolved ?? "", s.hitRateLateAsMiss ?? "", s.stated?.n ?? "", s.stated?.avgPct != null ? Math.round(s.stated.avgPct * 10) / 1000 : "", s.stated?.edgePp ?? ""];
   const out = [head.join(",")];
   for (const [sec, s] of Object.entries(agg.sections)) {
     out.push(line(sec, "all", s).map(csvEsc).join(","));
@@ -1051,12 +1089,11 @@ export function aggregateToCsv(agg) {
     for (const [k, v] of Object.entries(s.byGrade || {})) out.push(line(sec, `grade:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byHalf || {})) out.push(line(sec, `half:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byCall || {})) out.push(line(sec, `call:${k}`, v).map(csvEsc).join(","));
-    for (const [k, v] of Object.entries(s.byConviction || {})) out.push(line(sec, `conviction:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byTrack || {})) out.push(line(sec, `track:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byProbability || {})) out.push(line(sec, `probability:${k}`, v).map(csvEsc).join(","));
-    for (const [k, v] of Object.entries(s.byAgreement || {})) out.push(line(sec, `agreement:${k}`, v).map(csvEsc).join(","));
-    for (const [k, v] of Object.entries(s.byTrackProbability || {})) out.push(line(sec, `trackProbability:${k}`, v).map(csvEsc).join(","));
+    for (const [k, v] of Object.entries(s.byRange || {})) out.push(line(sec, `range:${k}`, v).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byAstroLock || {})) out.push(line(sec, `astroLock:${k}`, v).map(csvEsc).join(","));
+    if (s.closed) out.push(line(sec, `closed:${s.closed.from} to ${s.closed.to}`, s.closed).map(csvEsc).join(","));
     for (const [k, v] of Object.entries(s.byIv || {})) out.push(line(sec, `iv:${k}`, v).map(csvEsc).join(","));
     // Base rate: windows (events column) whose futures move was UP / DOWN / FLAT.
     if (s.outcomeMix) for (const k of ["UP", "DOWN", "FLAT"]) out.push([sec, `outcome:${k}`, "", s.outcomeMix[k]].map(csvEsc).join(","));
@@ -1165,9 +1202,10 @@ export function isSessionDayDoc(doc) {
  * returns { status: "NO_SESSION" } without writing or sending when the date is a closed weekend
  * day or the day has no ticks and no recorded events;
  * queues the FINAL EOD verdict for next-session measurement; sends the daily Telegram once.
- * deps = { getTimeline(date) -> ticks[], computeDataQuality?(timeline) -> dq, settings, send?, now }
+ * deps = { getTimeline(date) -> ticks[], computeDataQuality?(timeline) -> dq, settings, send?, now };
+ * spotOpen = the day's official Nifty open when the caller has it (kept on the day document).
  */
-export async function finaliseDay({ store, date, deps, env = process.env, futuresExpiry = null, force = false }) {
+export async function finaliseDay({ store, date, deps, env = process.env, futuresExpiry = null, spotOpen = null, force = false }) {
   try {
     if (!store) return { status: "NO_STORE" };
     // A closed weekend day (not a Muhurat date) is never a session: nothing to finalise.
@@ -1191,7 +1229,7 @@ export async function finaliseDay({ store, date, deps, env = process.env, future
     const settings = { ...(deps.settings || {}), takenAt: new Date(nowMs).toISOString() };
     let flowPath = null;
     try { flowPath = compactFlowPath(await store.lrange(keys.flow(date), 0, -1)); } catch (e) { flowPath = null; }
-    const doc = buildDayDoc({ date, flowPath, events, finalEvent: final, series, settings, dataQuality: dq, cfg, futuresExpiry: futuresExpiry || final?.futuresExpiry || null, nowMs });
+    const doc = buildDayDoc({ date, flowPath, events, finalEvent: final, series, settings, dataQuality: dq, cfg, futuresExpiry: futuresExpiry || final?.futuresExpiry || null, spotOpen, nowMs });
     let dropped = 0;
     try { dropped = Number(await store.get(keys.dropped(date))) || 0; } catch (e) { dropped = 0; }
     if (dropped) doc.notes = [...doc.notes, `${dropped} event(s) beyond the ${SC_MAX_EVENTS_PER_DAY}/day cap were not recorded`];
