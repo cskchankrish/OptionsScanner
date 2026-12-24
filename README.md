@@ -4,6 +4,12 @@ Institutional-grade NIFTY 50 options orderflow analytics, real-time TradingView 
 
 ---
 
+## ▶ Resuming work
+
+Start with the latest handover: **[24 Dec 2026](docs/HANDOVER_2026-12-24.md)** (what changed, what is pending, what is not proven).
+
+---
+
 ## 📚 Complete System Documentation & Specifications
 
 Detailed engineering specs, mathematical formulations, and audit logs are preserved in [`docs/`](docs/):
@@ -41,7 +47,7 @@ flowchart LR
 ## 🧪 Automated Testing & Verification
 
 ```bash
-# Run full unit and end-to-end integration test suite (72/72 tests passing)
+# Run the full unit and end-to-end test suite (1,079 tests on 23 Dec 2026)
 npm test
 
 # Verify 100% delimiter and syntax balance in active Pine Scripts
