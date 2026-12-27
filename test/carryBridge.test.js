@@ -39,7 +39,7 @@ function fakeStore() {
     data, ttl, lists,
     async get(k) { await tick(); return data[k] === undefined ? null : JSON.parse(JSON.stringify(data[k])); },
     async set(k, v, t) { await tick(); data[k] = JSON.parse(JSON.stringify(v)); ttl[k] = t ?? null; return "OK"; },
-    async setNx(k, v, t) { await tick(); if (k in data) return false; data[k] = v; ttl[k] = t ?? null; return true; },
+    async setNx(k, v, t) { await tick(); if (k in data) return false; data[k] = JSON.parse(JSON.stringify(v)); ttl[k] = t ?? null; return true; },
     async del(k) { await tick(); delete data[k]; delete ttl[k]; return 1; },
     async lpush(k, v) { (lists[k] ||= []).unshift(v); return lists[k].length; },
     async ltrim() { return "OK"; },
@@ -643,4 +643,305 @@ test("a CARRY_FILLED without origin for an unknown id is still a TRADE_ID_MISMAT
   const out = await carry.handleCarrySync({ payload: ownerFilled({ origin: undefined }), store: h.store, deps: h.deps });
   assert.equal(out.status, 409);
   assert.equal(out.body.error, "TRADE_ID_MISMATCH");
+});
+
+// ── Owner carry vs the scanner's own dispatch (fix of 2026-12-27) ──
+
+const OC = "oc-1797933240000-a1b2c3";
+const rejectedBy = (reason) => new Response(JSON.stringify({ status: "rejected", reason, mode: "live" }), { status: 200 });
+const acceptedResp = () => new Response(JSON.stringify({ status: "accepted", reason: null, mode: "live", orderRef: "C-1" }), { status: 200 });
+
+test("isDispatchInFlight: only a scanner carry PENDING for at most 60 s", () => {
+  const t = (o = {}) => ({ id: "ct-1", execution: { status: "PENDING", at: new Date(at(933)).toISOString() }, ...o });
+  assert.equal(carry.isDispatchInFlight(t(), at(933, 30)), true);
+  assert.equal(carry.isDispatchInFlight(t(), at(934, 0)), true);                // exactly 60 s
+  assert.equal(carry.isDispatchInFlight(t(), at(934, 1)), false);               // stuck
+  assert.equal(carry.isDispatchInFlight(t(), at(932, 54)), false);              // dated 6 s ahead
+  assert.equal(carry.isDispatchInFlight(t({ origin: "owner_choice" }), at(933, 1)), false);
+  assert.equal(carry.isDispatchInFlight({ id: "x", execution: { status: "ACCEPTED", at: new Date(at(933)).toISOString() } }, at(933, 1)), false);
+  assert.equal(carry.isDispatchInFlight({ id: "x", execution: { status: "PENDING" } }, at(933)), false);
+  assert.equal(carry.isDispatchInFlight(null, at(933)), false);
+});
+
+test("owner carry during the scanner's dispatch: 503 to retry, no alarm; adopted once the dispatch is rejected", async () => {
+  const during = [];
+  let h;
+  h = harness({ algo: async () => {
+    during.push(await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps }));
+    return rejectedBy(`[zerodha] carry position already open (${OC})`);
+  } });
+  await h.poll(931);
+  await h.poll(932);
+  const r = await h.poll(933);
+  assert.equal(r.outcome, "REJECTED");
+  assert.deepEqual([during[0].status, during[0].body.error], [503, "CARRY_DISPATCH_IN_FLIGHT"]);
+  assert.equal(h.sent.filter((t) => /CONTRADICTORY/.test(t)).length, 0);
+  assert.equal(h.store.data[CK], undefined, "the rejected dispatch is released");
+  assert.equal(h.store.lists[carry.CARRY_HISTORY_KEY][0].type, "CARRY_NOT_EXECUTED");
+  h.setNow(at(933, 2));                                          // the Algo's retry, 2 s later
+  const retry = await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+  assert.deepEqual([retry.status, retry.body.adopted], [200, true]);
+  assert.equal(h.store.data[CK].id, OC);
+  assert.equal(h.store.data[CK].execution.status, "FILLED");
+  assert.match(h.sent.at(-1), /CARRY HELD BY YOUR CHOICE/);
+});
+
+for (const [name, status, atMs, nowMs, code] of [
+  ["PENDING for 59 s (in flight)", "PENDING", at(932), at(932, 59), 503],
+  ["PENDING for 61 s (stuck)", "PENDING", at(932), at(933, 1), 409],
+  ["PENDING dated 2 min ahead", "PENDING", at(935), at(933), 409],
+  ["ACCEPTED", "ACCEPTED", at(933), at(933, 5), 409],
+  ["UNKNOWN", "UNKNOWN", at(933), at(933, 5), 409],
+]) {
+  test(`owner carry while the scanner's carry is ${name}: ${code}${code === 409 ? ", loud" : ", quiet"}; state unchanged`, async () => {
+    const h = harness();
+    const rec = { id: "ct-9", verdict: "BTST", dir: "LONG", execution: { status, at: new Date(atMs).toISOString() } };
+    h.store.data[CK] = rec;
+    h.setNow(nowMs);
+    const out = await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+    assert.equal(out.status, code);
+    assert.equal(out.body.error, code === 503 ? "CARRY_DISPATCH_IN_FLIGHT" : "CARRY_ALREADY_OPEN");
+    assert.deepEqual(h.store.data[CK], rec);
+    assert.equal(h.sent.filter((t) => /CONTRADICTORY CARRY REPORTS/.test(t)).length, code === 409 ? 1 : 0);
+  });
+}
+
+test("owner carry: the same CARRY_FILLED twice at once is adopted once", async () => {
+  const h = harness();
+  h.setNow(at(934));
+  const outs = await Promise.all([1, 2].map(() => carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps })));
+  assert.deepEqual(outs.map((o) => o.status), [200, 200]);
+  assert.equal(outs.filter((o) => o.body.adopted).length, 1);
+  assert.equal(outs.filter((o) => o.body.duplicate).length, 1);
+  assert.equal(h.sent.filter((t) => /CARRY HELD BY YOUR CHOICE/.test(t)).length, 1);
+  assert.equal(h.store.data[CK].id, OC);
+});
+
+test("dispatch: an owner carry recorded after the open check is never overwritten; nothing is sent", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  h.store.setNx = async (k, v, t) => {
+    if (k === carry.carryClaimKey(DATE)) {           // lands between the open check and the PENDING write
+      assert.equal((await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps })).status, 200);
+    }
+    return setNx(k, v, t);
+  };
+  const r = await h.poll(933);
+  assert.deepEqual([r.status, r.other], ["NOT_SENT_CARRY_RECORDED", OC]);
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.data[CK].id, OC);
+  assert.equal(h.store.data[CK].execution.status, "FILLED");
+  assert.match(h.sent.at(-1), /Carry not sent.*was recorded first \(your choice on Telegram\)/);
+  assert.match((await h.poll(934)).reason, new RegExp(`previous carry ${OC} is still open`));
+  assert.equal(h.calls.length, 0);
+});
+
+test("dispatch: a CARRY_FILLED that arrives before the Algo's answer is kept (not reset to ACCEPTED)", async () => {
+  let h;
+  h = harness({ algo: async (u, init) => {
+    const tradeId = JSON.parse(init.body).id;
+    const f = await carry.handleCarrySync({ payload: { grade: "CARRY_FILLED", tradeId, source: "algo", lots: 1, optionFill: 99.5, contract: "NIFTY PE", mode: "live", converted: true }, store: h.store, deps: h.deps });
+    assert.equal(f.status, 200);
+    return acceptedResp();
+  } });
+  await h.poll(931);
+  await h.poll(932);
+  assert.equal((await h.poll(933)).outcome, "ACCEPTED");
+  assert.equal(h.store.data[CK].execution.status, "FILLED");
+  assert.equal(h.store.data[CK].execution.optionFill, 99.5);
+  await h.poll(936);
+  await h.poll(937);
+  assert.equal(h.sent.filter((t) => /NO CARRY FILL REPORT|CONTRADICTORY/.test(t)).length, 0);
+});
+
+test("dispatch: a CARRY_FAILED that arrives before the Algo's answer is not undone", async () => {
+  let h;
+  h = harness({ algo: async (u, init) => {
+    const tradeId = JSON.parse(init.body).id;
+    assert.equal((await carry.handleCarrySync({ payload: { grade: "CARRY_FAILED", tradeId, source: "algo", reason: "no position", mode: "live" }, store: h.store, deps: h.deps })).status, 200);
+    return acceptedResp();
+  } });
+  await h.poll(931);
+  await h.poll(932);
+  assert.equal((await h.poll(933)).outcome, "ACCEPTED");
+  assert.equal(h.store.data[CK], undefined, "not re-created as ACCEPTED");
+  assert.equal(h.store.lists[carry.CARRY_HISTORY_KEY][0].type, "CARRY_FAILED");
+});
+
+for (const [name, resp, loud] of [["rejected", () => rejectedBy("carry position already open"), false], ["accepted", acceptedResp, true]]) {
+  test(`dispatch ${name} while another carry was written meanwhile: that record is kept${loud ? ", loud" : ""}`, async () => {
+    let h;
+    h = harness({ algo: async () => {
+      h.store.data[CK] = { id: "oc-race", origin: "owner_choice", verdict: "BTST", dir: "LONG", execution: { status: "FILLED" } };
+      return resp();
+    } });
+    await h.poll(931);
+    await h.poll(932);
+    await h.poll(933);
+    assert.equal(h.store.data[CK].id, "oc-race");
+    const alarm = h.sent.filter((t) => /CONTRADICTORY CARRY REPORTS/.test(t));
+    assert.equal(alarm.length, loud ? 1 : 0);
+    if (loud) assert.match(alarm[0], /accepted by the Algo, but carry `oc-race` is recorded/);
+    else assert.equal(h.store.lists[carry.CARRY_HISTORY_KEY][0].type, "CARRY_NOT_EXECUTED");
+  });
+}
+
+test("CARRY_EXIT / CARRY_FAILED remove only their own record, never one written meanwhile", async () => {
+  for (const [payload, status, marker] of [[exited(), "FILLED", carry.carryExitedKey("ct-1")], [failed(), "ACCEPTED", carry.carryFailedKey("ct-1")]]) {
+    const h = harness();
+    h.store.data[CK] = { id: "ct-1", date: DATE, verdict: "STBT", dir: "SHORT", spot: 24000, sl: 24100, lots: 1, execution: { status, at: new Date(at(933)).toISOString() } };
+    const set = h.store.set;
+    h.store.set = async (k, v, t) => {
+      if (k === marker) h.store.data[CK] = { id: "oc-new", origin: "owner_choice", execution: { status: "FILLED" } };
+      return set(k, v, t);
+    };
+    const out = await carry.handleCarrySync({ payload, store: h.store, deps: h.deps });
+    assert.equal(out.status, 200, payload.grade);
+    assert.equal(h.store.data[CK].id, "oc-new", payload.grade);
+  }
+});
+
+test("store adapters: setNx without a TTL sets no expiry", async () => {
+  const cmds = [];
+  const s = carry.storeFromCommand(async (c) => { cmds.push(c); return "OK"; });
+  assert.equal(await s.setNx("k", { a: 1 }, null), true);
+  assert.equal(await s.setNx("k2", { a: 1 }, 60), true);
+  assert.deepEqual(cmds, [["SET", "k", '{"a":1}', "NX"], ["SET", "k2", '{"a":1}', "NX", "EX", "60"]]);
+  const calls = [];
+  const c = carry.storeFromClient({ set: async (...a) => { calls.push(a); return a[0] === "taken" ? null : "OK"; } });
+  assert.equal(await c.setNx("k", "v", null), true);
+  assert.equal(await c.setNx("k", "v", 5), true);
+  assert.equal(await c.setNx("taken", "v", null), false);
+  assert.deepEqual(calls.slice(0, 2), [["k", "v", { nx: true }], ["k", "v", { nx: true, ex: 5 }]]);
+});
+
+test("webhook: an owner CARRY_FILLED during the scanner's dispatch answers HTTP 503 (the Algo retries)", hook({
+  initial: { [CK]: JSON.stringify({ id: "ct-9", verdict: "BTST", dir: "LONG", execution: { status: "PENDING", at: new Date(Date.now()).toISOString() } }) },
+}, async ({ redis, sent }) => {
+  const r = await post({ secret: SECRET, ...ownerFilled() });
+  assert.equal(r.statusCode, 503);
+  assert.equal(r.body.error, "CARRY_DISPATCH_IN_FLIGHT");
+  assert.equal(JSON.parse(redis.store[CK]).id, "ct-9");
+  assert.equal(sent.length, 0);
+}));
+
+test("dispatch: a CARRY_FAILED landing between the outcome read and write is not left open", async () => {
+  let h;
+  h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const set = h.store.set;
+  h.store.set = async (k, v, t) => {
+    if (k === CK && v?.execution?.status === "ACCEPTED") {   // the dispatcher's outcome write
+      assert.equal((await carry.handleCarrySync({ payload: { grade: "CARRY_FAILED", tradeId: v.id, source: "algo", reason: "no position", mode: "live" }, store: h.store, deps: h.deps })).status, 200);
+    }
+    return set(k, v, t);
+  };
+  assert.equal((await h.poll(933)).outcome, "ACCEPTED");
+  assert.equal(h.store.data[CK], undefined, "released again after the write");
+  assert.equal(h.store.lists[carry.CARRY_HISTORY_KEY][0].type, "CARRY_FAILED");
+});
+
+test("owner carry: a SET NX that landed but answered 'not set' (client retry) is still adopted with its message", async () => {
+  const h = harness();
+  h.setNow(at(934));
+  const setNx = h.store.setNx;
+  h.store.setNx = async (k, v, t) => { await setNx(k, v, t); return false; };   // reply lost, retry saw it set
+  const out = await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+  assert.deepEqual([out.status, out.body.adopted], [200, true]);
+  assert.equal(h.store.data[CK].id, OC);
+  assert.equal(h.sent.filter((t) => /CARRY HELD BY YOUR CHOICE/.test(t)).length, 1);
+});
+
+test("dispatch: a PENDING write that landed but answered 'not set' still sends", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  h.store.setNx = async (k, v, t) => { const r = await setNx(k, v, t); return k === CK ? false : r; };
+  const r = await h.poll(933);
+  assert.deepEqual([r.status, r.outcome], ["DISPATCHED", "ACCEPTED"]);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.store.data[CK].execution.status, "ACCEPTED");
+});
+
+test("dispatch: a PENDING write that failed (but landed) is removed; nothing is sent", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  h.store.setNx = async (k, v, t) => { const r = await setNx(k, v, t); if (k === CK) throw new Error("reply lost"); return r; };
+  const r = await h.poll(933);
+  assert.equal(r.status, "NOT_SENT_STATE_WRITE_FAILED");
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.data[CK], undefined);
+  const claim = h.store.data[carry.carryClaimKey(DATE)];
+  assert.ok(claim, "claim kept: one carry per day");
+  assert.deepEqual([claim.notSent, claim.reason], [true, "could not record the carry trade in Redis"]);
+  const line = carry.describeCarryAutomation({ cfg: carry.getCarryConfig(ENV_ON), nowMins: 940, date: DATE, claim });
+  assert.deepEqual([line.state, line.text], ["NOT_SENT", "Not sent: could not record the carry trade in Redis"]);
+  assert.equal((await h.poll(934)).status, "ALREADY_DISPATCHED");
+  assert.equal(h.calls.length, 0);
+});
+
+test("dispatch: 'not set' and then the re-read fails → our landed PENDING is removed; nothing is sent", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  const get = h.store.get;
+  let failNextGet = false;
+  h.store.setNx = async (k, v, t) => { const r = await setNx(k, v, t); if (k === CK) { failNextGet = true; return false; } return r; };
+  h.store.get = async (k) => { if (k === CK && failNextGet) { failNextGet = false; throw new Error("read failed"); } return get(k); };
+  const r = await h.poll(933);
+  assert.equal(r.status, "NOT_SENT_STATE_WRITE_FAILED");
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.store.data[CK], undefined, "no unsent PENDING left to block later carries");
+  assert.equal(h.store.data[carry.carryClaimKey(DATE)].notSent, true);
+  assert.equal(h.sent.filter((t) => /Carry NOT sent/.test(t)).length, 1);
+});
+
+test("dispatch: 'not set' because an owner carry is there, and the re-read fails → the owner carry stays", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  const get = h.store.get;
+  let failNextGet = false;
+  h.store.setNx = async (k, v, t) => {
+    if (k === CK) {   // the owner carry is adopted just before the dispatcher's PENDING write
+      h.store.setNx = setNx;
+      assert.equal((await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps })).status, 200);
+      failNextGet = true;
+    }
+    return setNx(k, v, t);
+  };
+  h.store.get = async (k) => { if (k === CK && failNextGet) { failNextGet = false; throw new Error("read failed"); } return get(k); };
+  const r = await h.poll(933);
+  assert.equal(r.status, "NOT_SENT_STATE_WRITE_FAILED");
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual([h.store.data[CK].id, h.store.data[CK].execution.status], [OC, "FILLED"]);
+});
+
+test("carry status line: 'Not sent' when another carry was recorded first, even after it closed", async () => {
+  const h = harness();
+  await h.poll(931);
+  await h.poll(932);
+  const setNx = h.store.setNx;
+  h.store.setNx = async (k, v, t) => {
+    if (k === carry.carryClaimKey(DATE)) await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+    return setNx(k, v, t);
+  };
+  assert.equal((await h.poll(933)).status, "NOT_SENT_CARRY_RECORDED");
+  const claim = h.store.data[carry.carryClaimKey(DATE)];
+  assert.equal(claim.notSent, true);
+  assert.equal(h.store.ttl[carry.carryClaimKey(DATE)], 3 * 86400);
+  const cfg = carry.getCarryConfig(ENV_ON);
+  // while the owner carry is open it is shown; once closed, the line says nothing was sent
+  assert.equal(carry.describeCarryAutomation({ cfg, nowMins: 940, date: DATE, claim, active: h.store.data[CK] }).state, "FILLED");
+  const after = carry.describeCarryAutomation({ cfg, nowMins: 940, date: DATE, claim, active: null, lastHistory: { type: "CARRY_EXIT", id: OC, date: DATE, pnlInr: 100 } });
+  assert.equal(after.state, "NOT_SENT");
+  assert.match(after.text, new RegExp(`Not sent: carry ${OC} was recorded first \\(your choice on Telegram\\)`));
 });

@@ -543,5 +543,27 @@ overnight (nifty-algo `docs/flow-bridge.md` §15). Scanner side:
   Telegram "CARRY HELD BY YOUR CHOICE". From then on it is an ordinary open carry: the scanner's
   own dispatch is blocked ("previous carry … is still open") and the next morning's `CARRY_EXIT`
   closes it into the history and scorecard.
-- Refused while another carry is open (409 `CARRY_ALREADY_OPEN`, loud Telegram; state unchanged).
+- While the scanner's own `CARRY_ENTRY` is being sent (its carry is PENDING, recorded at most
+  60 s ago: `DISPATCH_GRACE_MS`), the owner carry gets 503 `CARRY_DISPATCH_IN_FLIGHT`, with no
+  alarm. The dispatch's outcome is recorded within seconds and the Algo's sync-back retries a 5xx
+  for about a minute. When every carry account held the converted trade, the Algo rejects the
+  scanner's carry and a retry adopts the owner carry. If an account that did not hold it accepts
+  the scanner's carry, or its outcome is UNKNOWN, the retry ends in the 409 below. Before
+  2026-12-27 this was always a 409, which the Algo drops for good.
+- Refused while another carry is open (ACCEPTED, UNKNOWN, FILLED, or PENDING for more than 60 s):
+  409 `CARRY_ALREADY_OPEN`, loud Telegram; state unchanged. The same report twice at once is
+  adopted once (the second is a duplicate).
   A `CARRY_FILLED` for an unknown id without `origin` is still `TRADE_ID_MISMATCH`.
+- Writers of `nifty:carry:active` (2026-12-27). A new carry (the dispatcher's PENDING, an
+  adopted owner carry) is recorded only if none is (SET NX, atomic); if an owner carry got in
+  first, the dispatcher sends nothing ("Carry not sent — carry … was recorded first"); while that
+  carry is open the carry status line shows it, and once it is closed the line for that date says
+  "Not sent: …". If the record cannot be written or confirmed, nothing is sent either ("Carry NOT
+  sent — could not record …"). After the Algo's answer the dispatcher reads the record
+  again and writes its outcome only while it is still its own PENDING carry, so a `CARRY_FILLED` /
+  `CARRY_FAILED` that arrived before the answer stands. The read and the write are two steps: a
+  `CARRY_FAILED` landing between them is caught by its marker and the record is released again;
+  a `CARRY_FILLED` landing there (one Redis round trip) can still be reset to ACCEPTED (the
+  morning `CARRY_EXIT` still closes it). If that read fails, the outcome is written as before.
+  If another carry is recorded and the Algo accepted the scanner's, a loud Telegram says so.
+  `CARRY_FAILED` and `CARRY_EXIT` remove the record only while it is still their carry.

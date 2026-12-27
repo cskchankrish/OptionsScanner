@@ -6,8 +6,8 @@
  * key (`nifty:carry:active`, no expiry while open) and never blocks intraday signal validation.
  *
  * Everything is dependency-injected through a small store adapter:
- *   store = { get(k) -> parsed|null (throws on Redis error), set(k, v, ttlSec|null), setNx(k, v, ttlSec) -> bool,
- *             del(k), lpush(k, v), ltrim(k, start, stop) }
+ *   store = { get(k) -> parsed|null (throws on Redis error), set(k, v, ttlSec|null),
+ *             setNx(k, v, ttlSec|null) -> bool (null = no expiry), del(k), lpush(k, v), ltrim(k, start, stop) }
  * and deps = { env, now, fetchImpl, sendText, newId }.
  *
  * See docs/flow-bridge.md ("Overnight carry").
@@ -32,6 +32,9 @@ export const CARRY_OWNED_STATUSES = ["PENDING", "ACCEPTED", "UNKNOWN", "FILLED"]
 const CARRY_REPORTABLE = ["PENDING", "ACCEPTED", "UNKNOWN"];
 const DAY_SEC = 86400;
 const MARKER_TTL_SEC = 14 * DAY_SEC;
+// A scanner carry is PENDING only while its CARRY_ENTRY is on the way to the Algo: the poll that
+// sends it records the outcome within its 15 s function limit. Younger than this = in flight.
+export const DISPATCH_GRACE_MS = 60_000;
 
 const parseHHMM = (v, dflt) => {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(v ?? "").trim());
@@ -158,6 +161,25 @@ export function isCarryOpen(t) {
   return Boolean(t && CARRY_OWNED_STATUSES.includes(t.execution?.status));
 }
 
+/**
+ * True while the scanner's own CARRY_ENTRY is being sent: a PENDING scanner carry recorded less
+ * than DISPATCH_GRACE_MS ago. Its outcome follows within seconds; an older PENDING is stuck.
+ */
+export function isDispatchInFlight(t, nowMs) {
+  if (!t || t.origin === "owner_choice" || t.execution?.status !== "PENDING") return false;
+  const age = nowMs - Date.parse(t.execution.at);
+  return Number.isFinite(age) && age >= -5000 && age <= DISPATCH_GRACE_MS;
+}
+
+/**
+ * Removes the open-carry record only while it is still carry `id`: a record written meanwhile
+ * (another carry) is never deleted. Throws on a Redis error (callers answer 503).
+ */
+async function releaseCarry(store, id) {
+  const cur = await store.get(CARRY_ACTIVE_KEY);
+  if (cur && String(cur.id || "") === String(id)) await store.del(CARRY_ACTIVE_KEY);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Stuck-ACCEPTED guard (one Telegram per carry id)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -275,13 +297,15 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   }
   let timeoutMs = cfg.timeoutMs;
   // Inside the poller the refresh core has a deadline (start + 12s; function cap 15s). Keep ~4.5s
-  // after the dispatch for the outcome write, the two Telegram messages (sent in parallel, 3s
-  // client timeout) and the snapshot write. If that does not fit, skip: the next poll can send.
+  // after the dispatch for the outcome read and write (milliseconds when Redis is healthy), the
+  // Telegram messages (sent in parallel, 3s client timeout) and the snapshot write. If that does
+  // not fit, skip: the next poll can send.
   if (Number.isFinite(deadlineMs)) timeoutMs = Math.min(timeoutMs, deadlineMs - Date.now() - 4500);
   if (timeoutMs < 1000) return block("not enough request time left to dispatch");
 
+  let open;
   try {
-    const open = await store.get(CARRY_ACTIVE_KEY);
+    open = await store.get(CARRY_ACTIVE_KEY);
     if (isCarryOpen(open)) return block(`previous carry ${open.id} is still open (${open.execution.status})`);
   } catch (e) {
     return block("could not read the open-carry state");
@@ -306,12 +330,44 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
     polls: lastN, sentAt: new Date(nowMs).toISOString(), sentTime: timeStr,
     execution: { status: "PENDING", at: new Date(nowMs).toISOString() },
   };
-  try {
-    await store.set(CARRY_ACTIVE_KEY, trade, null);
-  } catch (e) {
-    // The claim stays: without a recorded PENDING trade we do not send (nothing sent, day is used up).
-    await say(deps, `⚠️ *Carry NOT sent* — could not record the carry trade in Redis (${istDateStr}). Trade ID \`${id}\``);
+  // If the PENDING record is not surely ours, nothing is sent. The claim stays (one carry per day,
+  // the day is used up) and says why, for the carry status line.
+  const markNotSent = async (why) => {
+    try {
+      await store.set(carryClaimKey(istDateStr), { id, at: new Date(nowMs).toISOString(), notSent: true, reason: why }, 3 * DAY_SEC);
+    } catch (e) { /* the claim from above stays; only the status line is less precise */ }
+  };
+  const writeFailed = async () => {
+    await Promise.all([
+      // If the write landed although its reply was lost, remove it (only if it is ours).
+      releaseCarry(store, id).catch(() => { /* Redis down: nothing more to do */ }),
+      markNotSent("could not record the carry trade in Redis"),
+      say(deps, `⚠️ *Carry NOT sent* — could not record the carry trade in Redis (${istDateStr}). Trade ID \`${id}\``),
+    ]);
     return { status: "NOT_SENT_STATE_WRITE_FAILED" };
+  };
+  let recorded;
+  try {
+    // Only if nothing is recorded (atomic): an owner carry adopted since the check above
+    // (handleCarrySync) is never overwritten. A leftover record that is not open is replaced.
+    recorded = open ? (await store.set(CARRY_ACTIVE_KEY, trade, null), true)
+      : await store.setNx(CARRY_ACTIVE_KEY, trade, null);
+  } catch (e) {
+    return writeFailed();
+  }
+  if (!recorded) {
+    let other;
+    try { other = await store.get(CARRY_ACTIVE_KEY); } catch (e) { return writeFailed(); }  // whose is it? unknown
+    if (!(other && String(other.id || "") === id)) {
+      // Another carry was recorded first (the owner's choice on Telegram).
+      const why = `carry ${other?.id || "?"} was recorded first${other?.origin === "owner_choice" ? " (your choice on Telegram)" : ""}`;
+      await Promise.all([
+        markNotSent(why),
+        say(deps, `🌙 *Carry not sent* (${istDateStr}) — ${mdSafe(why)}. Trade ID \`${id}\` unused.`),
+      ]);
+      return { status: "NOT_SENT_CARRY_RECORDED", id, other: other?.id ?? null };
+    }
+    // Our own write, answered "not set" by a client retry after a lost reply: it is recorded.
   }
 
   const d = await dispatchFlowEntry({ config: { url: cfg.url, secret: cfg.secret }, entry, fetchImpl: deps.fetchImpl, timeoutMs });
@@ -320,12 +376,23 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   else if (d.outcome === "REJECTED" || d.outcome === "DUPLICATE") trade.execution = { status: "NOT_EXECUTED", outcome: d.outcome, reason: d.reason, mode: d.mode, at };
   else trade.execution = { status: "UNKNOWN", error: d.error, httpStatus: d.httpStatus, at, timeoutMs };
 
+  // Record the outcome only while the record is still this PENDING carry: a CARRY_FILLED or
+  // CARRY_FAILED that already arrived, or another carry, is never overwritten or removed. If the
+  // read fails, write as before.
+  let cur = null;
+  let known = true;
+  try { cur = await store.get(CARRY_ACTIVE_KEY); } catch (e) { known = false; }
+  const ours = !known || Boolean(cur && String(cur.id || "") === id && cur.execution?.status === "PENDING");
+  const displaced = known && Boolean(cur) && String(cur.id || "") !== id && trade.execution.status !== "NOT_EXECUTED";
   try {
     if (trade.execution.status === "NOT_EXECUTED") {
-      await store.del(CARRY_ACTIVE_KEY);
+      if (ours) await store.del(CARRY_ACTIVE_KEY);
       await store.lpush(CARRY_HISTORY_KEY, { type: "CARRY_NOT_EXECUTED", ...trade });
-    } else {
+    } else if (ours) {
       await store.set(CARRY_ACTIVE_KEY, trade, null); // no expiry while open
+      // The read and this write are two steps. A CARRY_FAILED handled in between has set its
+      // marker before releasing the record, so undo the write then (never left open by mistake).
+      if (await store.get(carryFailedKey(id))) await releaseCarry(store, id);
     }
   } catch (e) { /* PENDING stays recorded: still owned and visible */ }
 
@@ -351,8 +418,14 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
       `• An overnight position MAY exist. The carry stays recorded and will NOT auto-clear; no other carry is sent today.`,
     ].join("\n");
   }
-  // Two distinct messages, sent in parallel to bound the time spent inside the poll.
-  await Promise.all([say(deps, conditionsMsg), say(deps, outcomeMsg)]);
+  // The Algo may hold this carry while another one is recorded here: say so loudly.
+  const displacedMsg = displaced ? [
+    `🚨🚨 *CONTRADICTORY CARRY REPORTS — CHECK YOUR BROKER NOW* 🚨🚨`,
+    `• Carry \`${id}\` was ${ex.status === "ACCEPTED" ? "accepted by the Algo" : "sent with an unknown outcome"}, but carry \`${mdSafe(cur.id)}\` is recorded.`,
+    `• The scanner keeps tracking \`${mdSafe(cur.id)}\` only. Check both at the broker.`,
+  ].join("\n") : null;
+  // Distinct messages, sent in parallel to bound the time spent inside the poll.
+  await Promise.all([say(deps, conditionsMsg), say(deps, outcomeMsg), displacedMsg ? say(deps, displacedMsg) : null]);
   return { status: "DISPATCHED", outcome: d.outcome, id, entry };
 }
 
@@ -405,10 +478,20 @@ export async function handleCarrySync({ payload, store, deps }) {
   // from here, so the carry is adopted on its CARRY_FILLED and then tracked like any other.
   if (grade === "CARRY_FILLED" && payload.origin === "owner_choice" && !failed && !exited
       && (!active || String(active.id || "") !== tradeId)) {
+    // The scanner's own CARRY_ENTRY may be on its way to the Algo right now (15:31–15:37). Its
+    // outcome is recorded within seconds, so ask for a retry: the Algo's sync-back retries a 503
+    // for about a minute. When every carry account held the converted trade, the Algo rejects the
+    // scanner's carry and the retry adopts this one; if an account accepts it (one that did not
+    // hold the trade), the retry still ends in the 409 and the alarm below.
+    const inFlight = (t) => reject(503, "CARRY_DISPATCH_IN_FLIGHT", `scanner carry ${t.id} is being sent to the Algo; retry`);
+    const refuseOpen = async (t) => {
+      await loud([`• Owner carry \`${mdSafe(tradeId)}\` reported *FILLED* while carry \`${mdSafe(t.id)}\` is still open.`,
+        `• The scanner keeps tracking \`${mdSafe(t.id)}\` only. Check both at the broker.`]);
+      return reject(409, "CARRY_ALREADY_OPEN", `carry ${t.id} is open`);
+    };
     if (isCarryOpen(active)) {
-      await loud([`• Owner carry \`${mdSafe(tradeId)}\` reported *FILLED* while carry \`${active.id}\` is still open.`,
-        `• The scanner keeps tracking \`${active.id}\` only. Check both at the broker.`]);
-      return reject(409, "CARRY_ALREADY_OPEN", `carry ${active.id} is open`);
+      if (isDispatchInFlight(active, deps.now())) return inFlight(active);
+      return refuseOpen(active);
     }
     const oc = payload.ownerChoice && typeof payload.ownerChoice === "object" ? payload.ownerChoice : {};
     const dir = oc.dir === "SHORT" ? "SHORT" : oc.dir === "LONG" ? "LONG" : null;
@@ -429,11 +512,34 @@ export async function handleCarrySync({ payload, store, deps }) {
         status: "FILLED", previousStatus: null, lots: sync.lots, optionFill: sync.optionFill, contract: sync.contract,
         mode: sync.mode, accounts: sync.accounts, converted: sync.converted, filledAt: new Date(filledAtMs).toISOString(),
       },
+      writeId: randomBytes(6).toString("hex"),   // tells this write apart from a concurrent copy
     };
+    let wrote;
     try {
-      await store.set(CARRY_ACTIVE_KEY, rec, null);
+      // Only if nothing is recorded (atomic): a scanner carry recorded since the read above is
+      // never overwritten. A leftover record that is not open is replaced.
+      wrote = active ? (await store.set(CARRY_ACTIVE_KEY, rec, null), true)
+        : await store.setNx(CARRY_ACTIVE_KEY, rec, null);
     } catch (e) {
       return reject(503, "REDIS_UNAVAILABLE", "could not record the owner carry");
+    }
+    if (!wrote) {
+      // Someone recorded a carry between the read and the write: answer by what is there now.
+      let cur;
+      try {
+        cur = await store.get(CARRY_ACTIVE_KEY);
+      } catch (e) {
+        return reject(503, "REDIS_UNAVAILABLE", `could not read carry state: ${e?.message}`);
+      }
+      if (cur && String(cur.id || "") === tradeId) {
+        // The same report, twice at once → a duplicate. Our own write (same writeId), answered
+        // "not set" by a client retry after a lost reply → recorded: carry on with the message.
+        if (cur.writeId !== rec.writeId) return dup();
+      } else {
+        if (isDispatchInFlight(cur, deps.now())) return inFlight(cur);
+        if (isCarryOpen(cur)) return refuseOpen(cur);
+        return reject(503, "CARRY_STATE_CHANGED", "the open-carry record changed while recording; retry");
+      }
     }
     await say(deps, [
       `🌙✅ *CARRY HELD BY YOUR CHOICE* · \`${verdict}\` (${dir}) · Trade ID \`${mdSafe(tradeId)}\``,
@@ -493,7 +599,7 @@ export async function handleCarrySync({ payload, store, deps }) {
     active.execution = { ...active.execution, status: "NOT_EXECUTED", previousStatus: status, outcome: "CARRY_FAILED", reason: sync.reason, mode: sync.mode ?? active.execution?.mode ?? null, at: nowIso };
     try {
       await store.set(carryFailedKey(tradeId), { reason: sync.reason, at: nowIso }, MARKER_TTL_SEC);
-      await store.del(CARRY_ACTIVE_KEY);
+      await releaseCarry(store, tradeId);
       await store.lpush(CARRY_HISTORY_KEY, { type: "CARRY_FAILED", ...active, sync });
       await store.ltrim(CARRY_HISTORY_KEY, 0, 199);
     } catch (e) {
@@ -527,7 +633,7 @@ export async function handleCarrySync({ payload, store, deps }) {
   };
   try {
     await store.set(carryExitedKey(tradeId), { at: nowIso, reason: sync.reason }, MARKER_TTL_SEC);
-    await store.del(CARRY_ACTIVE_KEY);
+    await releaseCarry(store, tradeId);
     await store.lpush(CARRY_HISTORY_KEY, record);
     await store.ltrim(CARRY_HISTORY_KEY, 0, 199);
   } catch (e) {
@@ -567,6 +673,8 @@ export function describeCarryAutomation({ cfg, nowMins, date, claim = null, acti
     ? `last carry (${lastHistory.date}) exited ${lastHistory.pnlInr != null ? inr(lastHistory.pnlInr) : "— ₹ not reported"}${lastHistory.pnlKnown === false ? " (incomplete)" : ""}`
     : null;
   if (claim) {
+    // Conditions were met but nothing was sent: another carry was recorded first.
+    if (claim.notSent) return { state: "NOT_SENT", text: `Not sent: ${claim.reason || "another carry was recorded first"}` };
     if (lastHistory && lastHistory.id === claim.id) {
       if (lastHistory.type === "CARRY_EXIT") return { state: "EXITED", text: `Exited: ${lastHistory.pnlInr != null ? inr(lastHistory.pnlInr) : "₹ not reported"}` };
       const reason = lastHistory.execution?.reason || lastHistory.sync?.reason || lastHistory.execution?.outcome || "no reason given";
@@ -611,7 +719,7 @@ export function storeFromClient(redis) {
   return {
     get: async (k) => dec(await redis.get(k)),
     set: async (k, v, ttl) => (ttl ? redis.set(k, enc(v), { ex: ttl }) : redis.set(k, enc(v))),
-    setNx: async (k, v, ttl) => (await redis.set(k, enc(v), { nx: true, ex: ttl })) === "OK",
+    setNx: async (k, v, ttl) => (await redis.set(k, enc(v), ttl ? { nx: true, ex: ttl } : { nx: true })) === "OK",
     del: async (k) => redis.del(k),
     lpush: async (k, v) => redis.lpush(k, enc(v)),
     ltrim: async (k, a, b) => redis.ltrim(k, a, b),
@@ -624,7 +732,7 @@ export function storeFromCommand(cmd) {
   return {
     get: async (k) => dec(await cmd(["GET", k])),
     set: async (k, v, ttl) => cmd(ttl ? ["SET", k, enc(v), "EX", String(ttl)] : ["SET", k, enc(v)]),
-    setNx: async (k, v, ttl) => (await cmd(["SET", k, enc(v), "NX", "EX", String(ttl)])) === "OK",
+    setNx: async (k, v, ttl) => (await cmd(ttl ? ["SET", k, enc(v), "NX", "EX", String(ttl)] : ["SET", k, enc(v), "NX"])) === "OK",
     del: async (k) => cmd(["DEL", k]),
     lpush: async (k, v) => cmd(["LPUSH", k, enc(v)]),
     ltrim: async (k, a, b) => cmd(["LTRIM", k, String(a), String(b)]),
