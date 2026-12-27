@@ -1,0 +1,315 @@
+//@version=6
+indicator("SD Negation Watcher (test)", shorttitle="SD Neg Watch", overlay=true, max_bars_back=500)
+// Test copy, 17-Dec-2026. Recomputes only the Strategy Dashboard v4.3.2 synergy (same inputs and
+// formulas, copied from the live script) and, on the first live tick of the bar after a synergy
+// trigger, re-checks that bar with the final futures close, volume and OI. When the synergy no longer
+// holds it fires SIGNAL_NEGATED. It never sends entries. The live script is not changed.
+isDailyChart = timeframe.isdaily
+GW = "⓪ Webhook & Security"
+webhookSecret = input.string("REPLACE_WITH_NEW_ROTATED_SECRET", "Webhook Secret", group=GW,
+     tooltip="Paste your rotated webhook secret here. Never hardcode secrets in the source code.")
+GFU = "⑩ Real-Time Smart Money Trap Engine (Real Futures _OI + Webhook Bridge)"
+spotTicker    = input.symbol("NSE:NIFTY",  "Nifty Spot Index Ticker (Recommended Chart Symbol: NSE:NIFTY)", group=GFU,
+     tooltip="Run backtests on Spot NSE:NIFTY to avoid futures contract rollover gaps. Pulling Spot explicitly here also ensures Basis (Futures - Spot) works even if your chart is on NIFTY1!.")
+futTicker     = input.symbol("NSE:NIFTY1!", "Near-Month Futures Ticker", group=GFU,
+     tooltip="TradingView continuous near-month futures symbol (e.g., NSE:NIFTY1! or NSE:BANKNIFTY1!). Used for Basis and NSE:NIFTY1!_OI.")
+futNextTicker = input.symbol("NSE:NIFTY2!", "Next-Month Futures Ticker (For Rollover OI)", group=GFU,
+     tooltip="TradingView next-month continuous futures symbol (e.g., NSE:NIFTY2!) to sum Near + Next Month Open Interest during expiry rollover week.")
+useRealFutOi  = input.bool(true,  "Use Real NSE Futures Open Interest (_OI Ticker)", group=GFU,
+     tooltip="Queries real exchange Open Interest via futTicker + '_OI' (and futNextTicker + '_OI'). Falls back automatically to the 1.5x Volume + Basis proxy if _OI is unavailable on your data plan.")
+useRolloverOi = input.bool(true,  "Aggregate Near + Next Month Futures OI (Rollover-Safe)", group=GFU,
+     tooltip="Sums Near + Next month Open Interest so expiry-week contract rollovers never trigger false Long-Unwinding or Short-Covering signals.")
+autoDte       = input.bool(true,  "Auto-Calculate DTE (NSE monthly expiry calendar)", group=GFU,
+     tooltip="Automatically computes Days to Expiry (DTE) from syminfo.expiration_date of the Futures contract. Uses manual DTE below only as fallback.")
+dteInput      = input.int(12,     "Fallback Manual DTE (Used only if Auto-DTE unavailable)", minval=0, maxval=35, group=GFU)
+// v4.3.2: TradingView gives no expiration date for the continuous NIFTY1! symbol, so the old
+nseHolidays   = input.string("2026-11-24,2026-12-25,2027-01-26", "NSE Weekday Holidays (YYYY-MM-DD, comma-separated) for expiry shifts", group=GFU,
+     tooltip="A monthly expiry falling on one of these dates moves to the previous trading day (e.g. 24-Nov-2026 Guru Nanak Jayanti → 23-Nov). Add the NSE holidays that land on a last Tuesday.")
+freezeGuard   = input.bool(true,  "Ignore Basis During the Closing-Auction Spot Freeze", group=GFU,
+     tooltip="Up to 4-Dec-2026 the NIFTY 50 spot index stopped updating 15:15–15:30 IST for the closing auction while futures kept trading, so futures − spot was not a real basis (23-Nov-2026: a late SYNERGY_BEAR at 15:22). From 7-Dec-2026 spot is live to 15:30 and futures trade to 15:45, so 15:30–15:45 is the stale window.")
+volParticMult = input.float(1.50, "Fallback Proxy Volume Participation Multiplier (x 20-SMA)", minval=1.05, maxval=3.0, step=0.05, group=GFU,
+     tooltip="Audit recommendation: 1.50x 20-bar SMA ensures genuine institutional participation when falling back to volume proxy.")
+extOptMode    = input.string("Auto (Webhook Bridge / Basis Proxy)", "Options Corridor Feed Mode",
+     options=["Auto (Webhook Bridge / Basis Proxy)", "Manual / Scanner Override (From OptionsScanner)"], group=GFU)
+extDeltaPcr   = input.float(1.00, "Manual Mode: Live Corridor ΔPCR", minval=0.10, maxval=5.00, step=0.05, group=GFU)
+whSendSynergy = input.bool(true,  "Fire Webhook on Smart Money BTST/STBT Synergy", group=GFU)
+newD  = timeframe.change("D")
+f_futStreamWithExp() =>
+    float fO   = open
+    float fH   = high
+    float fL   = low
+    float fC   = close
+    float fV   = nz(volume, 0)
+    float fVS  = nz(ta.sma(volume, 20), 0)
+    float rng  = math.max(fH - fL, syminfo.mintick)
+    float bPos = (fC - fL) / rng
+    float sPos = (fH - fC) / rng
+    float signedVol = fC >= fO ? fV * bPos : -fV * sPos
+    int   expT = syminfo.expiration_date
+    [fO, fH, fL, fC, fV, fVS, signedVol, expT]
+
+[futO, futH, futL, futC, futVol, futVolSma, futSignedVol, futExpTime] = request.security(
+     futTicker, timeframe.period, f_futStreamWithExp(), lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+
+// Query Real NSE Futures Open Interest via TradingView's native `_OI` companion symbols
+string nearOiTicker = futTicker + "_OI"
+string nextOiTicker = futNextTicker + "_OI"
+
+[nearOiC, nearOiO] = request.security(
+     nearOiTicker, timeframe.period, [close, open], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+[nextOiC, nextOiO] = request.security(
+     nextOiTicker, timeframe.period, [close, open], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+
+bool  hasRealNearOi = useRealFutOi and not na(nearOiC) and nearOiC > 0
+bool  hasRealNextOi = useRealFutOi and useRolloverOi and not na(nextOiC) and nextOiC > 0
+float totalRealOiC  = hasRealNearOi ? (nearOiC + (hasRealNextOi ? nextOiC : 0.0)) : na
+float totalRealOiO  = hasRealNearOi ? (nz(nearOiO, nearOiC) + (hasRealNextOi ? nz(nextOiO, nextOiC) : 0.0)) : na
+string futOiSource  = hasRealNearOi ? (hasRealNextOi ? "REAL_1_2" : "REAL_1") : "PROXY"
+
+float chartVolSma = nz(ta.sma(volume, 20), 0)
+bool  hasFutFeed  = not na(futC) and futC > 0
+float fLast       = hasFutFeed ? futC : close
+float fOpenBar    = hasFutFeed ? futO : open
+float fHighBar    = hasFutFeed ? futH : high
+float fLowBar     = hasFutFeed ? futL : low
+float fVol        = hasFutFeed ? futVol : nz(volume, 0)
+float fVolSma     = hasFutFeed ? futVolSma : chartVolSma
+
+// Auto-DTE from the NSE monthly expiry calendar (v4.3.2). The syminfo expiration of the continuous
+// NIFTY1! symbol is not available on TradingView, so it is only a last resort.
+f_isNseHoliday(int t) =>
+    str.contains("," + str.replace_all(nseHolidays, " ", "") + ",", "," + str.format_time(t, "yyyy-MM-dd", "Asia/Kolkata") + ",")
+f_monthlyExpiry(int y, int m) =>
+    int nextY = m == 12 ? y + 1 : y
+    int nextM = m == 12 ? 1 : m + 1
+    int e = timestamp("Asia/Kolkata", nextY, nextM, 1, 0, 0) - 86400000
+    // dayofweek: 1 = Sunday … 3 = Tuesday … 7 = Saturday
+    e -= ((dayofweek(e, "Asia/Kolkata") - 3 + 7) % 7) * 86400000
+    int guard = 0
+    while guard < 10 and (f_isNseHoliday(e) or dayofweek(e, "Asia/Kolkata") == 1 or dayofweek(e, "Asia/Kolkata") == 7)
+        e -= 86400000
+        guard += 1
+    e
+int barDayIst   = timestamp("Asia/Kolkata", year(time, "Asia/Kolkata"), month(time, "Asia/Kolkata"), dayofmonth(time, "Asia/Kolkata"), 0, 0)
+int expThisMon  = f_monthlyExpiry(year(time, "Asia/Kolkata"), month(time, "Asia/Kolkata"))
+int nextMonY    = month(time, "Asia/Kolkata") == 12 ? year(time, "Asia/Kolkata") + 1 : year(time, "Asia/Kolkata")
+int nextMonM    = month(time, "Asia/Kolkata") == 12 ? 1 : month(time, "Asia/Kolkata") + 1
+int curExpiry   = expThisMon >= barDayIst ? expThisMon : f_monthlyExpiry(nextMonY, nextMonM)
+int calDte      = int(math.round((curExpiry - barDayIst) / 86400000.0)) // calendar days; 0 on expiry day
+int calcAutoDte = not na(curExpiry) ? calDte : ((not na(futExpTime) and futExpTime > time) ? int(math.ceil((futExpTime - time) / 86400000.0)) : dteInput)
+int dteEff      = autoDte ? math.max(0, math.min(45, calcAutoDte)) : dteInput
+bool isExpiryDay = dteEff <= 1
+
+// Query Spot Index explicitly so Basis (Futures - Spot) works on both NSE:NIFTY and NSE:NIFTY1! charts
+[spotO, spotC] = request.security(
+     spotTicker, timeframe.period, [open, close], lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+float refSpotC = (not na(spotC) and spotC > 0) ? spotC : close
+float refSpotO = (not na(spotO) and spotO > 0) ? spotO : open
+
+var int realOiBarsCount = 0
+var int totalBarsCount  = 0
+
+// Track Session Open Price, Session Open Real OI, & 09:15/09:20 IST Open Basis Baseline
+var float sessSpotOpen  = na
+var float sessFutOpen   = na
+var float sessRealOiOpen= na
+var float openBasisBase = na
+var float cumFutVolChg  = 0.0
+var float cumFutTotalV  = 0.0
+
+if session.isfirstbar_regular or newD
+    sessSpotOpen   := refSpotO
+    sessFutOpen    := fOpenBar
+    sessRealOiOpen := hasRealNearOi ? totalRealOiO : na
+    openBasisBase  := fLast - refSpotC
+    cumFutVolChg   := nz(futSignedVol, 0)
+    cumFutTotalV   := math.max(fVol, 1.0)
+else
+    if na(sessRealOiOpen) and hasRealNearOi
+        sessRealOiOpen := totalRealOiO
+    cumFutVolChg   += nz(futSignedVol, 0)
+    cumFutTotalV   += fVol
+
+// Closing-auction spot freeze (v4.3.2): from 15:15 to 15:30 IST the spot index is a stale print
+// while futures trade, so futures − spot is not a basis. The basis is treated as unavailable for the
+// option-writing / basis proxies (displayed values are unchanged) on:
+//   - a bar that OPENS inside 15:15–15:30 (its whole spot window is frozen; same live and on history);
+//   - any live evaluation from 15:16 to 15:30 (a bar still open then pairs the stale spot with live
+//     futures — the 15:22 SYNERGY_BEAR of 23-Nov-2026). A bar confirming in the 15:15 minute keeps
+//     its valid pre-freeze close, so live and history agree on it; on 75m/125m charts the last bar
+//     is only frozen for evaluations after 15:15, not from its 13:25/14:15 open.
+int  barOpenMinsIst  = hour(time, "Asia/Kolkata") * 60 + minute(time, "Asia/Kolkata")
+int  nowMinsIst      = hour(timenow, "Asia/Kolkata") * 60 + minute(timenow, "Asia/Kolkata")
+// From 7-Dec-2026 (NSE closing-session change) spot trades continuously to 15:30 and futures to 15:45:
+// the stale window moves to 15:30–15:45 (bars opening 15:30–15:44; live evaluations 15:31–15:45).
+bool casV2           = time >= timestamp("Asia/Kolkata", 2026, 12, 7, 0, 0)
+int  frzBarFrom      = casV2 ? 930 : 915
+int  frzBarTo        = casV2 ? 945 : 930
+bool inAuctionFreeze = freezeGuard and timeframe.isintraday and
+     ((barOpenMinsIst >= frzBarFrom and barOpenMinsIst < frzBarTo) or (barstate.isrealtime and nowMinsIst >= frzBarFrom + 1 and nowMinsIst < frzBarTo + 1))
+
+// 1. Fair-Value Cost-of-Carry Basis Math (r = 6.5% benchmark minus ~1.3% NIFTY dividend yield = 5.2% net carry)
+bool  hasDistinctFut      = hasFutFeed and math.abs(fLast - refSpotC) > 0.05
+bool  basisOk             = hasDistinctFut and not inAuctionFreeze // gate for every basis-derived proxy below
+float rawBasis            = hasDistinctFut ? (fLast - refSpotC) : 0.0
+float fairBasis           = hasDistinctFut ? (refSpotC * ((0.052 * math.max(0, dteEff)) / 365.0)) : 0.0
+float adjustedBasisSpread = hasDistinctFut ? (rawBasis - fairBasis) : 0.0
+float intradayBasisDelta  = (hasDistinctFut and not na(openBasisBase)) ? (rawBasis - openBasisBase) : 0.0
+float barBasisDelta       = hasDistinctFut ? (rawBasis - nz(rawBasis[1], rawBasis)) : 0.0
+bool  isExpiryWeek        = dteEff <= 4
+
+// 2. Price Change % & Real Open Interest Change % (with Intelligent Trend-Aware Accumulation Fallback)
+float refOpenP       = nz(sessFutOpen, fOpenBar)
+float futPriceChg    = fLast - refOpenP
+float futPriceChgPct = refOpenP > 0 ? (futPriceChg / refOpenP) * 100.0 : 0.0
+
+// Robust Trend Context Regimes
+bool inRegSession     = session.ismarket or isDailyChart
+
+// Timeframe-Aware Flow & Lookback Scaling (15m vs 125m vs Daily)
+int   tfMins          = int(math.round(timeframe.in_seconds(timeframe.period) / 60.0))
+float priceMoveThrPct = isDailyChart ? 0.35 : (tfMins >= 60 ? 0.18 : 0.08)
+float basisShiftThr   = isDailyChart ? 10.0 : (tfMins >= 60 ? 7.0  : 5.0)
+float realOiThrPct    = isDailyChart ? 1.00 : (tfMins >= 60 ? 0.75 : 0.50)
+
+bool basisExpandingUp = basisOk and (intradayBasisDelta >= basisShiftThr or (adjustedBasisSpread >= -2.0 and barBasisDelta >= 1.5))
+bool basisExpandingDn = basisOk and not isExpiryWeek and (rawBasis < -5.0 or intradayBasisDelta <= -basisShiftThr or barBasisDelta <= -1.5)
+// Strict Institutional Participation: requires >=volParticMult (1.50x) 20-SMA volume OR >=basisShiftThr distinct futures basis expansion
+bool hasInstVol       = fVolSma > 0 and fVol >= volParticMult * fVolSma
+bool freshPartic      = inRegSession and (hasInstVol or (basisOk and math.abs(intradayBasisDelta) >= basisShiftThr))
+float prev5MaxVol     = ta.highest(fVol, 5)[1]
+bool volExhaustAfterSpike = fVolSma > 0 and prev5MaxVol >= volParticMult * fVolSma and fVol < 0.85 * fVolSma
+
+// Real OI % change vs session open (or bar-over-bar on Daily/HTF where session open equals bar open)
+float realOiRef    = isDailyChart ? nz(totalRealOiC[1], totalRealOiO) : nz(sessRealOiOpen, nz(totalRealOiC[1], totalRealOiC))
+float realOiChgPct = (hasRealNearOi and realOiRef > 0) ? ((totalRealOiC - realOiRef) / realOiRef) * 100.0 : 0.0
+
+// Non-Trivial Fallback Proxy OI (only used when _OI feed is unavailable):
+float proxyOiChgPct = 0.0
+if freshPartic and ((futPriceChgPct >= priceMoveThrPct and basisExpandingUp) or (futPriceChgPct <= -priceMoveThrPct and basisExpandingDn))
+    proxyOiChgPct := math.max(0.55, math.abs(futPriceChgPct) * 1.5)
+else if futPriceChgPct >= (priceMoveThrPct * 1.5) and ((basisOk and not isExpiryWeek and (intradayBasisDelta <= -basisShiftThr or barBasisDelta <= -2.0)) or volExhaustAfterSpike)
+    proxyOiChgPct := -0.55
+else if futPriceChgPct <= -(priceMoveThrPct * 1.5) and ((basisOk and (intradayBasisDelta >= basisShiftThr or barBasisDelta >= 2.0)) or volExhaustAfterSpike)
+    proxyOiChgPct := -0.55
+
+float effOiChgPct  = hasRealNearOi ? realOiChgPct : proxyOiChgPct
+float oiDeadband   = hasRealNearOi ? realOiThrPct : 0.25
+
+// 3. Deterministic 5-State Futures Quadrant Classifier (Timeframe-Scaled Deadband)
+bool inDeadband = not inRegSession or math.abs(futPriceChgPct) < priceMoveThrPct or math.abs(effOiChgPct) < oiDeadband
+string futQuadrant = inDeadband ? "NEUTRAL_CHOP" :
+     (futPriceChgPct >= priceMoveThrPct  and effOiChgPct >= oiDeadband)  ? "LONG_BUILDUP"   :
+     (futPriceChgPct <= -priceMoveThrPct and effOiChgPct >= oiDeadband)  ? "SHORT_BUILDUP"  :
+     (futPriceChgPct >= priceMoveThrPct  and effOiChgPct <= -oiDeadband) ? "SHORT_COVERING" : "LONG_UNWINDING"
+
+// 4. Real-Time Smart Money Trap & Synergy Engine (Chart Timeframe + Options/Futures Data)
+
+bool isManualOpt        = extOptMode == "Manual / Scanner Override (From OptionsScanner)"
+// Note: In Auto mode, Put/Call Blitz is a Futures Basis + Institutional Volume proxy (live 22-strike DeltaPCR requires Manual input or Webhook Bridge)
+bool isPutWritingBlitz  = isManualOpt ? (extDeltaPcr >= 1.30) : (basisOk and (intradayBasisDelta >= basisShiftThr or (adjustedBasisSpread >= 3.0 and barBasisDelta >= 1.0)) and freshPartic)
+bool isCallWritingBlitz = isManualOpt ? (extDeltaPcr <= 0.70) : (basisOk and not isExpiryWeek and (rawBasis < -5.0 or intradayBasisDelta <= -basisShiftThr) and freshPartic)
+
+// High-Conviction Synergies
+bool isBullSynergy      = futQuadrant == "LONG_BUILDUP"  and isPutWritingBlitz  and basisExpandingUp
+bool isBearSynergy      = futQuadrant == "SHORT_BUILDUP" and isCallWritingBlitz and basisExpandingDn
+bool  synergyBullTrigger = isBullSynergy and not isBullSynergy[1]
+bool  synergyBearTrigger = isBearSynergy and not isBearSynergy[1]
+plot(isBullSynergy ? 1 : 0, "Bull synergy (live calc)", display=display.data_window)
+plot(isBearSynergy ? 1 : 0, "Bear synergy (live calc)", display=display.data_window)
+plot(rawBasis, "Basis", display=display.data_window)
+
+// ═══════════════════════════════════════════════════════════════════
+//  v4.3.4-TEST · SIGNAL_NEGATED (test copy only, never the live script)
+//  A live synergy alert is evaluated on futures values TradingView has not finalised yet; the
+//  stored history later uses the final ones (17-Dec-2026: 6 of 38 live 15m alerts since 1-Dec are
+//  gone from history, the basis differing by 4–12 pts). On the first realtime tick of the next bar
+//  this block re-evaluates the previous bar's synergy with the final futures close, volume and OI,
+//  fetched fresh with request.security, and fires SIGNAL_NEGATED when the synergy no longer holds.
+//  The session baselines (session-open futures price, OI and basis) are reused as they are.
+//  Traps are not re-checked here (their state machine is not recomputed).
+// ═══════════════════════════════════════════════════════════════════
+negCheckOn = input.bool(true, "Fire SIGNAL_NEGATED when a live synergy fails on final data (test)", group=GFU)
+
+// Current and previous bar of each feed, with their bar times, so the previous chart bar can be
+// matched even when the futures/OI feed has not printed in the new bar yet.
+[nfT0, nfC0, nfV0, nfVS0, nfT1, nfC1, nfV1, nfVS1] = request.security(futTicker, timeframe.period,
+     [time, close, nz(volume, 0), nz(ta.sma(volume, 20), 0), time[1], close[1], nz(volume[1], 0), nz(ta.sma(volume, 20)[1], 0)],
+     lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+[noT0, noC0, noT1, noC1] = request.security(nearOiTicker, timeframe.period, [time, close, time[1], close[1]],
+     lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+[nxT0, nxC0, nxT1, nxC1] = request.security(nextOiTicker, timeframe.period, [time, close, time[1], close[1]],
+     lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+[nsT0, nsC0, nsT1, nsC1] = request.security(spotTicker, timeframe.period, [time, close, time[1], close[1]],
+     lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+
+// Picks the value whose feed bar time equals the previous chart bar's open time (na when neither does).
+f_pickPrev(int t0, float v0, int t1, float v1, int want) =>
+    t0 == want ? v0 : t1 == want ? v1 : na
+
+int   prevT      = time[1]
+float pFutC      = f_pickPrev(nfT0, nfC0, nfT1, nfC1, prevT)
+float pFutV      = f_pickPrev(nfT0, nfV0, nfT1, nfV1, prevT)
+float pFutVS     = f_pickPrev(nfT0, nfVS0, nfT1, nfVS1, prevT)
+float pNearOi    = f_pickPrev(noT0, noC0, noT1, noC1, prevT)
+float pNextOi    = f_pickPrev(nxT0, nxC0, nxT1, nxC1, prevT)
+float pSpotC     = nz(f_pickPrev(nsT0, nsC0, nsT1, nsC1, prevT), close[1])
+
+// Re-evaluates the synergy for the previous bar from final inputs. Returns [ok, bull, bear, basis].
+f_prevSynergy() =>
+    bool  ok      = not na(pFutC) and pFutC > 0 and not na(pNearOi) and pNearOi > 0 and useRealFutOi
+    float basis   = ok ? pFutC - pSpotC : na
+    bool  bull    = false
+    bool  bear    = false
+    if ok
+        bool  distinct  = math.abs(pFutC - pSpotC) > 0.05
+        bool  bOk       = distinct and not inAuctionFreeze[1]
+        float raw       = distinct ? basis : 0.0
+        float fair      = distinct ? (pSpotC * ((0.052 * math.max(0, dteEff[1])) / 365.0)) : 0.0
+        float adj       = distinct ? (raw - fair) : 0.0
+        float intraD    = (distinct and not na(openBasisBase[1])) ? (raw - openBasisBase[1]) : 0.0
+        float barD      = distinct ? (raw - nz(rawBasis[2], raw)) : 0.0
+        float refOpen   = nz(sessFutOpen[1], pFutC)
+        float pxPct     = refOpen > 0 ? ((pFutC - refOpen) / refOpen) * 100.0 : 0.0
+        float oiTot     = pNearOi + ((useRolloverOi and not na(pNextOi) and pNextOi > 0) ? pNextOi : 0.0)
+        float oiRef     = isDailyChart ? nz(totalRealOiC[2], oiTot) : nz(sessRealOiOpen[1], oiTot)
+        float oiPct     = oiRef > 0 ? ((oiTot - oiRef) / oiRef) * 100.0 : 0.0
+        bool  reg       = inRegSession[1]
+        bool  instVol   = pFutVS > 0 and pFutV >= volParticMult * pFutVS
+        bool  partic    = reg and (instVol or (bOk and math.abs(intraD) >= basisShiftThr))
+        bool  expUp     = bOk and (intraD >= basisShiftThr or (adj >= -2.0 and barD >= 1.5))
+        bool  expDn     = bOk and not isExpiryWeek[1] and (raw < -5.0 or intraD <= -basisShiftThr or barD <= -1.5)
+        bool  dead      = not reg or math.abs(pxPct) < priceMoveThrPct or math.abs(oiPct) < realOiThrPct
+        string quad     = dead ? "NEUTRAL_CHOP" :
+             (pxPct >= priceMoveThrPct and oiPct >= realOiThrPct) ? "LONG_BUILDUP" :
+             (pxPct <= -priceMoveThrPct and oiPct >= realOiThrPct) ? "SHORT_BUILDUP" : "OTHER"
+        bool  putB      = isManualOpt ? (extDeltaPcr >= 1.30) : (bOk and (intraD >= basisShiftThr or (adj >= 3.0 and barD >= 1.0)) and partic)
+        bool  callB     = isManualOpt ? (extDeltaPcr <= 0.70) : (bOk and not isExpiryWeek[1] and (raw < -5.0 or intraD <= -basisShiftThr) and partic)
+        bull := quad == "LONG_BUILDUP" and putB and expUp
+        bear := quad == "SHORT_BUILDUP" and callB and expDn
+    [ok, bull, bear, basis]
+
+[pOk, pBull, pBear, pBasis] = f_prevSynergy()
+
+f_negJson(string _negates, string _dir) =>
+    '{"secret":"' + webhookSecret + '","v":"4.3.4-test","sym":"' + syminfo.ticker + '","tf":"' + timeframe.period +
+     '","grade":"SIGNAL_NEGATED","negates":"' + _negates + '","dir":"' + _dir +
+     '","close":' + str.tostring(close, "0.00") +
+     ',"sigClose":' + str.tostring(close[1], "0.00") +
+     ',"basisLive":' + str.tostring(rawBasis[1], "0.00") +
+     ',"basisFinal":' + str.tostring(nz(pBasis, 0), "0.00") +
+     ',"t":"' + str.format_time(time_close[1], "yyyy-MM-dd'T'HH:mm", "Asia/Kolkata") + '"}'
+
+// First realtime tick of the bar after a live synergy trigger. Needs the final inputs (pOk); when they
+// are missing nothing is sent, so a missing feed can never close a trade.
+bool negBull = negCheckOn and barstate.isrealtime and barstate.isnew and synergyBullTrigger[1] and pOk and not pBull
+bool negBear = negCheckOn and barstate.isrealtime and barstate.isnew and synergyBearTrigger[1] and pOk and not pBear
+if whSendSynergy and negBull
+    alert(f_negJson("SYNERGY_BULL", "LONG"), alert.freq_once_per_bar)
+if whSendSynergy and negBear
+    alert(f_negJson("SYNERGY_BEAR", "SHORT"), alert.freq_once_per_bar)
+plotshape(negBull or negBear, "Synergy negated (test)", shape.xcross, location.abovebar, color.orange, size=size.small, display=display.pane)
+plot(pOk ? (pBull ? 1 : 0) : -1, "Prev bar bull on final data", display=display.data_window)
+plot(pOk ? (pBear ? 1 : 0) : -1, "Prev bar bear on final data", display=display.data_window)
+plot(nz(pBasis), "Prev bar basis final", display=display.data_window)
+plot(pOk ? ((pBull == isBullSynergy[1] and pBear == isBearSynergy[1]) ? 1 : 0) : -1, "Recheck agrees with history", display=display.data_window)
