@@ -51,6 +51,19 @@ import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 import { ingestOfficialEod, OFFICIAL_SEND_OPTS } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
+import { buildCarryRead } from "../src/carryBridge.js";
+
+// `carryRead` (2026-12-23): the latest BTST/STBT reading for the VM's carry-or-close choice
+// (nifty-algo live/carry_choice.py, which keeps the last one from its every-minute poll). Only
+// when a reading exists; a failure here never changes the poll answer.
+function withCarryRead(eodDecision, snapshotAt) {
+  try {
+    const r = buildCarryRead(eodDecision, { snapshotAt });
+    return r ? { carryRead: r } : {};
+  } catch (e) {
+    return {};
+  }
+}
 
 /** Official end-of-day records are kept ~400 days (small: one key per session). */
 const OFFICIAL_TTL_SEC = 400 * 86400;
@@ -408,6 +421,7 @@ export function createPollHandler(overrides = {}) {
         source: authSource,
         dataQuality: existing?.dataQuality ?? null,
         watchdog: watchdog.status,
+        ...withCarryRead(existing?.smartMoney?.eodDecision, existingAt),
         ...(coveredByPush ? { coveredByPush: true } : {}),
       });
     }
@@ -500,6 +514,7 @@ export function createPollHandler(overrides = {}) {
       source: authSource,
       watchdog: watchdog.status,
       dataQuality: result.payload?.dataQuality ?? null,
+      ...withCarryRead(result.payload?.smartMoney?.eodDecision, snapshotAt),
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
       ...(pushMeta ? { pushed: pushMeta } : {}),

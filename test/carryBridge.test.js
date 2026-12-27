@@ -569,3 +569,78 @@ test("status page: carryEnabled in the public view; carry settings + open carry 
   const off = await statusCall({ env: { ...env, CARRY_BRIDGE_ENABLED: "false" } });
   assert.equal(off.body.carryEnabled, false);
 });
+
+// ── Owner's carry-or-close choice (nifty-algo live/carry_choice.py, 2026-12-23) ──
+
+test("buildCarryRead: category, agreement, stop, IST time; null without a decision", () => {
+  const r = carry.buildCarryRead(btst({ unverifiedGroups: [], groups: { B: { pending: true } } }), { snapshotAt: at(920, 5) });
+  assert.deepEqual(r, {
+    category: "BTST", verdict: "CARRY NIFTY CE (BTST)", score: 5, agreement: 80, stopLoss: 23900,
+    unverifiedGroups: [], closingFlowPending: true, at: new Date(at(920, 5)).toISOString(), time: "15:20",
+  });
+  const n = carry.buildCarryRead({ bias: "NEUTRAL", verdict: "EXIT TO CASH / DO NOT CARRY", score: -1, stopLoss: null, unverifiedGroups: ["B"] }, { snapshotAt: at(925) });
+  assert.equal(n.category, "NO_CARRY");
+  assert.equal(n.agreement, null);
+  assert.deepEqual(n.unverifiedGroups, ["B"]);
+  assert.equal(carry.buildCarryRead(null, { snapshotAt: at(920) }), null);
+  assert.equal(carry.buildCarryRead(btst(), {}).at, null);
+});
+
+const ownerFilled = (o = {}) => ({
+  grade: "CARRY_FILLED", tradeId: "oc-1797933240000-a1b2c3", source: "algo", lots: 2, optionFill: 142.5,
+  contract: "NIFTY 29DEC 25450 CE", mode: "live", converted: true, origin: "owner_choice",
+  accounts: [{ account: "zerodha", status: "FILLED", converted: true }, { account: "upstox", status: "FILLED", converted: true }],
+  ownerChoice: { verdict: "BTST", dir: "LONG", spot: 25480, sl: 25420, score: -1, agreement: 0, flowId: "trade-77",
+    readCategory: "NO_CARRY", readTime: "15:33", readStatus: "NO_CARRY", stopSource: "position stop", tapped: true },
+  ...o,
+});
+
+test("owner carry: CARRY_FILLED with origin owner_choice is adopted, then its CARRY_EXIT closes it", async () => {
+  const h = harness();
+  h.setNow(at(934));
+  const out = await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+  assert.equal(out.status, 200);
+  assert.equal(out.body.adopted, true);
+  const act = h.store.data[carry.CARRY_ACTIVE_KEY];
+  assert.equal(act.id, "oc-1797933240000-a1b2c3");
+  assert.deepEqual([act.verdict, act.dir, act.spot, act.sl, act.origin, act.execution.status], ["BTST", "LONG", 25480, 25420, "owner_choice", "FILLED"]);
+  assert.equal(act.date, DATE);
+  assert.equal(h.store.ttl[carry.CARRY_ACTIVE_KEY], null);
+  assert.match(h.sent.at(-1), /CARRY HELD BY YOUR CHOICE/);
+  assert.match(h.sent.at(-1), /you tapped Carry/);
+  // a duplicate CARRY_FILLED is a duplicate, not a second adoption
+  assert.equal((await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps })).body.duplicate, true);
+  // the scanner's own dispatch sees the carry as open
+  await h.poll(933, { decision: btst() });
+  await h.poll(934, { decision: btst() });
+  assert.match((await h.poll(935, { decision: btst() })).reason, /previous carry oc-1797933240000-a1b2c3 is still open/);
+  assert.equal(h.calls.length, 0);                              // nothing sent to the Algo
+  const ex = await carry.handleCarrySync({
+    payload: { grade: "CARRY_EXIT", tradeId: "oc-1797933240000-a1b2c3", source: "algo", reason: "MORNING_EXIT", spot: 25510, optionFill: 160, lots: 2, mode: "live", pnlInr: 2275, pnlKnown: true, accounts: [] },
+    store: h.store, deps: h.deps,
+  });
+  assert.equal(ex.status, 200);
+  assert.equal(h.store.data[carry.CARRY_ACTIVE_KEY], undefined);
+  assert.equal(h.store.lists[carry.CARRY_HISTORY_KEY][0].id, "oc-1797933240000-a1b2c3");
+});
+
+test("owner carry: refused (409, loud) while another carry is open; invalid dir is 422", async () => {
+  const h = harness();
+  h.store.data[carry.CARRY_ACTIVE_KEY] = { id: "ct-x", verdict: "STBT", dir: "SHORT", execution: { status: "FILLED" } };
+  const out = await carry.handleCarrySync({ payload: ownerFilled(), store: h.store, deps: h.deps });
+  assert.equal(out.status, 409);
+  assert.equal(out.body.error, "CARRY_ALREADY_OPEN");
+  assert.equal(h.store.data[carry.CARRY_ACTIVE_KEY].id, "ct-x");
+  assert.match(h.sent.at(-1), /CONTRADICTORY CARRY REPORTS/);
+  const h2 = harness();
+  const bad = await carry.handleCarrySync({ payload: ownerFilled({ ownerChoice: { dir: "UP" } }), store: h2.store, deps: h2.deps });
+  assert.equal(bad.status, 422);
+  assert.equal(h2.store.data[carry.CARRY_ACTIVE_KEY], undefined);
+});
+
+test("a CARRY_FILLED without origin for an unknown id is still a TRADE_ID_MISMATCH", async () => {
+  const h = harness();
+  const out = await carry.handleCarrySync({ payload: ownerFilled({ origin: undefined }), store: h.store, deps: h.deps });
+  assert.equal(out.status, 409);
+  assert.equal(out.body.error, "TRADE_ID_MISMATCH");
+});

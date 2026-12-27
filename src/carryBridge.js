@@ -105,6 +105,35 @@ export function parseNseTimestamp(s) {
   return Date.UTC(Number(m[3]), mon, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6] || 0)) - 5.5 * 3600 * 1000;
 }
 
+/**
+ * The BTST/STBT read the VM's carry-or-close choice uses (nifty-algo live/carry_choice.py,
+ * 2026-12-23): returned as `carryRead` by /api/poll. The official verdict is saved only at 15:38,
+ * after the close, so the Algo decides on this latest reading. Never an instruction.
+ */
+export function buildCarryRead(eodDecision, { snapshotAt } = {}) {
+  if (!eodDecision || typeof eodDecision !== "object") return null;
+  const category = carryCategory(eodDecision);
+  const num = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null);
+  const ms = Number(snapshotAt);
+  const ok = Number.isFinite(ms) && ms > 0;
+  let time = null;
+  if (ok) {
+    const ist = new Date(ms + 5.5 * 3600 * 1000);
+    time = `${String(ist.getUTCHours()).padStart(2, "0")}:${String(ist.getUTCMinutes()).padStart(2, "0")}`;
+  }
+  return {
+    category,
+    verdict: typeof eodDecision.verdict === "string" ? eodDecision.verdict.slice(0, 80) : null,
+    score: num(eodDecision.score),
+    agreement: agreementValue(eodDecision),
+    stopLoss: num(eodDecision.stopLoss),
+    unverifiedGroups: Array.isArray(eodDecision.unverifiedGroups) ? eodDecision.unverifiedGroups.map(String) : [],
+    closingFlowPending: Boolean(eodDecision.groups?.B?.pending),
+    at: ok ? new Date(ms).toISOString() : null,
+    time,
+  };
+}
+
 export const newCarryId = (nowMs = Date.now()) => `ct-${nowMs}-${randomBytes(4).toString("hex")}`;
 
 function mdSafe(v) {
@@ -370,6 +399,50 @@ export async function handleCarrySync({ payload, store, deps }) {
     converted: typeof payload.converted === "boolean" ? payload.converted : null,
   };
   const loud = (lines) => say(deps, [`🚨🚨 *CONTRADICTORY CARRY REPORTS — CHECK YOUR BROKER NOW* 🚨🚨`, ...lines].join("\n"));
+
+  // Owner's carry-or-close choice (Algo-originated, 2026-12-23): the Algo converted the open
+  // intraday trade into a carry because the owner chose Carry on Telegram. No CARRY_ENTRY was sent
+  // from here, so the carry is adopted on its CARRY_FILLED and then tracked like any other.
+  if (grade === "CARRY_FILLED" && payload.origin === "owner_choice" && !failed && !exited
+      && (!active || String(active.id || "") !== tradeId)) {
+    if (isCarryOpen(active)) {
+      await loud([`• Owner carry \`${mdSafe(tradeId)}\` reported *FILLED* while carry \`${active.id}\` is still open.`,
+        `• The scanner keeps tracking \`${active.id}\` only. Check both at the broker.`]);
+      return reject(409, "CARRY_ALREADY_OPEN", `carry ${active.id} is open`);
+    }
+    const oc = payload.ownerChoice && typeof payload.ownerChoice === "object" ? payload.ownerChoice : {};
+    const dir = oc.dir === "SHORT" ? "SHORT" : oc.dir === "LONG" ? "LONG" : null;
+    const verdict = dir === "SHORT" ? "STBT" : dir === "LONG" ? "BTST" : null;
+    if (!dir) return reject(422, "OWNER_CARRY_INVALID", "ownerChoice.dir must be LONG or SHORT");
+    const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+    const istDate = new Date(deps.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const filledAtMs = Number(payload.t) > 0 ? Number(payload.t) : deps.now();
+    const rec = {
+      id: tradeId, date: istDate, verdict, dir, spot: n(oc.spot), sl: n(oc.sl), score: n(oc.score),
+      agreement: n(oc.agreement), lots: sync.lots ?? 1, origin: "owner_choice",
+      ownerChoice: {
+        flowId: oc.flowId ?? null, readCategory: oc.readCategory ?? null, readTime: oc.readTime ?? null,
+        readStatus: oc.readStatus ?? null, stopSource: oc.stopSource ?? null, tapped: oc.tapped === true,
+      },
+      sentAt: nowIso, sentTime: null, polls: [],
+      execution: {
+        status: "FILLED", previousStatus: null, lots: sync.lots, optionFill: sync.optionFill, contract: sync.contract,
+        mode: sync.mode, accounts: sync.accounts, converted: sync.converted, filledAt: new Date(filledAtMs).toISOString(),
+      },
+    };
+    try {
+      await store.set(CARRY_ACTIVE_KEY, rec, null);
+    } catch (e) {
+      return reject(503, "REDIS_UNAVAILABLE", "could not record the owner carry");
+    }
+    await say(deps, [
+      `🌙✅ *CARRY HELD BY YOUR CHOICE* · \`${verdict}\` (${dir}) · Trade ID \`${mdSafe(tradeId)}\``,
+      `• *Contract:* \`${mdSafe(sync.contract || "?")}\` | *Entry fill:* \`${mdSafe(sync.optionFill ?? "?")}\` | *Lots:* \`${mdSafe(sync.lots ?? "?")}\` | *Mode:* \`${mdSafe(sync.mode || "?")}\``,
+      `• *Stop:* \`${mdSafe(rec.sl ?? "?")}\` (${mdSafe(rec.ownerChoice.stopSource || "?")}) | *BTST/STBT read ${mdSafe(rec.ownerChoice.readTime || "?")}:* ${mdSafe(rec.ownerChoice.readCategory || "n/a")}`,
+      `• *Was intraday trade:* \`${mdSafe(rec.ownerChoice.flowId || "?")}\` · ${rec.ownerChoice.tapped ? "you tapped Carry" : "default (read agreed)"}`,
+    ].join("\n"));
+    return { status: 200, body: { ok: true, event: grade, tradeId, adopted: true, execution: rec.execution } };
+  }
 
   if (!active || String(active.id || "") !== tradeId) {
     if (failed) {
