@@ -298,6 +298,22 @@ test("poll: a pushed bundle is converted and refreshed as vm-push, never skipped
   assert.equal(state.heartbeats.length, 1);
 }));
 
+test("poll: a push that asks for the live-stream payload gets the slim snapshot back", pollCase({
+  refresh: async (opts) => ({ ok: true, snapshotAt: opts.now, ticks: 2, payload: { spotPrice: 25715.85, intradayTimeline: [{ minutes: 600 }, { minutes: 601 }] } }),
+}, async (handler) => {
+  const res = await callPoll(handler, { headers: { ...PUSH_HEADERS, "x-stream-payload": "1" }, body: { upstox: FIX.upstox } });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.status, "LIVE_POLL_SUCCESS");
+  assert.deepEqual(res.body.stream.snapshot, { spotPrice: 25715.85 });
+  assert.deepEqual(res.body.stream.ticks.map((t) => t.minutes), [600, 601]);
+}));
+
+test("poll: without the stream header a push answers exactly as before (no stream field)", pollCase({}, async (handler) => {
+  const res = await callPoll(handler, { headers: PUSH_HEADERS, body: { upstox: FIX.upstox } });
+  assert.equal(res.body.status, "LIVE_POLL_SUCCESS");
+  assert.equal("stream" in res.body, false);
+}));
+
 test("poll: a bad push is rejected with 422 and a reason, without a refresh", pollCase({}, async (handler, state) => {
   const raw = clone(FIX.upstox);
   raw.futures = [];
