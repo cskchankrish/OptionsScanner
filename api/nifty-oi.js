@@ -54,6 +54,8 @@ import { computeDayType } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { saveSwingDay } from "../src/swingLevels.js";
 import { holdEodAfterWindow } from "../src/eodHold.js";
+import { dailyAlertMinute, dispatchDailyAlerts, dailyAlertSwitches } from "../src/dailyAlerts.js";
+import { stepOpeningRange } from "../src/dayBias.js";
 import {
   timelineStoreMode, isoOfDateKey, tlHashKey, tlBackfillHashKey, TL_TTL_SEC, readHashTicks, readHashMissing,
   writeHashTicks, readDayTimeline, ticksToWrite, stripTimelineForStore,
@@ -3513,6 +3515,14 @@ export async function buildPositioning({ nseBundle, rows, spot, expiry, date, mi
         if (step.doc && fixed.status === "OK") step.doc.dayFixed = fixed;
         if (step.doc || doc?.dayFixed || fixed.status !== "OK") out.dayFixed = fixed; // never show one that was not saved
       } catch (e) { /* display only */ }
+      // The opening range as NSE's official high and low stood at 09:30, for the prevailing-trend
+      // panel (src/dayBias.js). Same document, no extra Redis calls. Display only.
+      try {
+        const q = nseBundle?.allIndices?.data?.[0] || {};
+        const or = stepOpeningRange({ saved: doc?.openRange, date, minutes, spot, high: q.high, low: q.low, open: q.open });
+        if (step.doc && or.status === "OK") step.doc.openRange = or;
+        if (or.status === "OK" && (step.doc || doc?.openRange)) out.openRange = or; // never show one that was not saved
+      } catch (e) { /* display only */ }
       if (step.doc) await command(["SET", key, JSON.stringify(step.doc), "EX", 259200]);
       // Keep the day's last good readings, so the panel still shows them after 14:45 (day type stops
       // there) and after the close (the expiring chain can stop giving usable figures). To keep Upstash
@@ -4283,6 +4293,39 @@ async function refreshLiveSnapshotCore({
           budgetMs: fetchDeadline === null ? 2000 : Math.min(2000, fetchDeadline - Date.now()),
         })
       : {};
+
+    // Daily information alerts (src/dailyAlerts.js) — TELEGRAM ONLY, after every decision above: the
+    // Trend/Range final reading (14:45-15:00) and the owner's "price up, PCR down" check (15:35-15:45).
+    // Each sends once a day (SET NX claim). No I/O outside those minutes; skipped (and retried next
+    // minute) when the request deadline is near; errors swallowed.
+    const daMins = getISTMinutes();
+    if (REDIS_URL && REDIS_TOKEN && !isEodTest && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && sessionInfo.isWeekday
+      && dailyAlertMinute(daMins) && (fetchDeadline === null || fetchDeadline - Date.now() > 4000)) {
+      try {
+        const { sendTelegramText } = await import("./tv-webhook.js");
+        const daRes = await dispatchDailyAlerts({
+          date: getISTIsoDateStr(),
+          minutes: daMins,
+          timeStr: clockStr(daMins),
+          dayType: posView.dayType,
+          spot: Number(v3Data.records?.underlyingValue) > 0 ? spot : null, // never the display fallback
+          pcr: fullExpiryCallOI > 0 && fullExpiryPutOI > 0 ? pcr : null,
+          expiry: expiryDate,
+          eodHistory,
+          enabled: dailyAlertSwitches(process.env),
+          deps: {
+            setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
+            del: async (k) => Number(await redisRestCommand(["DEL", k])) || 0,
+            send: (t) => sendTelegramText(t),
+          },
+        });
+        if (daRes.dayType?.status === "SENT" || daRes.pcr?.status === "SENT" || daRes.error) {
+          console.log("Daily alerts:", JSON.stringify({ dayType: daRes.dayType?.status, pcr: daRes.pcr?.status, error: daRes.error || null }));
+        }
+      } catch (e) {
+        console.error("Daily alert error:", e?.message);
+      }
+    }
 
     // Hold shadow (src/holdShadow.js) — MEASUREMENT ONLY: this minute's PCR and long %, for the
     // after-close replay. Capped at 500 ms so a slow store never delays the snapshot.

@@ -372,7 +372,10 @@ export function PositioningPanel({ positioning, dayType, dayFixed, spot, t, isDa
         {v ? <Money v={v} label={since} {...p} /> : <Card title="Puts against calls" {...p}><Sub {...p}>{positioning?.message || "Starts with the next live update."}</Sub></Card>}
       </div>
       {v && (
-        <div style={{ marginTop: 8 }}>
+        // Folded by default (27-Dec-2026, owner: less on screen): the strike table and chart restate price
+        // (Hedgewall evaluation 12-Dec); they are kept one tap away.
+        <details data-testid="positioning-detail" style={{ marginTop: 8 }}>
+          <summary style={{ cursor: "pointer", fontSize: isMobile ? 11.5 : 12, fontWeight: 700, color: t.textSub, padding: "2px 0", marginBottom: 6 }}>Strike detail, chart and how to read</summary>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
             <div style={{ display: "flex", gap: 6 }}>
               {[["open", "Since open"], ["30", "30 min"], ["15", "15 min"]].map(([k, l]) => {
@@ -385,7 +388,7 @@ export function PositioningPanel({ positioning, dayType, dayFixed, spot, t, isDa
             </div>
           </div>
           {tab === "strikes" ? <Strikes v={v} spot={positioning.spot} {...p} /> : tab === "chart" ? <History hist={positioning.hist} {...p} /> : <Help t={t} />}
-        </div>
+        </details>
       )}
     </div>
   );

@@ -1,0 +1,205 @@
+//@version=6
+// Nifty day range at 10:00 - the same 50% and 80% bands as the dashboard's "Day range fixed at 10:00"
+// card (src/dayTypeModel.js and src/dayRangeFixed.js).
+//
+// What it is: at 10:00 IST a band is set from the 10:00 price, the day's high and low so far and
+// India VIX, and then kept unchanged to 15:30. It is a likely RANGE for the rest of the day. It is
+// not a signal and it says nothing about direction.
+// Research (1,219 NIFTY days, 2022-2026, walk-forward): the 80% band held the whole rest of the day
+// on 79-84% of days, the 50% band on 47-58%. The table also counts the whole days on this chart.
+//
+// Model: sigma = price x VIX% / sqrt(252) (one VIX day); x = (day high - day low so far) / sigma,
+// kept between 0.15 and 4; half-width = sigma x exp(b0 + b1 x ln(x) + q). 10:00 is halfway between
+// the tested times 09:45 and 10:15, so the two answers are averaged, as on the dashboard.
+// Use it on a 1 to 15 minute chart of NSE:NIFTY. Small differences from the dashboard come from the
+// data: the dashboard reads NSE once a minute, this reads the chart's bars.
+indicator("Nifty day range at 10:00", shorttitle = "Range 10:00", overlay = true, max_lines_count = 20, max_labels_count = 20)
+
+string vixSym = input.symbol("NSE:INDIAVIX", "India VIX symbol")
+bool show80 = input.bool(true, "Show the 80% band")
+bool show50 = input.bool(true, "Show the 50% band")
+bool showPx = input.bool(true, "Show the 10:00 price")
+bool extendLast = input.bool(true, "Extend the latest day's lines to the right")
+bool showTbl = input.bool(true, "Show the table")
+color c80 = input.color(#7E57C2, "80% band colour")
+color c50 = input.color(#26A69A, "50% band colour")
+color cPx = input.color(#9E9E9E, "10:00 price colour")
+
+string TZ = "Asia/Kolkata"
+// Half-width coefficients at the two tested times around 10:00 (src/dayTypeModel.js).
+float A_B0 = -0.2036 // 09:45
+float A_B1 = 0.3242
+float A_Q50 = -0.0062
+float A_Q80 = 0.4189
+float B_B0 = -0.3171 // 10:15
+float B_B1 = 0.3798
+float B_Q50 = -0.014
+float B_Q80 = 0.4224
+
+halfWidth(float sigma, float x, float qA, float qB) =>
+    0.5 * sigma * math.exp(A_B0 + A_B1 * math.log(x) + qA) + 0.5 * sigma * math.exp(B_B0 + B_B1 * math.log(x) + qB)
+
+fmt(float v) =>
+    str.tostring(v, "#,###")
+
+pct(int n, int d) =>
+    str.tostring(math.round(100.0 * n / d)) + "%"
+
+// India VIX at the same bar (the close of the 09:55 bar on a 5 minute chart is the 10:00 reading).
+float vixNow = request.security(vixSym, timeframe.period, close, lookahead = barmerge.lookahead_off)
+var float lastVix = na
+if not na(vixNow)
+    lastVix := vixNow
+
+int yy = year(time, TZ)
+int mo = month(time, TZ)
+int dd = dayofmonth(time, TZ)
+int setT = timestamp(TZ, yy, mo, dd, 10, 0)
+int lateT = timestamp(TZ, yy, mo, dd, 10, 15) // like the dashboard: set late up to 10:15, then not that day
+int cashT = timestamp(TZ, yy, mo, dd, 15, 30)
+bool usable = timeframe.isintraday and timeframe.in_seconds() <= 3600
+bool newDay = timeframe.change("D")
+
+var bool fullDay = false
+var float dOpen = na
+var float dHi = na
+var float dLo = na
+var bool isSet = false
+var int setX = na
+var float px = na
+var float vx = na
+var float u50 = na
+var float l50 = na
+var float u80 = na
+var float l80 = na
+var float rHi = na
+var float rLo = na
+var float dClose = na
+var string broke = ""
+var int nDays = 0
+var int held80 = 0
+var int held50 = 0
+var int closed80 = 0
+var int closed50 = 0
+
+if newDay
+    // Score the day that just ended: whole days whose band was set at 10:00.
+    if isSet and not na(rHi)
+        nDays += 1
+        held80 += (rHi <= u80 and rLo >= l80) ? 1 : 0
+        held50 += (rHi <= u50 and rLo >= l50) ? 1 : 0
+        closed80 += (dClose <= u80 and dClose >= l80) ? 1 : 0
+        closed50 += (dClose <= u50 and dClose >= l50) ? 1 : 0
+    fullDay := hour(time, TZ) == 9 and minute(time, TZ) == 15
+    dOpen := open
+    dHi := high
+    dLo := low
+    isSet := false
+    setX := na
+    px := na
+    vx := na
+    u50 := na
+    l50 := na
+    u80 := na
+    l80 := na
+    rHi := na
+    rLo := na
+    dClose := na
+    broke := ""
+else if not isSet
+    dHi := math.max(dHi, high)
+    dLo := math.min(dLo, low)
+
+// The rest of the day, from the bar after the band was set to 15:30.
+if isSet and time < cashT
+    rHi := na(rHi) ? high : math.max(rHi, high)
+    rLo := na(rLo) ? low : math.min(rLo, low)
+    dClose := close
+    if broke == ""
+        if high > u80
+            broke := "above at " + str.format_time(time, "HH:mm", TZ)
+        else if low < l80
+            broke := "below at " + str.format_time(time, "HH:mm", TZ)
+
+// Set once, on the bar that closes at 10:00 (or by 10:15 on slower charts).
+if usable and fullDay and not isSet and time_close >= setT and time_close <= lateT and not na(lastVix) and lastVix >= 5 and lastVix <= 100
+    float hi = math.max(dHi, close, dOpen)
+    float lo = math.min(dLo, close, dOpen)
+    if hi > lo
+        float sigma = close * lastVix / 100 / math.sqrt(252)
+        float x = math.min(4.0, math.max(0.15, (hi - lo) / sigma))
+        float k50 = halfWidth(sigma, x, A_Q50, B_Q50)
+        float k80 = halfWidth(sigma, x, A_Q80, B_Q80)
+        px := close
+        vx := lastVix
+        u50 := math.round(close + k50)
+        l50 := math.round(close - k50)
+        u80 := math.round(close + k80)
+        l80 := math.round(close - k80)
+        isSet := true
+        setX := time_close
+
+bool on = isSet and time >= setX and time < cashT
+p80u = plot(show80 and on ? u80 : na, "80% high", color = c80, linewidth = 2, style = plot.style_linebr)
+p80l = plot(show80 and on ? l80 : na, "80% low", color = c80, linewidth = 2, style = plot.style_linebr)
+p50u = plot(show50 and on ? u50 : na, "50% high", color = c50, linewidth = 1, style = plot.style_linebr)
+p50l = plot(show50 and on ? l50 : na, "50% low", color = c50, linewidth = 1, style = plot.style_linebr)
+plot(showPx and on ? px : na, "10:00 price", color = cPx, linewidth = 1, style = plot.style_linebr)
+fill(p80u, p80l, color = color.new(c80, 94))
+fill(p50u, p50l, color = color.new(c50, 90))
+
+// Numbers for the Data Window.
+plot(on ? vx : na, "VIX used at 10:00", display = display.data_window)
+plot(on ? rHi : na, "High since 10:00", display = display.data_window)
+plot(on ? rLo : na, "Low since 10:00", display = display.data_window)
+plot(nDays, "Whole days counted", display = display.data_window)
+plot(held80, "Days inside the 80% band all day", display = display.data_window)
+plot(held50, "Days inside the 50% band all day", display = display.data_window)
+plot(closed80, "Closes inside the 80% band", display = display.data_window)
+plot(closed50, "Closes inside the 50% band", display = display.data_window)
+
+// The latest day's levels, carried to the right edge, with their values.
+var line[] liveLines = array.new<line>()
+var label[] liveTags = array.new<label>()
+color clear = color.new(color.white, 100)
+if barstate.islast
+    for ln in liveLines
+        line.delete(ln)
+    array.clear(liveLines)
+    for lb in liveTags
+        label.delete(lb)
+    array.clear(liveTags)
+    if isSet and extendLast
+        if show80
+            array.push(liveLines, line.new(time, u80, time + 60000, u80, xloc = xloc.bar_time, extend = extend.right, color = c80, style = line.style_dotted, width = 1))
+            array.push(liveLines, line.new(time, l80, time + 60000, l80, xloc = xloc.bar_time, extend = extend.right, color = c80, style = line.style_dotted, width = 1))
+            array.push(liveTags, label.new(time, u80, "80% high " + fmt(u80), xloc = xloc.bar_time, color = clear, style = label.style_label_left, textcolor = c80, size = size.small))
+            array.push(liveTags, label.new(time, l80, "80% low " + fmt(l80), xloc = xloc.bar_time, color = clear, style = label.style_label_left, textcolor = c80, size = size.small))
+        if show50
+            array.push(liveLines, line.new(time, u50, time + 60000, u50, xloc = xloc.bar_time, extend = extend.right, color = c50, style = line.style_dotted, width = 1))
+            array.push(liveLines, line.new(time, l50, time + 60000, l50, xloc = xloc.bar_time, extend = extend.right, color = c50, style = line.style_dotted, width = 1))
+            array.push(liveTags, label.new(time, u50, "50% high " + fmt(u50), xloc = xloc.bar_time, color = clear, style = label.style_label_left, textcolor = c50, size = size.small))
+            array.push(liveTags, label.new(time, l50, "50% low " + fmt(l50), xloc = xloc.bar_time, color = clear, style = label.style_label_left, textcolor = c50, size = size.small))
+
+var table tb = table.new(position.top_right, 2, 7, border_width = 1)
+if barstate.islast and showTbl
+    color tx = chart.fg_color
+    color bg = color.new(chart.bg_color, 10)
+    string head = isSet ? "Set " + str.format_time(setX, "dd-MMM HH:mm", TZ) : usable ? "Waiting for 10:00" : "Use a 1-60 minute chart"
+    string since = not isSet or na(rHi) ? "-" : broke != "" ? "Broke the 80% band " + broke : (rHi > u50 or rLo < l50) ? "Inside 80%, outside 50%" : "Inside both bands"
+    string sinceHL = isSet and not na(rHi) ? " (high " + fmt(rHi) + ", low " + fmt(rLo) + ")" : ""
+    string past = nDays == 0 ? "No whole day on this chart yet" : "80% held all day " + str.tostring(held80) + "/" + str.tostring(nDays) + " (" + pct(held80, nDays) + ") · 50%: " + str.tostring(held50) + "/" + str.tostring(nDays) + " (" + pct(held50, nDays) + ")"
+    table.cell(tb, 0, 0, "Day range at 10:00", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, head, text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 1, "Price · VIX at 10:00", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, isSet ? fmt(px) + " · " + str.tostring(vx, "#.##") : "-", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 2, "80% band", text_color = tx, bgcolor = color.new(c80, 70), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, isSet ? fmt(l80) + " - " + fmt(u80) : "-", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 3, "50% band", text_color = tx, bgcolor = color.new(c50, 70), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, isSet ? fmt(l50) + " - " + fmt(u50) : "-", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 4, "Since 10:00", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 4, since + sinceHL, text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 5, "Whole days on this chart", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 5, past, text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 6, "Research 2022-26", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 6, "80% held 79-84% · 50% held 47-58% · a range, not a direction", text_color = tx, bgcolor = bg, text_size = size.small, text_halign = text.align_left)

@@ -25,6 +25,8 @@ import { PlanDocHalves, isStructuredPlan } from "./PlanDocHalves.jsx";
 import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
+import { DayBiasPanel } from "./DayBiasPanel.jsx";
+import { computeDayBias, turnRelation } from "./dayBias.js";
 import { OfficialClosePanel } from "./OfficialClosePanel.jsx";
 import { PositioningPanel } from "./PositioningPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
@@ -1506,10 +1508,35 @@ function mergeTimelineArrays(localArr = [], serverArr = []) {
   return bridged;
 }
 
+const SHOW_UNPROVEN_KEY = "options_scanner_show_unproven_v1";
+
+/** One line where the hidden panels were, with the switch to show them (display only). */
+function HiddenPanelsNote({ show, onToggle, t, isMobile }) {
+  return (
+    <div data-testid="hidden-panels-note" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "0 0 16px", padding: "7px 12px", borderRadius: 8, border: `1px dashed ${t.border}`, fontSize: isMobile ? 11 : 12, color: t.textSub }}>
+      <span>
+        {show ? "Showing" : "Hidden"}: <strong style={{ color: t.text }}>Institutional radar</strong> and <strong style={{ color: t.text }}>Weekly outlook</strong> — no proven edge in the Nov–Dec 2026 signal audits (radar calls 33% right; weekly down calls 0 of 4).
+      </span>
+      <button type="button" onClick={onToggle} aria-pressed={show} style={{ font: "inherit", fontSize: isMobile ? 11.5 : 12, fontWeight: 700, padding: isMobile ? "7px 10px" : "4px 10px", borderRadius: 6, cursor: "pointer", border: `1px solid ${t.border}`, background: "transparent", color: t.text }}>
+        {show ? "Hide them" : "Show them"}
+      </button>
+    </div>
+  );
+}
+
 export function NiftyFlowView({ t, isDark }) {
   const { isMobile, isTablet, isDesktop } = useResponsive();
+  // Panels with no proven edge in the Nov-Dec 2026 audits (Institutional radar, Weekly outlook) are hidden
+  // unless the reader opens them (owner request 27-Dec-2026: "if something is not working, remove it").
+  const [showUnproven, setShowUnproven] = useState(() => {
+    try { return localStorage.getItem(SHOW_UNPROVEN_KEY) === "1"; } catch (e) { return false; }
+  });
+  const toggleUnproven = () => setShowUnproven((v) => {
+    try { localStorage.setItem(SHOW_UNPROVEN_KEY, v ? "0" : "1"); } catch (e) {}
+    return !v;
+  });
   // Start the Weekly Outlook request with the page, in parallel with /api/nifty-oi (it needs none of it).
-  useEffect(() => { try { primeWeeklyOutlook(); } catch (e) {} }, []);
+  useEffect(() => { if (showUnproven) { try { primeWeeklyOutlook(); } catch (e) {} } }, [showUnproven]);
   const [mobileView, setMobileView] = useState("chart"); // "chart", "argon", "both"
   const [oiData, setOiData] = useState(() => globalOiCache);
   const [argonData, setArgonData] = useState(() => globalArgonCache);
@@ -1894,9 +1921,11 @@ export function NiftyFlowView({ t, isDark }) {
         <div style={{ fontSize: 28, marginBottom: 12 }}>⚡</div>
         <div style={{ fontSize: 14, fontWeight: 700 }}>Connecting to Nifty Option Chain & Weekly Prediction…</div>
         {/* The Weekly Outlook does not depend on the live chain: show it while the chain loads. */}
-        <div style={{ maxWidth: 900, margin: "20px auto 0", textAlign: "left" }}>
-          <WeeklyOutlookCard t={t} isDark={isDark} isMobile={isMobile} />
-        </div>
+        {showUnproven && (
+          <div style={{ maxWidth: 900, margin: "20px auto 0", textAlign: "left" }}>
+            <WeeklyOutlookCard t={t} isDark={isDark} isMobile={isMobile} />
+          </div>
+        )}
       </div>
     );
   }
@@ -2105,6 +2134,20 @@ export function NiftyFlowView({ t, isDark }) {
         const fusion = oiData?.fusion || oiData?.eodDecision?.fusion;
         const quadrant = fusion?.quadrantInfo || (fut ? classifyFuturesQuadrant(fut) : null);
         const isBasisPos = (fut?.rawBasis || 0) >= 0;
+        // Prevailing trend (src/dayBias.js): live views pass the clock so the last 5-minute bar closes on time.
+        const istNow = new Date(Date.now() + 330 * 60000);
+        const dayBias = computeDayBias({
+          timeline: oiData?.intradayTimeline,
+          nowMins: oiData?.isLive ? istNow.getUTCHours() * 60 + istNow.getUTCMinutes() : null,
+          quadrant: fut?.quadrantDay?.quadrant || quadrant?.quadrant || null,
+          lean: oiData?.positioning?.status === "OK" ? oiData.positioning.open?.lean || null : null,
+          official: oiData?.openRange || null, // NSE high/low at 09:30, saved by the server
+        });
+        const tt = oiData?.turnTracker;
+        const rel = turnRelation(dayBias, tt);
+        const turnLine = tt?.status === "OK" && tt.stage && tt.stage !== "NO_TURN"
+          ? `${tt.stageLabel}${tt.direction ? ` ${tt.direction.toLowerCase()}` : ""}${rel ? ` (${rel})` : ""}`
+          : tt?.status === "OK" ? "no turn" : "";
         const basisColor = (fut?.rawBasis || 0) < 0 ? "#ef4444" : (fut?.adjustedBasisSpread || 0) >= -5 ? "#16a34a" : "#d97706";
 
         return (
@@ -2133,9 +2176,18 @@ export function NiftyFlowView({ t, isDark }) {
               </div>
             </div>
 
-            {/* TURN TRACKER — primary reading (display only; nothing here drives fusion, vetoes, sizing, EOD or carry) */}
-            <TurnTrackerPanel tracker={oiData?.turnTracker} t={t} isDark={isDark} isMobile={isMobile} />
-            <PanelDataMarker panel={oiData?.dataQuality?.panels?.turnTracker} isDark={isDark} isMobile={isMobile} />
+            {/* PREVAILING TREND — primary reading (src/dayBias.js): holds until the other side of the opening
+                range breaks. TURN WATCH below is the old Turn Tracker, folded (no proven edge). Display only. */}
+            <DayBiasPanel bias={dayBias} t={t} isDark={isDark} isMobile={isMobile} />
+            <details data-testid="turn-watch" style={{ marginBottom: 8 }}>
+              <summary style={{ cursor: "pointer", fontSize: isMobile ? 11.5 : 12.5, fontWeight: 700, color: t.textSub, padding: "2px 0" }}>
+                Turn watch{turnLine ? `: ${turnLine}` : ""} <span style={{ fontWeight: 600, color: t.textMuted }}>· counter-moves from the day's high or low, no proven edge</span>
+              </summary>
+              <div style={{ marginTop: 6 }}>
+                <TurnTrackerPanel tracker={oiData?.turnTracker} t={t} isDark={isDark} isMobile={isMobile} />
+                <PanelDataMarker panel={oiData?.dataQuality?.panels?.turnTracker} isDark={isDark} isMobile={isMobile} />
+              </div>
+            </details>
 
             {/* Puts against calls by strike + trend/range odds and likely range (display only) */}
             <PositioningPanel positioning={oiData?.positioning} dayType={oiData?.dayType} dayFixed={oiData?.dayFixed} spot={oiData?.spotPrice} t={t} isDark={isDark} isMobile={isMobile} />
@@ -2242,8 +2294,9 @@ export function NiftyFlowView({ t, isDark }) {
         );
       })()}
 
-      {/* ── 🧠 SMART MONEY & INSTITUTIONAL RADAR ── */}
-      {oiData?.smartMoney && (
+      {/* ── 🧠 SMART MONEY & INSTITUTIONAL RADAR ── hidden unless shown (no proven edge, signal audits Nov-Dec 2026) */}
+      <HiddenPanelsNote show={showUnproven} onToggle={toggleUnproven} t={t} isMobile={isMobile} />
+      {oiData?.smartMoney && showUnproven && (
         <div style={{
           background: t.surface,
           border: `1.5px solid ${t.border}`,
@@ -2617,8 +2670,8 @@ export function NiftyFlowView({ t, isDark }) {
               <>
                 {/* VERDICT CARD — final verdict and results first; the long audit below is collapsed */}
                 <EodVerdictCard card={eod.card} t={t} isDark={isDark} isMobile={isMobile} />
-                {/* Weekly Outlook — shadow, display only (GET /api/swing; docs/weekly-outlook.md) */}
-                <WeeklyOutlookCard t={t} isDark={isDark} isMobile={isMobile} />
+                {/* Weekly Outlook — shadow, display only (GET /api/swing; docs/weekly-outlook.md); hidden unless shown */}
+                {showUnproven && <WeeklyOutlookCard t={t} isDark={isDark} isMobile={isMobile} />}
                 {/* Swing levels and the short-on-rise paper test (src/swingLevels.js), display only */}
                 <SwingLevelsCard oiData={oiData} t={t} isDark={isDark} isMobile={isMobile} />
                 {/* PCR and Nifty, intraday and daily (src/pcrChart.js), display only */}
