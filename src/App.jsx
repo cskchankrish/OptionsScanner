@@ -6,6 +6,7 @@ import { compareStocks } from "./stockSort.js";
 import { macroFreshness } from "./macroPanel.js";
 import { NiftyFlowView } from "./NiftyFlowView.jsx";
 import { ScorecardView } from "./ScorecardView.jsx";
+import { LIGHT_INKS_CSS } from "./lightInks.js";
 
 // ─── LIVE GOOGLE SHEETS LINK ──────────────────────────────────────────────────
 const CSV_URL    = (typeof import.meta !== "undefined" && import.meta.env?.VITE_GOOGLE_SHEETS_CSV_URL) || "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ7ytHIka0TPfS3uN4rVXKf0uGAKXLAp4q0vtHI6aPX4J0qDsz1jKHhRKs_jmlTKfkY85I-npDSihrU/pub?output=csv";
@@ -1050,7 +1051,7 @@ function ScoringGuide({ t, isDark }) {
 // ─── MAIN APP ─────────────────────────────────────────────────────────────────
 export default function App() {
   const mobile       = useIsMobile();
-  const [isDark,     setIsDark]     = useState(true);
+  const [isDark,     setIsDark]     = useState(false); // light by default (owner, 28-Dec-2026)
   const [stocks,     setStocks]     = useState(null);
   const [sourceErrors,setSourceErrors]= useState(0);
   const [lastUpdated,setLastUpdated]= useState(null);
@@ -1059,6 +1060,12 @@ export default function App() {
   const [activeTab,  setActiveTab]  = useState("setups");
 
   const t = THEMES[isDark ? "dark" : "light"];
+
+  // What shows behind the app (overscroll, the phone's browser bar) follows the theme; index.html starts light.
+  useEffect(() => {
+    document.body.style.background = t.bg;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", t.bg);
+  }, [t.bg]);
 
   const fetchLive = useCallback(async () => {
     setRefreshing(true);
@@ -1169,6 +1176,7 @@ export default function App() {
       fontFamily:"system-ui,sans-serif", fontSize:13,
       paddingBottom: mobile ? "84px" : "16px",
       transition:"background .25s, color .25s" }}>
+      {!isDark && <style>{LIGHT_INKS_CSS}</style>}
 
       {/* Background fetch warning banner if previous data is retained */}
       {error && (
