@@ -475,3 +475,16 @@ test("browser default view serves the fresh push on an expiry-day afternoon too 
     mod.__resetSessionStateForTests();
   }
 });
+
+test("weekly and monthly pivots pass through for the day view; a bad block never costs the push", () => {
+  const conv = (pivots) => { const raw = clone(FIX.upstox); if (pivots !== undefined) raw.pivots = pivots; return convertUpstoxBundle(raw, { nowMs: NOW }); };
+  const { high, low, last } = conv().bundle.allIndices.data[0];
+  assert.equal("pivots" in conv().bundle, false);
+  const got = conv({ date: "2026-12-04", week: { p: last }, month: { p: high * 1.01, hi: high * 1.005, lo: low } }).bundle.pivots;
+  assert.deepEqual([got.date, got.week.tested, got.month.tested], ["2026-12-04", true, false]);
+  for (const bad of [null, 5, "x", [], { date: "2026-12-04" }, { date: "2026-12-04", week: null, month: { p: {} } }]) {
+    const r = conv(bad);
+    assert.equal(r.ok, true);
+    assert.equal("pivots" in r.bundle, false);
+  }
+});

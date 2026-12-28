@@ -20,6 +20,8 @@ export function buildDayViewRead({ snapshot, doc = null, nowMs }) {
   if (!(at > 0) || istParts(at).date !== date) return out("STALE", "There is no reading from today.");
   const ageSec = Math.max(0, Math.round((nowMs - at) / 1000));
   if (ageSec > DAY_VIEW_MAX_AGE_MIN * 60) return out("STALE", `The last reading is ${Math.round(ageSec / 60)} minutes old.`, { ageSec });
+  // No readings in the middle of the day = they could not be read just now, not "no plan": the VM asks again.
+  if (minutes >= 600 && !snapshot.intradayTimeline?.length) return out("STALE", "Today's readings could not be read just now.", { ageSec });
   const v = computeDayPlan({
     timeline: snapshot.intradayTimeline, nowMins: minutes, date, today: date,
     official: doc?.openRange ?? snapshot.openRange ?? null, dayFixed: doc?.dayFixed ?? snapshot.dayFixed ?? null,

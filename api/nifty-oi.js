@@ -4152,6 +4152,7 @@ async function refreshLiveSnapshotCore({
                 date: getISTIsoDateStr(),
                 official: doc.openRange,
                 dayFixed: doc.dayFixed,
+                pivots: nseBundle?.pivots || null,
               }), turnTracker);
             },
           });
@@ -4396,6 +4397,7 @@ async function refreshLiveSnapshotCore({
       intradayTimeline: timeline,
       // Crude oil + USDINR (display only). Present only when this refresh's VM push carried them.
       ...(nseBundle?.macro ? { macro: nseBundle.macro } : {}),
+      ...(nseBundle?.pivots ? { pivots: nseBundle.pivots } : {}), // weekly and monthly pivot (src/pivots.js), display only
       ...posView, // { positioning, dayType, dayFixed } — display only
       dataQuality,
       turnTracker,

@@ -33,6 +33,7 @@
  */
 import { computeDayBias, gradePositioning, readTicks, OR_FROM, CASH_CLOSE } from "./dayBias.js";
 import { trendOddsAt, TREND_BASE_RATE } from "./dayTypeModel.js";
+import { readPivots, pivotText } from "./pivots.js";
 
 export const PLAN_AT = 600; // 10:00
 export const TREND_PLAN_FROM = 0.42;
@@ -115,15 +116,15 @@ export function valueArea(ticks) {
 }
 
 /**
- * @param {{ timeline, nowMins?, date?, today?, official?, dayFixed?, dayType?, quadrant?, lean? }} i
+ * @param {{ timeline, nowMins?, date?, today?, official?, dayFixed?, dayType?, quadrant?, lean?, pivots? }} i
  *   nowMins: the clock, for a live session only; date: the session's date, today: today's (both
  *   YYYY-MM-DD; a saved range or plan from another date is not used, and an earlier session is over);
  *   official: the saved 09:30 range; dayFixed: the 10:00 range with the plan (src/dayRangeFixed.js);
  *   dayType: the live trend odds, shown next to the plan; also used to work out the plan of a session
- *   saved without one
+ *   saved without one; pivots: the weekly and monthly pivot (src/pivots.js), shown and never followed
  * @returns {{ status, phase: "MORNING"|"PLAN"|"NO_PLAN", over, headline, plan, levels, value, ... }}
  */
-export function computeDayPlan({ timeline, nowMins = null, date = null, today = null, official = null, dayFixed = null, dayType = null, quadrant = null, lean = null } = {}) {
+export function computeDayPlan({ timeline, nowMins = null, date = null, today = null, official = null, dayFixed = null, dayType = null, quadrant = null, lean = null, pivots = null } = {}) {
   const live = Number.isFinite(nowMins) ? nowMins : null;
   const ofDay = (x) => (date && x?.date && x.date !== date ? null : x);
   const morning = computeDayBias({ timeline, nowMins, official: ofDay(official), quadrant, lean });
@@ -132,7 +133,8 @@ export function computeDayPlan({ timeline, nowMins = null, date = null, today = 
   const now = live ?? last?.m ?? 0;
   const over = Boolean(date && today && date !== today) || (last?.m >= CASH_CLOSE - 1 && (live === null || live >= CASH_CLOSE));
   const plan = readPlan(ofDay(dayFixed), ofDay(dayType));
-  const base = { status: "OK", over, morning, value: valueArea(ticks), price: last && r1(last.s), time: last && hhmm(last.m) };
+  const near = (side) => readPivots(pivots, { price: last?.s, side, date });
+  const base = { status: "OK", over, morning, value: valueArea(ticks), price: last && r1(last.s), time: last && hhmm(last.m), pivots: near(morning.bias === "BULLISH" ? 1 : morning.bias === "BEARISH" ? -1 : 0) };
   if (!last || now < PLAN_AT || !plan) {
     const phase = now < PLAN_AT ? "MORNING" : "NO_PLAN";
     if (morning.status !== "OK") return { ...base, status: morning.status, phase, message: morning.message };
@@ -196,6 +198,7 @@ export function computeDayPlan({ timeline, nowMins = null, date = null, today = 
   const state = cancelledAt ? "CANCELLED" : plan.mode === "TREND" ? (kind === "EARLY" ? "TESTED" : "VALID") : kind !== "RANGING" ? "BROKEN" : brokeAt ? "RETURNED" : "VALID";
   return {
     ...base, phase: "PLAN",
+    pivots: near(cur.d),
     headline: { ...cur, label, icon: labelIcon(cur), since },
     place: kind !== "RANGING" || !v ? null : last.s > v.high ? "above value" : last.s < v.low ? "below value" : "inside value",
     plan: { ...plan, state, brokeAt, cancelledAt, cancelLevel: Math.round(cancelLevel) },
@@ -237,15 +240,18 @@ export function planTelegramLine(p, tracker) {
   if (!p || p.status !== "OK") return null;
   const rel = planRelation(p, tracker)?.replace(/the (day view|morning read)$/, "it");
   const turn = rel ? ` This turn ${rel}.` : "";
+  const pv = p.over ? null : p.pivots?.find((x) => x.near);
+  const pivot = pv ? [`• *Pivot:* ${pivotText(pv)}`] : [];
   if (p.phase !== "PLAN") {
     const b = p.morning.bias;
     if (!b) return null;
-    return `• *Day view:* ${b === "BEARISH" ? "▼" : "▲"} morning read ${b.toLowerCase()} since ${p.morning.since}${p.phase === "MORNING" ? "; the plan comes at 10:00" : ""}.${turn}`;
+    return [`• *Day view:* ${b === "BEARISH" ? "▼" : "▲"} morning read ${b.toLowerCase()} since ${p.morning.since}${p.phase === "MORNING" ? "; the plan comes at 10:00" : ""}.${turn}`, ...pivot].join("\n");
   }
   const lv = p.levels[0];
   return [
     `• *Day view:* ${p.headline.icon} ${p.headline.label}${p.place ? ` (${p.place})` : ""} since ${p.headline.since}.${turn}`,
     `• *10:00 plan:* ${planText(p.plan)}. ${planStatus(p)}.`,
     `• *Next level:* ${lv.to} on a 15-minute close ${lv.side} \`${n0(lv.level)}\`.`,
+    ...pivot,
   ].join("\n");
 }

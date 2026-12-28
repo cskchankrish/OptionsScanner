@@ -29,6 +29,7 @@
 
 import { weekdayClock } from "./sessionClock.js";
 import { normalizeMacro } from "./macroPanel.js";
+import { normalizePivots } from "./pivots.js";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const BUNDLE_VERSION = 1;
@@ -306,6 +307,9 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
   const macro = normalizeMacro(raw.macro);
   // India VIX for the day-range display (src/dayTypeModel.js). Optional; absent or odd = left out.
   const vix = num(raw.vix?.last_price);
+  // Weekly and monthly pivot for the day view (src/pivots.js). Optional, display only.
+  let pivots = null;
+  try { pivots = normalizePivots(raw.pivots, { high: h, low: l, last: spot }); } catch (e) { /* display only */ }
   return {
     ok: true,
     bundle: {
@@ -316,6 +320,7 @@ export function convertUpstoxBundle(raw, { nowMs, maxAgeSec = DEFAULT_MAX_AGE_SE
       fetchedAt,
       lotSize,
       ...(vix >= 5 && vix <= 100 ? { vix } : {}),
+      ...(pivots ? { pivots } : {}),
       // Crude oil + USDINR quotes for the dashboard header (display only, src/macroPanel.js).
       // Optional: a bundle without them, or with unusable ones, converts exactly as before.
       ...(macro ? { macro: { ...macro, at: fetchedAt } } : {}),

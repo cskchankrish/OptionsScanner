@@ -6,6 +6,7 @@ import { computeDayType, trendOddsAt } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { dispatchTurnAlert } from "../src/turnTracker.js";
 import { buildDayViewRead } from "../src/dayViewRead.js";
+import { normalizePivots, readPivots, pivotAtLevel, pivotOdds, pivotText } from "../src/pivots.js";
 
 // Thursday 24-Dec-2026, NSE:NIFTY 15-minute candles from 09:15 (TradingView): [open, high, low, close].
 const THU = [[25488.7, 25496.25, 25418.25, 25462.6], [25464.4, 25474.45, 25412.65, 25414.25], [25413.8, 25415.4, 25376.8, 25386.35], [25386.05, 25393, 25356.25, 25366.25], [25366.2, 25366.2, 25314.6, 25333.5], [25333.25, 25339.5, 25315, 25327.9], [25328.3, 25336.85, 25285.25, 25290.45], [25290.2, 25353, 25287.05, 25350.7], [25350.45, 25364, 25333.1, 25343.05], [25343.75, 25349.8, 25327.1, 25329.6], [25329.9, 25353.05, 25307.25, 25311.3], [25311.35, 25343.65, 25307.5, 25327.1], [25327.15, 25331.5, 25307.5, 25318.4], [25318.35, 25324.1, 25292.3, 25316], [25316.1, 25334.3, 25294.25, 25315.3], [25315.15, 25323, 25302.45, 25307.7], [25307.85, 25348.35, 25300.6, 25303.25], [25303.35, 25305, 25261.8, 25276.2], [25276, 25290.55, 25264.8, 25265.8], [25265.45, 25286.4, 25262.15, 25280.1], [25280.65, 25297.8, 25264.9, 25274.85], [25273.7, 25296.45, 25266.6, 25285.35], [25285.1, 25295.6, 25274.65, 25274.7], [25275.25, 25278.75, 25253.35, 25271.9], [25272.2, 25277.8, 25253, 25263.65]];
@@ -229,4 +230,41 @@ test("the day view for the VM's Zen guard: the dashboard's headline, and never o
     assert.deepEqual([v.status, v.side], [want, 0], name);
     assert.ok(v.message, name);
   }
+});
+
+test("weekly and monthly pivot: tested or not, near or not, and never part of the headline", () => {
+  // Monday 28-Dec-2026: last week's and November's pivot; December traded 25,247.85 to 26,142.05 before today.
+  const raw = { date: "2026-12-28", week: { p: 25429.8 }, month: { p: 25169.38, hi: 26142.05, lo: 25247.85 } };
+  const early = normalizePivots(raw, { high: 25300, low: 25177, last: 25200 });
+  assert.deepEqual(early, { date: "2026-12-28", week: { p: 25429.8, tested: false }, month: { p: 25169.38, tested: false } });
+  assert.equal(normalizePivots(raw, { high: 25300, low: 25169, last: 25200 }).month.tested, true); // today's low reached it
+  assert.equal(normalizePivots(raw, { last: 25200 }).month.tested, false); // no official range yet
+  for (const bad of [null, {}, { date: "28/12", week: { p: 25000 } }, { date: "2026-12-28", week: { p: "x" }, month: { p: 900 } }]) assert.equal(normalizePivots(bad, { last: 25200 }), null);
+
+  const [m, w] = readPivots(early, { price: 25200, side: -1, date: "2026-12-28" });
+  assert.deepEqual([m.k, m.where, m.away, m.near, m.ahead], ["month", "below", 31, true, true]);
+  assert.deepEqual([w.k, w.where, w.away, w.near, w.ahead], ["week", "above", 230, false, false]);
+  assert.equal(pivotText(m), "Monthly pivot 25,169 is 31 points below and has not been tested this month.");
+  assert.match(pivotOdds(m), /53% of the time \(39 cases\)\. With one this close ahead the day view worked out 45%/);
+  assert.equal(readPivots(early, { price: 25200, side: 1, date: "2026-12-28" })[0].ahead, false);
+  assert.deepEqual(readPivots(early, { price: 25200, side: 1, date: "2026-12-29" }), []); // another day's
+  assert.equal(pivotAtLevel([m, w], 25180), "monthly pivot 25,169 is here, not tested yet");
+  assert.equal(pivotAtLevel([m, w], 25250), "");
+
+  // In the day view: the same headline and levels with and without it, and one more Telegram line when it is close.
+  const pivots = { date: "2026-12-24", week: { p: 25290, tested: false }, month: { p: 25100, tested: true } };
+  const x = { date: "2026-12-24", today: "2026-12-24" };
+  const plain = run(THU, 735, thuFixed, x), shown = run(THU, 735, thuFixed, { ...x, pivots });
+  assert.deepEqual({ ...shown, pivots: 0 }, { ...plain, pivots: 0 });
+  assert.deepEqual(plain.pivots, []);
+  assert.equal(shown.pivots[0].ahead, true);
+  assert.ok(planTelegramLine(shown, null).startsWith(planTelegramLine(plain, null)));
+  assert.match(planTelegramLine(shown, null), /\n• \*Pivot:\* Weekly pivot 25,290 is \d+ points below and has not been tested this week\.$/);
+});
+
+test("the VM's day view read says the readings are missing, never that there is no plan", () => {
+  const at = Date.UTC(2026, 11, 24, 5, 30); // 11:00 IST
+  const got = buildDayViewRead({ snapshot: { snapshotAt: at - 5000, intradayTimeline: [] }, doc: { dayFixed: thuFixed, openRange: OFFICIAL }, nowMs: at });
+  assert.equal(got.status, "STALE");
+  assert.match(got.message, /could not be read/);
 });

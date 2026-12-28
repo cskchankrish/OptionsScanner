@@ -2156,6 +2156,7 @@ export function NiftyFlowView({ t, isDark }) {
           official: oiData?.openRange || null, // NSE high/low at 09:30, saved by the server
           dayFixed: oiData?.dayFixed || null, // the 10:00 range and plan, saved by the server
           dayType: oiData?.dayType || null,
+          pivots: oiData?.pivots || null, // last week's and last month's, from the VM
         });
         const tt = oiData?.turnTracker;
         const rel = planRelation(dayView, tt);

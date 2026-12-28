@@ -5,6 +5,7 @@
  */
 import React from "react";
 import { PLAN_TESTED, planText, planStatus, labelIcon } from "./dayPlan.js";
+import { pivotText, pivotOdds, pivotAtLevel } from "./pivots.js";
 
 const n = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)).toLocaleString("en-IN") : "—");
 const POS_WORD = { AGREES: "agrees", DISAGREES: "does not agree", MIXED: "is mixed", NEUTRAL: "is neutral", UNKNOWN: "is not available" };
@@ -35,6 +36,17 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
       {since && <span style={{ fontSize: isMobile ? 11.5 : 13, fontWeight: 700, color: t.textSub }}>{since}</span>}
     </div>
   );
+  const warn = isDark ? "#fbbf24" : "#b45309";
+  // Weekly and monthly pivot: a line when one is close and not tested yet, and both in small print.
+  const pivots = view.pivots || [];
+  const nearPivots = view.over ? null : pivots.filter((x) => x.near).map((x) => (
+    <div key={x.k} data-testid="near-pivot" style={{ ...body, marginTop: 3, color: x.ahead ? warn : t.text }}>
+      <strong>{x.ahead ? "⚠️ " : ""}{pivotText(x)}</strong> <span style={{ color: t.textSub }}>{pivotOdds(x)}</span>
+    </div>
+  ));
+  const allPivots = pivots.length ? (
+    <div style={small}>Pivots: {pivots.map((x) => `${x.name.split(" ")[0]} ${n(x.p)} (${x.tested ? "already tested" : "not tested"} this ${x.k})`).join(" · ")}</div>
+  ) : null;
   const newPlan = session ? <div style={small}>A new plan is set at 10:00 on each trading day.</div> : null;
 
   if (view.status !== "OK") {
@@ -58,6 +70,8 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
         {title}
         {head(color || t.textSub, b ? `${b === "BEARISH" ? "▼" : "▲"} MORNING READ: ${b}` : "◆ NO CLEAR READ YET", null, b ? `since ${view.morning.since}` : null)}
         <div style={{ ...body, marginTop: 4 }}>{view.message}</div>
+        {nearPivots}
+        {allPivots}
         {newPlan}
       </div>
     );
@@ -65,12 +79,12 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
 
   const { headline: h, plan, positioning: pos, value, odds } = view;
   const color = colorOf(h, isDark);
-  const warn = isDark ? "#fbbf24" : "#b45309";
+  const ahead = view.over ? null : pivots.find((x) => x.ahead);
   const posColor = pos.verdict === "AGREES" ? color : pos.verdict === "DISAGREES" ? warn : t.textSub;
   return (
     <div data-testid="day-view" style={box(color)}>
       {title}
-      {head(color, `${h.icon} ${h.label}`, view.place, view.over ? `from ${h.since} to the close` : `since ${h.since}`)}
+      {head(color, `${h.icon} ${h.label}`, ahead ? `${ahead.name} just ${ahead.where}` : view.place, view.over ? `from ${h.since} to the close` : `since ${h.since}`)}
       <div style={{ ...body, marginTop: 4 }}>
         <strong>{plan.at} plan:</strong> {planText(plan)}.{" "}
         <strong style={{ color: plan.state === "VALID" ? t.text : warn }}>{planStatus(view)}.</strong>
@@ -82,18 +96,20 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
         </div>
       )}
 
+      {nearPivots}
+
       {!view.over && (
         <>
           <div style={{ ...body, fontWeight: 700, marginTop: 6 }}>
             What changes the headline, on a 15-minute close{view.nextCheck ? ` (next at ${view.nextCheck})` : ""}:
           </div>
           {view.levels.map((x) => {
-            const c = colorOf(x, isDark);
+            const c = colorOf(x, isDark), pivot = pivotAtLevel(pivots, x.level);
             return (
               <div key={`${x.side}-${x.to}`} style={{ ...body, marginTop: 3 }}>
                 {x.side} <strong style={{ fontFamily: "monospace", fontSize: isMobile ? 13 : 14.5, color: c }}>{n(x.level)}</strong>
                 {" → "}<strong style={{ color: c }}>{labelIcon(x)} {x.to}</strong>
-                <span style={{ color: t.textSub }}> · {x.why}{x.testing ? "; price is past it now, but only the close counts" : `, ${n(x.away)} pts away`}</span>
+                <span style={{ color: t.textSub }}> · {x.why}{x.testing ? "; price is past it now, but only the close counts" : `, ${n(x.away)} pts away`}{pivot ? ` · ${pivot}` : ""}</span>
               </div>
             );
           })}
@@ -104,6 +120,7 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
         {value ? <>Value area (70% of the day): <strong style={{ color: t.text }}>{n(value.low)}–{n(value.high)}</strong> · </> : null}
         Nifty {n(view.price)} at {view.time}
       </div>
+      {allPivots}
       <div style={small}>
         Positioning{pos.verdict ? <> <strong style={{ color: posColor }}>{POS_WORD[pos.verdict] || POS_WORD.UNKNOWN}</strong></> : ""}: {pos.text}. It grades the view; it never sets it.
       </div>
