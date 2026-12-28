@@ -26,6 +26,7 @@
  *     and permanent master archive (`nifty:tv:signals:master_archive`) for 1-2 month review.
  */
 
+import { randomUUID } from "node:crypto";
 import { Redis } from "@upstash/redis";
 import { authorizeRequest } from "../src/webhookAuth.js";
 import { isSpotFrozenAt, closingAuctionNote } from "../src/flowCalc.js";
@@ -76,7 +77,7 @@ import { flowShadowOf } from "../src/holdShadow.js";
 import { dayRangeNote, dayRangeLine } from "../src/dayRangeNote.js";
 import { wouldBeOf, describeWouldBe } from "../src/blockedVerdict.js";
 import {
-  WAIT_KEY, WAIT_DONE_PREFIX, waitForTurnEnabled, waitsForTurn, planWait, stepWait, readCandles, alertAtTurn, waitAlertLines, turnLine, clockOf,
+  WAIT_KEY, WAIT_DONE_PREFIX, WAIT_GRADES, waitForTurnEnabled, waitsForTurn, signalMinute, planWait, stepWait, readCandles, alertAtTurn, waitAlertLines, turnLine, clockOf,
 } from "../src/waitForTurn.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
@@ -1386,7 +1387,10 @@ async function handleSignalNegated({ redis, payload, res, istDate }) {
     try { activeTrade = parseMaybeJson(await redis.get(ACTIVE_TRADE_KEY)); } catch (e) {}
   }
   const m = negationMatchesTrade(activeTrade, payload);
-  const waitDropped = await dropNegatedWait({ redis, payload, nowMs: deps.now() }).catch(() => false);
+  const waitDropped = await dropNegatedWait({ redis, payload, nowMs: deps.now() }).catch((e) => {
+    console.error("[wait-for-turn] SIGNAL_NEGATED could not be stored:", e?.message || e);
+    return false;
+  });
   const record = {
     type: "SIGNAL_NEGATED",
     timestamp: new Date(deps.now()).toISOString(),
@@ -2263,6 +2267,12 @@ const WAIT_TTL_SEC = 3 * 3600; // the wait itself is at most an hour
 const WAIT_DONE_TTL_SEC = 86400;
 // A turn found later than this into a request is left to the next minute's push: too little time to order safely.
 const WAIT_ORDER_START_BY_MS = 7000;
+const NEGATED = "NEGATED";
+const NEGATED_TEXT = "On the final futures data the signal no longer holds.";
+/** One signal: its day, the minute its candle closed and its grade. The same alert sent twice is one signal. */
+const waitIdOf = (date, from, grade) => `${date}:${from}:${grade}`;
+/** A store command whose failure must not stop the rest. Null when it failed. */
+const quietly = async (fn) => { try { return await fn(); } catch (e) { return null; } };
 
 /** An approved synergy gets no order now: it is left out, or stored until its dip and turn. Mutates `fused`. */
 async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
@@ -2271,22 +2281,32 @@ async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
   fused.wouldBe = wouldBeOf(fused); // the checks it passed, for the record
   if (plan.decision === "WAIT_FOR_TURN") {
     const { secret, ...tv } = payload; // the secret is never stored
-    const id = `${date}:${plan.wait.from}:${fused.grade}`; // the same alert sent twice is one signal
+    const id = waitIdOf(date, plan.wait.from, fused.grade);
     const skip = (decision, reasoning) => Object.assign(plan, { decision, reasoning });
+    let old = null;
+    let other = null; // another signal of today that is still waiting
     try {
-      const old = parseMaybeJson(await redis.get(WAIT_KEY));
-      const other = old?.wait?.date === date && old.id !== id ? old.wait : null;
-      if (await redis.get(WAIT_DONE_PREFIX + id)) skip("SKIP_REPEATED", "The same alert came again; this signal was already ordered or dropped.");
+      old = parseMaybeJson(await redis.get(WAIT_KEY));
+      other = old?.wait?.date === date && old.id !== id ? old.wait : null;
+      const ended = await redis.get(WAIT_DONE_PREFIX + id);
+      if (ended && String(ended).startsWith(NEGATED)) skip("SKIP_NEGATED", NEGATED_TEXT);
+      else if (ended) skip("SKIP_REPEATED", "The same alert came again; this signal was already ordered, dropped, skipped or replaced.");
       else if (other?.from > plan.wait.from) skip("SKIP_OLDER", `The alert came late: the newer ${clockOf(other.from)} signal is already waiting.`);
       else {
         await redis.set(WAIT_KEY, JSON.stringify({ id, tv, wait: plan.wait }), { ex: WAIT_TTL_SEC });
-        if (other) fused.replaces = `${clockOf(other.from)} ${other.dir === "LONG" ? "buy" : "sell"}`;
+        if (other) {
+          fused.replaces = `${clockOf(other.from)} ${other.dir === "LONG" ? "buy" : "sell"}`;
+          // Over for good, also when its alert is delivered once more after the newer signal has ended.
+          await quietly(() => redis.set(WAIT_DONE_PREFIX + old.id, "REPLACED", { nx: true, ex: WAIT_DONE_TTL_SEC }));
+        }
       }
     } catch (e) {
       console.error("[wait-for-turn] the signal could not be stored:", e?.message || e);
       skip("SKIP_NOT_STORED", "The signal could not be stored, so its turn cannot be watched.");
-      // Only the answer may have been lost: the marker keeps a signal reported as skipped from ever being ordered.
-      try { await redis.set(WAIT_DONE_PREFIX + id, "NOT_STORED", { nx: true, ex: WAIT_DONE_TTL_SEC }); } catch (e2) {}
+      // Only the answer may have been lost: a signal reported as skipped must never be ordered, and the one it was
+      // about to replace goes on waiting.
+      await quietly(() => redis.set(WAIT_DONE_PREFIX + id, "NOT_STORED", { nx: true, ex: WAIT_DONE_TTL_SEC }));
+      await quietly(() => (other ? redis.set(WAIT_KEY, JSON.stringify(old), { ex: WAIT_TTL_SEC }) : takeWaiting(redis, id)));
     }
   }
   fused.decision = plan.decision;
@@ -2295,21 +2315,31 @@ async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
   fused.wait = plan.wait;
 }
 
-/** Removes the waiting signal. False when a newer one has taken its place. */
-async function dropWaiting(redis, id) {
-  if (parseMaybeJson(await redis.get(WAIT_KEY))?.id !== id) return false;
-  await redis.del(WAIT_KEY);
-  return true;
+/** Removes the waiting signal `id`. Returns what was stored: that signal, a newer one in its place (left alone), or null. */
+async function takeWaiting(redis, id) {
+  const cur = parseMaybeJson(await redis.get(WAIT_KEY));
+  if (cur?.id === id) await redis.del(WAIT_KEY);
+  return cur;
 }
 
-/** Ends a wait for good. True for the one run that writes the marker, so a signal can never be ordered twice. */
+/**
+ * Ends a wait for good. Only the run that writes the marker may order or report, so a signal is never ordered twice.
+ * The stamp lets a run know its own marker when the answer to the write came late or was lost.
+ * @returns {{ mine, waiting, negated }}  mine: this run ends it (never when a newer signal has taken its place);
+ *   waiting: the signal was still stored; negated: the watcher ended it
+ */
 async function settleWait(redis, id, outcome) {
-  const first = (await redis.set(WAIT_DONE_PREFIX + id, outcome, { nx: true, ex: WAIT_DONE_TTL_SEC })) === "OK";
+  const key = WAIT_DONE_PREFIX + id;
+  const stamp = `${outcome} ${randomUUID()}`;
+  let marker = null;
   try {
-    return (await dropWaiting(redis, id)) && first;
-  } catch (e) {
-    return first; // no other run can act on it any more, so a store error must not stop this one
-  }
+    if ((await redis.set(key, stamp, { nx: true, ex: WAIT_DONE_TTL_SEC })) === "OK") marker = stamp;
+  } catch (e) {} // it may have been written all the same
+  marker ??= await redis.get(key);
+  if (!marker) throw new Error("the end of the wait could not be stored"); // nothing has changed: the next push asks again
+  // No other run can act on the signal any more, so a store error from here on must not stop this one.
+  const cur = await quietly(() => takeWaiting(redis, id));
+  return { mine: marker === stamp && (!cur || cur.id === id), waiting: cur?.id === id ? cur : null, negated: String(marker).startsWith(NEGATED) };
 }
 
 async function reportDropped({ redis, rec, snapshot, nowMs, reasoning }) {
@@ -2318,13 +2348,18 @@ async function reportDropped({ redis, rec, snapshot, nowMs, reasoning }) {
   await storeSignal(redis, rec.wait.date, fused);
 }
 
-/** SIGNAL_NEGATED for a synergy that is still waiting: it is dropped. False when the alert is about another signal. */
+/**
+ * SIGNAL_NEGATED for a synergy. The watcher fires within seconds of the signal, which may still be on its way here:
+ * the signal is marked as ended whether it is waiting already or not. True when a waiting one was dropped.
+ */
 async function dropNegatedWait({ redis, payload, nowMs }) {
-  if (!redis || !payload.t || !waitForTurnEnabled()) return false;
-  const rec = parseMaybeJson(await redis.get(WAIT_KEY));
-  if (!rec?.wait || rec.tv.t !== payload.t || rec.tv.grade !== payload.negates) return false;
-  if (!(await settleWait(redis, rec.id, "NEGATED"))) return false;
-  await reportDropped({ redis, rec, snapshot: await readFlowSnapshot(redis), nowMs, reasoning: "On the final futures data the signal no longer holds." });
+  if (!redis || !waitForTurnEnabled() || !WAIT_GRADES.includes(payload.negates)) return false;
+  const { date, minutes } = scIstOf(nowMs);
+  const from = signalMinute(payload.t, date, minutes);
+  if (String(payload.t).slice(0, 16) !== `${date}T${clockOf(from)}`) return false; // not a candle of today
+  const { mine, waiting } = await settleWait(redis, waitIdOf(date, from, payload.negates), NEGATED);
+  if (!mine || !waiting) return false;
+  await reportDropped({ redis, rec: waiting, snapshot: await readFlowSnapshot(redis), nowMs, reasoning: NEGATED_TEXT });
   return true;
 }
 
@@ -2342,7 +2377,7 @@ export async function stepWaitingEntry({ candles, requestStartMs }) {
   const nowMs = getWebhookDeps().now();
   const { date, minutes } = scIstOf(nowMs);
   if (rec.wait.date !== date) {
-    await dropWaiting(redis, rec.id);
+    await takeWaiting(redis, rec.id);
     return { status: "OLD" };
   }
   const snapshot = await readFlowSnapshot(redis);
@@ -2355,7 +2390,13 @@ export async function stepWaitingEntry({ candles, requestStartMs }) {
   });
   if (r.state === "WAIT") return { status: "WAITING", dipAt: r.dipAt === null ? null : clockOf(r.dipAt) };
   if (r.state === "ENTER" && Date.now() - requestStartMs > WAIT_ORDER_START_BY_MS) return { status: "NEXT_PUSH" };
-  if (!(await settleWait(redis, rec.id, r.why || r.state))) return { status: "DONE" };
+  const end = await settleWait(redis, rec.id, r.why || r.state);
+  if (!end.mine && end.negated && end.waiting) {
+    // The watcher ended it while it was being stored, or could not read the store: nobody was told yet.
+    await reportDropped({ redis, rec, snapshot, nowMs, reasoning: NEGATED_TEXT });
+    return { status: "CANCELLED", why: NEGATED };
+  }
+  if (!end.mine) return { status: "DONE" };
 
   if (r.state === "CANCEL") {
     await reportDropped({ redis, rec, snapshot, nowMs, reasoning: r.reasoning });

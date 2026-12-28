@@ -124,8 +124,11 @@ test("every minute: the 10:00 signal gets its room check once the range is saved
   assert.equal(step(min("11:45") * 60 + 24).state, "ENTER");
   assert.equal(step(min("11:47") * 60 + 24).state, "ENTER", "one or two lost pushes are fine");
   assert.equal(step(min("11:48") * 60 + 24).why, "LATE");
+  assert.match(step(min("11:48") * 60 + 24).reasoning, /The turn came at 11:45, but it could only be acted on 204 seconds later/);
   assert.equal(step(min("12:32") * 60, { bars: [] }).state, "WAIT");
   assert.equal(step(min("12:33") * 60, { bars: [] }).why, "NO_DATA");
+  assert.match(step(min("12:33") * 60, { bars: [] }).reasoning, /The 5-minute candles stopped arriving/);
+  assert.match(step(min("12:33") * 60, { bars: W.readCandles(candles(DIP, QUIET)) }).reasoning, /The 5-minute candle of 11:40 never arrived/);
 });
 
 // ── from the alert to the order ──
@@ -261,6 +264,71 @@ test("a waiting signal that no longer holds on the final data (SIGNAL_NEGATED) i
   assert.equal(x.orders.length, 0);
 }));
 
+test("the end of a wait: a late or lost answer from the store never loses the order, and never makes two", async (t) => {
+  /** `answer(applied, write)` stands for what the store answers to the marker's write. */
+  const onMarker = (answer) => { const real = webhook.getRedisClient(); webhook.setRedisClientForTesting({ ...real, set: async (k, ...a) => k.startsWith(W.WAIT_DONE_PREFIX) ? answer(() => real.set(k, ...a)) : real.set(k, ...a) }); };
+  const turn = [DIP, QUIET, TURN];
+  await t.test("the winner of two pushes hears late that it won", run(ON, async (x) => {
+    await x.alert();
+    let n = 0;
+    onMarker(async (write) => { const r = await write(); if (n++ === 0) await new Promise((ok) => setTimeout(ok, 40)); return r; });
+    const both = await Promise.all([x.push("11:45", turn), x.push("11:45", turn)]);
+    assert.deepEqual(both.map((b) => b.status).sort(), ["DONE", "TURN"]);
+    assert.equal(x.orders.length, 1);
+  }));
+  await t.test("written, but the retried request answers that it exists already", run(ON, async (x) => {
+    await x.alert();
+    onMarker(async (write) => { await write(); return null; });
+    assert.equal((await x.push("11:45", turn)).status, "TURN");
+    assert.equal((await x.push("11:46", turn)).status, "NONE");
+    assert.equal(x.orders.length, 1);
+  }));
+  await t.test("written, but the answer is an error", run(ON, async (x) => {
+    await x.alert();
+    onMarker(async (write) => { await write(); throw new Error("reset"); });
+    assert.equal((await x.push("11:45", turn)).status, "TURN");
+    assert.equal(x.orders.length, 1);
+  }));
+  await t.test("not written at all: nothing is lost, the next push orders", run(ON, async (x) => {
+    await x.alert();
+    let n = 0;
+    onMarker(async (write) => { if (n++ === 0) throw new Error("down"); return write(); });
+    await assert.rejects(x.push("11:45", turn));
+    assert.equal(x.orders.length, 0);
+    assert.equal((await x.push("11:46", turn)).status, "TURN");
+    assert.equal(x.orders.length, 1);
+  }));
+});
+
+test("SIGNAL_NEGATED counts also when it is handled before its signal, or when the store cannot be read", async (t) => {
+  const negated = (x, over = {}) => x.alert({ grade: "SIGNAL_NEGATED", negates: "SYNERGY_BULL", ...over });
+  await t.test("before the signal", run(ON, async (x) => {
+    assert.equal((await negated(x)).record.action, "LOG_ONLY");
+    const r = await x.alert();
+    assert.equal(r.decision, "SKIP_NEGATED");
+    assert.match(webhook.formatTelegramAlert(r.fusedVerdict), /SYNERGY BUY · SKIPPED, NO ORDER[\s\S]*no longer holds/);
+    assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN]), { status: "NONE" });
+    assert.equal(x.orders.length, 0);
+  }));
+  await t.test("the waiting signal could not be read: dropped with its message when it is looked at next", run(ON, async (x) => {
+    await x.alert();
+    const real = webhook.getRedisClient();
+    webhook.setRedisClientForTesting({ ...real, get: async (k) => { if (k === W.WAIT_KEY) throw new Error("reset"); return real.get(k); } });
+    assert.equal((await negated(x)).record.action, "LOG_ONLY");
+    webhook.setRedisClientForTesting(real);
+    assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN]), { status: "CANCELLED", why: "NEGATED" });
+    assert.match(x.sent.at(-1), /DROPPED, NO ORDER WAS SENT[\s\S]*no longer holds/);
+    assert.equal(x.orders.length, 0);
+  }));
+  await t.test("the other direction, another day or an unreadable time: the signal keeps waiting", run(ON, async (x) => {
+    await x.alert();
+    for (const over of [{ negates: "SYNERGY_BEAR" }, { t: "2026-12-24T11:30" }, { t: `${DATE}T11:31` }, { t: null }, { negates: "BEAR_TRAP_BUY" }]) {
+      assert.equal((await negated(x, over)).record.action, "LOG_ONLY", JSON.stringify(over));
+    }
+    assert.equal((await x.push("11:45", [DIP, QUIET, TURN])).status, "TURN");
+  }));
+});
+
 test("two pushes at the same moment make one order", run(ON, async (x) => {
   await x.alert();
   const both = await Promise.all([x.push("11:45", [DIP, QUIET, TURN]), x.push("11:45", [DIP, QUIET, TURN])]);
@@ -331,6 +399,15 @@ test("a newer signal replaces the waiting one; candles of another day or none at
   assert.equal(x.orders.length, 0);
 }));
 
+test("a replaced signal is over for good, also when its alert comes again after the newer one has ended", run(ON, async (x) => {
+  await x.alert();
+  await x.alert({ close: 25010, sl: 24986, cappedSl: 24986 }, "11:45");
+  assert.equal((await x.push("11:50", [DIP, QUIET, QUIET, [24986, 24990, 24980, 24986]])).why, "STOP");
+  assert.equal((await x.alert({ t: `${DATE}T11:30` }, "11:52")).decision, "SKIP_REPEATED");
+  assert.deepEqual(await x.push("11:55", [DIP, QUIET, QUIET, QUIET, TURN]), { status: "NONE" });
+  assert.equal(x.orders.length, 0);
+}));
+
 test("switched off while a signal waits: it is not ordered. A trap is never held", run(ON, async (x) => {
   await x.alert();
   process.env.SYNERGY_WAIT_FOR_TURN = "false";
@@ -341,13 +418,45 @@ test("switched off while a signal waits: it is not ordered. A trap is never held
   assert.equal(x.orders.length, 1);
 }));
 
-test("when the signal cannot be stored there is no order, not even if it was stored and only the answer got lost", run(ON, async (x) => {
-  const real = webhook.getRedisClient();
-  webhook.setRedisClientForTesting({ ...real, set: async (k, ...a) => { const r = await real.set(k, ...a); if (k === W.WAIT_KEY) throw new Error("reset"); return r; } });
-  assert.equal((await x.alert()).decision, "SKIP_NOT_STORED");
-  assert.equal((await x.push("11:45", [DIP, QUIET, TURN])).status, "DONE");
-  assert.equal(x.orders.length, 0);
-}));
+test("when the signal cannot be stored there is no order, not even if it was stored and only the answer got lost", async (t) => {
+  /** The first write of a waiting signal is applied and then fails; `also` can make another write fail. */
+  const breakStore = (also = () => false) => {
+    const real = webhook.getRedisClient();
+    let n = 0;
+    webhook.setRedisClientForTesting({ ...real, set: async (k, ...a) => {
+      if (also(k)) throw new Error("down");
+      const r = await real.set(k, ...a);
+      if (k === W.WAIT_KEY && n++ === 0) throw new Error("reset");
+      return r;
+    } });
+  };
+  await t.test("one lost answer", run(ON, async (x) => {
+    breakStore();
+    assert.equal((await x.alert()).decision, "SKIP_NOT_STORED");
+    assert.equal((await x.alert()).decision, "SKIP_REPEATED");
+    assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN]), { status: "NONE" });
+    assert.equal(x.orders.length, 0);
+  }));
+  await t.test("the marker cannot be written either", run(ON, async (x) => {
+    breakStore((k) => k.startsWith(W.WAIT_DONE_PREFIX));
+    assert.equal((await x.alert()).decision, "SKIP_NOT_STORED");
+    assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN]), { status: "NONE" });
+    assert.equal(x.orders.length, 0);
+  }));
+  await t.test("the older signal goes on waiting", run(ON, async (x) => {
+    await x.alert();
+    breakStore();
+    assert.equal((await x.alert({ close: 25010, sl: 24960, cappedSl: 24960 }, "11:45")).decision, "SKIP_NOT_STORED");
+    assert.equal((await x.push("11:50", [DIP, QUIET, QUIET, TURN])).status, "TURN");
+    assert.deepEqual([x.orders.length, x.orders[0].sl], [1, 24950]);
+  }));
+  await t.test("no store at all", run(ON, async (x) => {
+    webhook.setRedisClientForTesting(null);
+    const { fusedVerdict: f } = await x.alert();
+    assert.ok(!String(f.decision).startsWith("EXECUTE"), f.decision);
+    assert.equal(x.orders.length, 0);
+  }));
+});
 
 test("an alert that comes after a newer one is already waiting does not replace it", run(ON, async (x) => {
   await x.alert({}, "11:45");
