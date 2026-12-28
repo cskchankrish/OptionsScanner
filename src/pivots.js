@@ -17,6 +17,7 @@
  */
 export const NEAR = 0.0035; // of price, about 90 points at 25,300
 export const AT_LEVEL = 0.001; // a pivot this close to a headline level is named next to it
+const TOUCH = 0.0002; // coming within 0.02%, about 5 points, counts as a test
 export const PIVOT_TESTED = Object.freeze({
   week: { n: 140, below: 41, belowOther: 46, above: 55, aboveOther: 43 }, month: { n: 39, back: 53, other: 50 }, ahead: 45, clear: 54, aheadCases: 42,
 });
@@ -24,36 +25,45 @@ export const PIVOT_TESTED = Object.freeze({
 const pos = (v) => (v !== null && v !== undefined && v !== "" && Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
 const n0 = (v) => Math.round(v).toLocaleString("en-IN");
 
-/** The VM's block and today's official high and low → { date, week: { p, tested }, month: { p, tested } }, or null. */
+/**
+ * The VM's block (high and low of the week and month before today) and today's official high and low →
+ * { date, week: { p, tested, today }, month: { ... } }, or null. today: tested, and today for the first time.
+ */
 export function normalizePivots(raw, { high, low, last } = {}) {
   if (!raw || typeof raw !== "object" || !/^\d{4}-\d{2}-\d{2}$/.test(String(raw.date || ""))) return null;
   const out = { date: raw.date };
   for (const k of ["week", "month"]) {
     const p = pos(raw[k]?.p);
     if (p === null || !(pos(last) > 0) || Math.abs(p / last - 1) > 0.25) continue; // not a Nifty level
-    const hi = Math.max(...[raw[k].hi, high].map(pos).filter(Boolean)), lo = Math.min(...[raw[k].lo, low].map(pos).filter(Boolean));
-    out[k] = { p: Math.round(p * 100) / 100, tested: lo <= p && p <= hi };
+    const reached = (his, los) => {
+      const hi = Math.max(...his.map(pos).filter(Boolean)), lo = Math.min(...los.map(pos).filter(Boolean));
+      return lo * (1 - TOUCH) <= p && p <= hi * (1 + TOUCH);
+    };
+    const before = reached([raw[k].hi], [raw[k].lo]), tested = before || reached([raw[k].hi, high], [raw[k].lo, low]);
+    out[k] = { p: Math.round(p * 100) / 100, tested, today: tested && !before };
   }
   return out.week || out.month ? out : null;
 }
 
 /**
  * The pivots as the day view shows them, nearest first. side: the headline's direction (1, -1, 0 ranging).
- * near: not tested yet and within 0.35% of price; ahead: near, and the headline points at it.
+ * near: within 0.35% of price, and not tested yet or today for the first time; ahead: near, not tested yet,
+ * and the headline points at it.
  */
 export function readPivots(pivots, { price, side = 0, date = null } = {}) {
   if (!pivots || !(pos(price) > 0) || (date && pivots.date !== date)) return [];
   return ["week", "month"].filter((k) => pos(pivots[k]?.p)).map((k) => {
-    const { p, tested } = pivots[k];
+    const { p, tested, today } = pivots[k];
     const where = p >= price ? "above" : "below";
-    const near = !tested && Math.abs(p - price) <= price * NEAR;
-    return { k, name: k === "week" ? "weekly pivot" : "monthly pivot", p, tested: Boolean(tested), where, away: Math.round(Math.abs(p - price)), near, ahead: near && side !== 0 && side === (where === "above" ? 1 : -1) };
+    const near = (!tested || Boolean(today)) && Math.abs(p - price) <= price * NEAR;
+    return { k, name: k === "week" ? "weekly pivot" : "monthly pivot", p, tested: Boolean(tested), today: Boolean(today), where, away: Math.round(Math.abs(p - price)), near, ahead: near && !tested && side !== 0 && side === (where === "above" ? 1 : -1) };
   }).sort((a, b) => a.away - b.away);
 }
 
 /** "Weekly pivot 25,170 is 30 points below and has not been tested this week." */
 export function pivotText(x) {
-  return `${x.name[0].toUpperCase()}${x.name.slice(1)} ${n0(x.p)} is ${x.away} points ${x.where} and has not been tested this ${x.k}.`;
+  const at = `${x.name[0].toUpperCase()}${x.name.slice(1)} ${n0(x.p)} is ${x.away} points ${x.where}`;
+  return x.today ? `${at}. Today is its first test this ${x.k}.` : `${at} and has not been tested this ${x.k}.`;
 }
 
 /** What the tests say about this one, in one sentence. */

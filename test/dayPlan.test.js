@@ -236,8 +236,13 @@ test("weekly and monthly pivot: tested or not, near or not, and never part of th
   // Monday 28-Dec-2026: last week's and November's pivot; December traded 25,247.85 to 26,142.05 before today.
   const raw = { date: "2026-12-28", week: { p: 25429.8 }, month: { p: 25169.38, hi: 26142.05, lo: 25247.85 } };
   const early = normalizePivots(raw, { high: 25300, low: 25177, last: 25200 });
-  assert.deepEqual(early, { date: "2026-12-28", week: { p: 25429.8, tested: false }, month: { p: 25169.38, tested: false } });
-  assert.equal(normalizePivots(raw, { high: 25300, low: 25169, last: 25200 }).month.tested, true); // today's low reached it
+  assert.deepEqual(early, { date: "2026-12-28", week: { p: 25429.8, tested: false, today: false }, month: { p: 25169.38, tested: false, today: false } });
+  // The real morning: a low of 25,169.6, 0.2 points short of the monthly pivot, is its first test.
+  const touched = normalizePivots(raw, { high: 25299.9, low: 25169.6, last: 25182 });
+  assert.deepEqual(touched.month, { p: 25169.38, tested: true, today: true });
+  assert.deepEqual(normalizePivots({ ...raw, month: { ...raw.month, lo: 25100 } }, { high: 25299.9, low: 25169.6, last: 25182 }).month, { p: 25169.38, tested: true, today: false });
+  const [now] = readPivots(touched, { price: 25182, side: -1, date: "2026-12-28" });
+  assert.deepEqual([now.near, now.ahead, pivotText(now)], [true, false, "Monthly pivot 25,169 is 13 points below. Today is its first test this month."]);
   assert.equal(normalizePivots(raw, { last: 25200 }).month.tested, false); // no official range yet
   for (const bad of [null, {}, { date: "28/12", week: { p: 25000 } }, { date: "2026-12-28", week: { p: "x" }, month: { p: 900 } }]) assert.equal(normalizePivots(bad, { last: 25200 }), null);
 

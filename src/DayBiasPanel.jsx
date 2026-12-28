@@ -45,7 +45,7 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
     </div>
   ));
   const allPivots = pivots.length ? (
-    <div style={small}>Pivots: {pivots.map((x) => `${x.name.split(" ")[0]} ${n(x.p)} (${x.tested ? "already tested" : "not tested"} this ${x.k})`).join(" · ")}</div>
+    <div style={small}>Pivots: {pivots.map((x) => `${x.name.split(" ")[0]} ${n(x.p)} (${x.today ? "first tested today" : `${x.tested ? "already tested" : "not tested"} this ${x.k}`})`).join(" · ")}</div>
   ) : null;
   const newPlan = session ? <div style={small}>A new plan is set at 10:00 on each trading day.</div> : null;
 
@@ -79,12 +79,13 @@ export function DayBiasPanel({ view, session = null, t, isDark, isMobile }) {
 
   const { headline: h, plan, positioning: pos, value, odds } = view;
   const color = colorOf(h, isDark);
-  const ahead = view.over ? null : pivots.find((x) => x.ahead);
+  // A close pivot is part of the verdict's text when the headline points at it, and on a ranging day.
+  const tag = view.over ? null : pivots.find((x) => x.ahead || (x.near && h.k === "RANGING"));
   const posColor = pos.verdict === "AGREES" ? color : pos.verdict === "DISAGREES" ? warn : t.textSub;
   return (
     <div data-testid="day-view" style={box(color)}>
       {title}
-      {head(color, `${h.icon} ${h.label}`, ahead ? `${ahead.name} just ${ahead.where}` : view.place, view.over ? `from ${h.since} to the close` : `since ${h.since}`)}
+      {head(color, `${h.icon} ${h.label}`, [view.place, tag && `${tag.name} just ${tag.where}`].filter(Boolean).join(", "), view.over ? `from ${h.since} to the close` : `since ${h.since}`)}
       <div style={{ ...body, marginTop: 4 }}>
         <strong>{plan.at} plan:</strong> {planText(plan)}.{" "}
         <strong style={{ color: plan.state === "VALID" ? t.text : warn }}>{planStatus(view)}.</strong>
