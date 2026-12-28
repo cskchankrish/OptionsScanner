@@ -40,6 +40,7 @@ import {
   redisRestSet,
   redisRestSetNx,
   redisRestCommand,
+  withStoredTimeline,
 } from "./nifty-oi.js";
 import { sendTelegramText } from "./tv-webhook.js";
 import { notePollerSuccess } from "../src/collectorAlerts.js";
@@ -53,6 +54,8 @@ import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
 import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 import { buildCarryRead } from "../src/carryBridge.js";
+import { buildDayViewRead } from "../src/dayViewRead.js";
+import { positioningKey } from "../src/optionPositioning.js";
 
 // `carryRead` (2026-12-23): the latest BTST/STBT reading for the VM's carry-or-close choice
 // (nifty-algo live/carry_choice.py, which keeps the last one from its every-minute poll). Only
@@ -188,6 +191,12 @@ function defaultDeps() {
     getMarketSessionInfo,
     refresh: (opts) => refreshLiveSnapshot(opts),
     getFlowSnapshot: () => redisRestGet("nifty:flow:latest"),
+    // The day view for the VM's Zen guard (src/dayViewRead.js): stored readings only, nothing written.
+    readDayView: async (nowMs) => {
+      const snapshot = await withStoredTimeline(await redisRestGet("nifty:flow:latest"));
+      const doc = snapshot?.expiryDate ? await redisRestGet(positioningKey(istParts(nowMs).date, snapshot.expiryDate)) : null;
+      return buildDayViewRead({ snapshot, doc, nowMs });
+    },
     setHeartbeat: (value) => redisRestSet(HEARTBEAT_KEY, value, HEARTBEAT_TTL_SEC),
     setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
     del: async (k) => Number(await redisRestCommand(["DEL", k])) || 0,
@@ -271,6 +280,19 @@ export function createPollHandler(overrides = {}) {
         authSource = "qstash";
       } else {
         return res.status(secretAuth.status).json({ ok: false, error: secretAuth.error });
+      }
+    }
+
+    // Read-only: the dashboard's day view for the VM's Zen guard (nifty-algo live/zen_guard.py). It makes no
+    // NSE call, writes nothing and is not counted as a poll. Header secret only, like the pushes below.
+    if (secretAuth.ok && req.query?.read === "dayView") {
+      if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
+        return res.status(401).json({ ok: false, error: "the day view needs the secret in the x-webhook-secret header" });
+      }
+      try {
+        return res.status(200).json({ ok: true, dayView: await deps.readDayView(deps.now()) });
+      } catch (e) {
+        return res.status(502).json({ ok: false, status: "DAY_VIEW_FAILED", error: String(e?.message || e).slice(0, 300) });
       }
     }
 

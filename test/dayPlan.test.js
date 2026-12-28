@@ -5,6 +5,7 @@ import { computeDayPlan, planRelation, planStatus, planTelegramLine, planText, r
 import { computeDayType, trendOddsAt } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { dispatchTurnAlert } from "../src/turnTracker.js";
+import { buildDayViewRead } from "../src/dayViewRead.js";
 
 // Thursday 24-Dec-2026, NSE:NIFTY 15-minute candles from 09:15 (TradingView): [open, high, low, close].
 const THU = [[25488.7, 25496.25, 25418.25, 25462.6], [25464.4, 25474.45, 25412.65, 25414.25], [25413.8, 25415.4, 25376.8, 25386.35], [25386.05, 25393, 25356.25, 25366.25], [25366.2, 25366.2, 25314.6, 25333.5], [25333.25, 25339.5, 25315, 25327.9], [25328.3, 25336.85, 25285.25, 25290.45], [25290.2, 25353, 25287.05, 25350.7], [25350.45, 25364, 25333.1, 25343.05], [25343.75, 25349.8, 25327.1, 25329.6], [25329.9, 25353.05, 25307.25, 25311.3], [25311.35, 25343.65, 25307.5, 25327.1], [25327.15, 25331.5, 25307.5, 25318.4], [25318.35, 25324.1, 25292.3, 25316], [25316.1, 25334.3, 25294.25, 25315.3], [25315.15, 25323, 25302.45, 25307.7], [25307.85, 25348.35, 25300.6, 25303.25], [25303.35, 25305, 25261.8, 25276.2], [25276, 25290.55, 25264.8, 25265.8], [25265.45, 25286.4, 25262.15, 25280.1], [25280.65, 25297.8, 25264.9, 25274.85], [25273.7, 25296.45, 25266.6, 25285.35], [25285.1, 25295.6, 25274.65, 25274.7], [25275.25, 25278.75, 25253.35, 25271.9], [25272.2, 25277.8, 25253, 25263.65]];
@@ -198,4 +199,34 @@ test("Turn Tracker Telegram: the day view and 10:00 plan are added, and a failur
   assert.equal(failed.status, "SENT");
   assert.ok(!sent[1].includes("Day view"));
   assert.ok(sent[1].includes("Since:"));
+});
+
+test("the day view for the VM's Zen guard: the dashboard's headline, and never one from an old or another day's reading", () => {
+  const at = (m, day = "2026-12-24") => Date.parse(`${day}T00:00:00Z`) + (m - 330) * 60000; // IST minute -> epoch
+  const snap = (m, x = {}) => ({ snapshotAt: at(m), intradayTimeline: ticksOf(THU, m), ...x });
+  const doc = { openRange: OFFICIAL, dayFixed: thuFixed };
+  const ok = buildDayViewRead({ snapshot: snap(735), doc, nowMs: at(735) + 38000 });
+  assert.deepEqual([ok.status, ok.side, ok.label, ok.since, ok.time, ok.nextCheck, ok.date], ["OK", -1, "LIKELY BEARISH", "10:00", "12:14", "12:30", "2026-12-24"]);
+  assert.equal(ok.label, run(THU, 735, thuFixed).headline.label); // the same reading as the panel
+  assert.equal(buildDayViewRead({ snapshot: snap(735, { dayFixed: thuFixed, openRange: OFFICIAL }), nowMs: at(735) }).side, -1); // no document: the snapshot's own copy
+  // The 10:15 close counts for an entry at 10:15:38, as in the study.
+  const c = [...THU.slice(0, 3), [25386, 25560, 25380, 25550]];
+  const range = { ...thuFixed, trendP: 0.2 };
+  const broke = buildDayViewRead({ snapshot: { snapshotAt: at(615), intradayTimeline: ticksOf(c, 615) }, doc: { ...doc, dayFixed: range }, nowMs: at(615) + 38000 });
+  assert.deepEqual([broke.label, broke.side, broke.since], ["LIKELY BULLISH", 1, "10:15"]);
+  const ranging = buildDayViewRead({ snapshot: snap(615), doc: { ...doc, dayFixed: range }, nowMs: at(615) });
+  assert.deepEqual([ranging.status, ranging.side, ranging.label], ["OK", 0, "RANGING"]);
+  for (const [name, x, want] of [
+    ["before 10:00", { snapshot: snap(590), doc: { openRange: OFFICIAL }, nowMs: at(590) }, "WAIT"],
+    ["no plan saved", { snapshot: snap(735), doc: { openRange: OFFICIAL }, nowMs: at(735) }, "WAIT"],
+    ["a plan from another day", { snapshot: snap(735), doc: { ...doc, dayFixed: { ...thuFixed, date: "2026-12-23" } }, nowMs: at(735) }, "WAIT"],
+    ["snapshot 4 minutes old", { snapshot: snap(735), doc, nowMs: at(739) }, "STALE"],
+    ["prices stopped 5 minutes ago", { snapshot: { ...snap(730), snapshotAt: at(735) }, doc, nowMs: at(735) }, "STALE"],
+    ["yesterday's snapshot", { snapshot: snap(735), doc, nowMs: at(735, "2026-12-25") }, "STALE"],
+    ["no snapshot", { snapshot: null, doc: null, nowMs: at(735) }, "STALE"],
+  ]) {
+    const v = buildDayViewRead(x);
+    assert.deepEqual([v.status, v.side], [want, 0], name);
+    assert.ok(v.message, name);
+  }
 });

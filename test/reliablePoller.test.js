@@ -602,6 +602,25 @@ test("poll: carryRead (BTST/STBT read for the VM's carry choice) on FRESH_ENOUGH
   assert.equal(res.body.carryRead, undefined);                  // refresh payload has no smartMoney here
 })));
 
+test("poll: ?read=dayView answers the VM's Zen guard from stored readings only, header secret only", pollCase({
+  readDayView: async (nowMs) => ({ status: "OK", side: -1, label: "LIKELY BEARISH", nowMs }),
+}, async (handler, state) => {
+  const q = { query: { read: "dayView" }, method: "GET" };
+  const res = await callPoll(handler, { ...AUTH, ...q });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual([res.body.ok, res.body.dayView.side, res.body.dayView.nowMs], [true, -1, T_LIVE]);
+  assert.equal((await callPoll(handler, q)).statusCode, 401);
+  assert.equal((await callPoll(handler, { ...q, query: { read: "dayView", key: SECRET } })).statusCode, 401); // never in the URL
+  assert.deepEqual([state.refreshCalls.length, state.heartbeats.length, state.sent.length], [0, 0, 0]);
+}));
+
+test("poll: a day view that cannot be read is a 502, never an empty view", pollCase({
+  readDayView: async () => { throw new Error("redis down"); },
+}, async (handler) => {
+  const res = await callPoll(handler, { ...AUTH, method: "GET", query: { read: "dayView" } });
+  assert.deepEqual([res.statusCode, res.body.ok, res.body.status, res.body.dayView], [502, false, "DAY_VIEW_FAILED", undefined]);
+}));
+
 test("poll: snapshot 10s old with missing / empty / malformed intradayTimeline -> refresh runs", pollCase({
   now: () => NOW_1000_30,
 }, withMinInterval(undefined, async (handler, state) => {
