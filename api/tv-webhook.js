@@ -75,6 +75,9 @@ import { ivShadowFromSnapshot } from "../src/ivShadow.js";
 import { flowShadowOf } from "../src/holdShadow.js";
 import { dayRangeNote, dayRangeLine } from "../src/dayRangeNote.js";
 import { wouldBeOf, describeWouldBe } from "../src/blockedVerdict.js";
+import {
+  WAIT_KEY, WAIT_DONE_PREFIX, waitForTurnEnabled, waitsForTurn, planWait, stepWait, readCandles, alertAtTurn, waitAlertLines, turnLine, clockOf,
+} from "../src/waitForTurn.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
 async function scRecord(redis, event) {
@@ -1051,6 +1054,9 @@ function describeOpenCarry(c) {
 
 /** Builds the Telegram text for a fused signal (pure; exported for tests). */
 export function formatTelegramAlert(fused) {
+  const held = waitAlertLines(fused, mdEscape);
+  if (held) return [...held, describeOpenCarry(fused.openCarry)].filter(Boolean).join("\n");
+
   const isTrap = fused.grade === "BEAR_TRAP_BUY" || fused.grade === "BULL_TRAP_SELL";
   const isSynergy = fused.grade === "SYNERGY_BULL" || fused.grade === "SYNERGY_BEAR";
   const icon =
@@ -1143,7 +1149,7 @@ export function formatTelegramAlert(fused) {
       `${icon} *${fused.decision}* · \`${fused.grade}\`${kindBadge} (${fused.direction})${armedBadge}`,
       `• *Symbol / TF:* ${mdEscape(fused.symbol)} (${fused.timeframe}m | Swing: ${fused.swingTimeframe})`,
       algoHandled
-        ? `• *Signal Close (spot):* \`${fused.entryPrice}\``
+        ? `• *${fused.turn ? "Turn" : "Signal"} Close (spot):* \`${fused.entryPrice}\``
         : `• *Entry (Signal Close):* \`${fused.entryPrice}\` *(Fill at next bar open)*`,
       `• *Stop Loss:* \`${fused.stopLoss ?? "N/A"}\` (${fused.riskPoints ? fused.riskPoints + " pts, ATR-Capped" : "N/A"})`,
       algoHandled && fused.target1Price
@@ -1199,6 +1205,8 @@ export function formatTelegramAlert(fused) {
     const at = lines.findIndex((l) => l.includes("Verdict:*"));
     lines.splice(at === -1 ? lines.length : at, 0, rangeLine);
   }
+
+  if (fused.turn) lines.splice(1, 0, turnLine(fused));
 
   if (fused.openCarry) lines.push(describeOpenCarry(fused.openCarry));
 
@@ -2249,6 +2257,116 @@ export async function notifyCandidateVerdict({ redis, record, payload, istDate, 
   return out;
 }
 
+// ── Entry timing for synergies (src/waitForTurn.js; off unless SYNERGY_WAIT_FOR_TURN is "true") ──
+const WAIT_TTL_SEC = 3 * 3600; // the wait itself is at most an hour
+const WAIT_DONE_TTL_SEC = 86400;
+
+/** An approved synergy gets no order now: it is left out, or stored until its dip and turn. Mutates `fused`. */
+async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
+  const { date, minutes } = scIstOf(nowMs);
+  const plan = planWait({ fused, dayFixed, date, nowMin: minutes });
+  fused.wouldBe = wouldBeOf(fused); // the checks it passed, for the record
+  if (plan.decision === "WAIT_FOR_TURN") {
+    const { secret, ...tv } = payload; // the secret is never stored
+    const id = `${date}:${plan.wait.from}:${fused.grade}`; // the same alert sent twice is one signal
+    try {
+      const old = parseMaybeJson(await redis.get(WAIT_KEY));
+      await redis.set(WAIT_KEY, JSON.stringify({ id, tv, wait: plan.wait }), { ex: WAIT_TTL_SEC });
+      if (old?.wait?.date === date && old.id !== id) fused.replaces = `${clockOf(old.wait.from)} ${old.wait.dir === "LONG" ? "buy" : "sell"}`;
+    } catch (e) {
+      console.error("[wait-for-turn] the signal could not be stored:", e?.message || e);
+      plan.decision = "SKIP_NOT_STORED";
+      plan.reasoning = "The signal could not be stored, so its turn cannot be watched.";
+    }
+  }
+  fused.decision = plan.decision;
+  fused.recommendedLots = 0;
+  fused.reasoning = plan.reasoning;
+  fused.wait = plan.wait;
+}
+
+async function dropWaiting(redis, id) {
+  if (parseMaybeJson(await redis.get(WAIT_KEY))?.id === id) await redis.del(WAIT_KEY);
+}
+
+/**
+ * One look at the waiting synergy, on every minute's push of the finished 5-minute candles (api/poll.js).
+ * At the turn the signal runs through processSignal like a new alert at the turn's price: fresh option chain,
+ * every veto, the one-position lock, then the order. `candles`: { date, bars: [[startMin, o, h, l, c], ...] }.
+ */
+export async function stepWaitingEntry({ candles, requestStartMs }) {
+  if (!waitForTurnEnabled()) return { status: "OFF" };
+  const redis = getRedisClient();
+  const rec = redis ? parseMaybeJson(await redis.get(WAIT_KEY)) : null;
+  if (!rec?.wait) return { status: "NONE" };
+  const nowMs = getWebhookDeps().now();
+  const { date, minutes } = scIstOf(nowMs);
+  if (rec.wait.date !== date) {
+    await dropWaiting(redis, rec.id);
+    return { status: "OLD" };
+  }
+  const snapshot = await readFlowSnapshot(redis);
+  const r = stepWait({
+    wait: rec.wait,
+    bars: candles?.date === date ? readCandles(candles.bars) : [],
+    dayFixed: snapshot?.dayFixed,
+    nowMin: minutes,
+    nowSec: Math.floor(((nowMs + 330 * 60000) % 86400000) / 1000),
+  });
+  if (r.state === "WAIT") return { status: "WAITING", dipAt: r.dipAt === null ? null : clockOf(r.dipAt) };
+
+  // The answer is final. Only the run that writes this marker acts on it, so a signal can never be ordered twice.
+  const first = await redis.set(WAIT_DONE_PREFIX + rec.id, r.why || r.state, { nx: true, ex: WAIT_DONE_TTL_SEC });
+  await dropWaiting(redis, rec.id);
+  if (first !== "OK") return { status: "DONE" };
+
+  if (r.state === "CANCEL") {
+    const fused = { ...fuseChartWithOptionChain(rec.tv, snapshot, nowMs), decision: "WAIT_CANCELLED", recommendedLots: 0, reasoning: r.reasoning, wait: rec.wait };
+    await storeSignal(redis, date, fused);
+    await getWebhookDeps().sendText(formatTelegramAlert(fused));
+    return { status: "CANCELLED", why: r.why };
+  }
+  const out = { status() { return this; }, json(body) { this.body = body; return this; } };
+  await processSignal({
+    res: out, redis, istDate: date, requestStartMs,
+    payload: alertAtTurn({ tv: rec.tv, wait: rec.wait, at: r.at, price: r.price }),
+    turn: { signalAt: rec.wait.from, signalPrice: rec.wait.entry, dipAt: r.dipAt, at: r.at },
+  });
+  return { status: "TURN", decision: out.body?.decision ?? out.body?.error ?? null };
+}
+
+/** The waiting synergy for the status GET. Never throws. */
+async function readWaiting(redis) {
+  const enabled = waitForTurnEnabled();
+  try {
+    const w = enabled && redis ? parseMaybeJson(await redis.get(WAIT_KEY))?.wait : null;
+    return { enabled, waiting: w ? { ...w, from: clockOf(w.from), until: clockOf(w.until) } : null };
+  } catch (e) {
+    return { enabled, waiting: null };
+  }
+}
+
+/** The day's list, the archive and the dashboard's latest signal. */
+async function storeSignal(redis, istDate, fused) {
+  const signalKey = `nifty:tv:signals:${istDate}`;
+  const archiveKey = "nifty:tv:signals:master_archive";
+  if (redis) {
+    try {
+      await Promise.all([
+        redis.lpush(signalKey, JSON.stringify(fused)),
+        redis.ltrim(signalKey, 0, 99),
+        redis.lpush(archiveKey, JSON.stringify(fused)),
+        redis.ltrim(archiveKey, 0, 999), // Keep up to 1,000 historical signals forever
+        redis.set("nifty:tv:latest_signal", JSON.stringify(fused), { ex: 86400 }),
+      ]);
+    } catch (e) {
+      await redisRestSet("nifty:tv:latest_signal", fused, 86400);
+    }
+  } else {
+    await redisRestSet("nifty:tv:latest_signal", fused, 86400);
+  }
+}
+
 /**
  * The alert pipeline (steps 2-7): checks a signal against the live option chain, applies the one-position rule,
  * opens the trade, then stores, reports and measures it. Runs for every alert from TradingView, and a second time
@@ -2308,6 +2426,7 @@ async function processSignal({ res, payload, redis, istDate, requestStartMs, col
     // 3. Fuse TradingView v4.3 Signal with Live 22-Strike Option Chain
     const nowMs = deps.now();
     const fusedVerdict = fuseChartWithOptionChain(payload, liveScanner, nowMs);
+    if (turn) fusedVerdict.turn = turn;
     // IV shadow (measurement only; read by the scorecard, never by any decision below).
     fusedVerdict.ivShadow = ivShadowFromSnapshot(liveScanner);
     // Hold shadow (same: measurement only), taken before the staleness and one-position checks below.
@@ -2375,8 +2494,9 @@ async function processSignal({ res, payload, redis, istDate, requestStartMs, col
 
       if (activeTrade && activeTrade.active) {
         if (isBridgeOwned(activeTrade)) await checkStuckAcceptedTrade(redis, activeTrade, deps);
-        // Close-and-flip on an opposite signal (src/positionFlip.js; off unless SIGNAL_FLIP_ENABLED).
-        const flip = evaluateFlip({ activeTrade, fused: fusedVerdict });
+        // Close-and-flip on an opposite signal (src/positionFlip.js; off unless SIGNAL_FLIP_ENABLED). Never for a
+        // synergy that waits for its turn: it would close the trade for an order that may never come.
+        const flip = waitsForTurn(fusedVerdict) ? { action: "BLOCK" } : evaluateFlip({ activeTrade, fused: fusedVerdict });
         let flipped = false;
         if (flip.action === "FLIP") {
           const closed = await closeTradeForSignal({ redis, trade: activeTrade, reason: "FLIP", exitPrice: fusedVerdict.entryPrice, note: `Flipped to ${fusedVerdict.grade} ${fusedVerdict.direction}.`, deps });
@@ -2389,6 +2509,10 @@ async function processSignal({ res, payload, redis, istDate, requestStartMs, col
           blockAsActive(activeTrade);
           if (fusedVerdict.flip) fusedVerdict.reasoning += ` Flip ${fusedVerdict.flip.action === "FLIP_FAILED" ? "failed" : "refused"}: ${fusedVerdict.flip.reason}.`;
         }
+      }
+      // A synergy waits for a dip and a 5-minute turn instead of being ordered at the signal candle.
+      if (!turn && fusedVerdict.decision.startsWith("EXECUTE") && waitsForTurn(fusedVerdict)) {
+        await holdForTurn({ redis, payload, fused: fusedVerdict, dayFixed: liveScanner?.dayFixed, nowMs });
       }
       if (fusedVerdict.decision.startsWith("EXECUTE") && (!activeTrade || !activeTrade.active || fusedVerdict.flip?.action === "FLIPPED")) {
         const isHtf = fusedVerdict.timeframe === "125" || fusedVerdict.timeframe === "D" || Number(fusedVerdict.timeframe) >= 60 || fusedVerdict.grade?.includes("SYNERGY");
@@ -2467,24 +2591,8 @@ async function processSignal({ res, payload, redis, istDate, requestStartMs, col
 
     // 5. Persist Fused Signal to Upstash Redis (Daily List + Master Archive)
     // Diagnostics: how TradingView was answered (mode NOT_YET = still inside the ack deadline).
-    fusedVerdict.tvAck = { mode: ackState.mode || "NOT_YET", elapsedMs: ackState.elapsedMs ?? null, deadlineMs: ackState.deadlineMs ?? null, waitUntil: ackState.waitUntil ?? null, coldStart, persistedAfterMs: Date.now() - requestStartMs };
-    const signalKey = `nifty:tv:signals:${istDate}`;
-    const archiveKey = "nifty:tv:signals:master_archive";
-    if (redis) {
-      try {
-        await Promise.all([
-          redis.lpush(signalKey, JSON.stringify(fusedVerdict)),
-          redis.ltrim(signalKey, 0, 99),
-          redis.lpush(archiveKey, JSON.stringify(fusedVerdict)),
-          redis.ltrim(archiveKey, 0, 999), // Keep up to 1,000 historical signals forever
-          redis.set("nifty:tv:latest_signal", JSON.stringify(fusedVerdict), { ex: 86400 }),
-        ]);
-      } catch (e) {
-        await redisRestSet("nifty:tv:latest_signal", fusedVerdict, 86400);
-      }
-    } else {
-      await redisRestSet("nifty:tv:latest_signal", fusedVerdict, 86400);
-    }
+    if (!turn) fusedVerdict.tvAck = { mode: ackState.mode || "NOT_YET", elapsedMs: ackState.elapsedMs ?? null, deadlineMs: ackState.deadlineMs ?? null, waitUntil: ackState.waitUntil ?? null, coldStart, persistedAfterMs: Date.now() - requestStartMs };
+    await storeSignal(redis, istDate, fusedVerdict);
 
     // 6. Fire Telegram Notification (with the open overnight carry, if any, for visibility only).
     if (isActionable) {
@@ -2808,6 +2916,7 @@ export default async function handler(req, res) {
           activeTrade,
           // The overnight carry is tracked separately and does not block intraday validation.
           openCarry,
+          waitForTurn: await readWaiting(redis),
           message: isFlat
             ? "Market is FLAT. No active trades. You may take the next Trap setup or evaluate Bull/Bear Synergy."
             : `Active trade OPEN: ${activeTrade.grade} ${activeTrade.direction} @ ${activeTrade.entryPrice} (SL: ${activeTrade.stopLoss}, T1: ${activeTrade.target1Price}). Single-position lock active.`

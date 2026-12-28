@@ -304,7 +304,9 @@ export function buildSignalEvent(fused, nowMs) {
   const dec = String(fused?.decision || "");
   const category = dec.startsWith("EXECUTE")
     ? (fused.execution?.status === "NOT_EXECUTED" ? "NOT_EXECUTED" : "APPROVED")
-    : dec.startsWith("VETO") ? "VETOED" : dec === "BLOCKED_BY_ACTIVE_TRADE" ? "BLOCKED" : dec === "DOWNGRADE_TO_SCALP" ? "DOWNGRADED" : "OTHER";
+    : dec.startsWith("VETO") ? "VETOED" : dec === "BLOCKED_BY_ACTIVE_TRADE" ? "BLOCKED" : dec === "DOWNGRADE_TO_SCALP" ? "DOWNGRADED"
+    : dec === "WAIT_FOR_TURN" ? "WAITING" : dec.startsWith("SKIP_") ? "SKIPPED" : "OTHER"; // src/waitForTurn.js
+  // A waiting or skipped synergy is measured from the signal's own price; its turn, if it comes, is a second event.
   const reason = category === "APPROVED" ? null : category === "NOT_EXECUTED" ? (fused.execution?.reason || fused.execution?.outcome || null) : String(fused?.reasoning || "").slice(0, 200);
   return {
     id: `SIGNAL:${fused?.grade}:${ist.minutes}:${nowMs}`,
@@ -326,6 +328,7 @@ export function buildSignalEvent(fused, nowMs) {
       iv: fused?.ivShadow ?? null, // IV shadow (src/ivShadow.js), measurement only
       flow: fused?.flowShadow ?? null, // hold shadow (src/holdShadow.js), measurement only
       dayRange: fused?.dayRange ?? null, // T1 against the day's likely range (src/dayRangeNote.js), information only
+      ...(fused?.turn ? { turn: fused.turn } : {}), // entered at the dip and turn of an earlier signal
     },
     dq: { ok: fused?.decision !== "VETO_STALE_OPTION_CHAIN", text: fused?.snapshotProvenance || null },
   };
@@ -936,7 +939,7 @@ export function aggregate(days, { minSample = SC_MIN_SAMPLE, includeTrades = tru
       out.sections[sec].stopSummary = Object.fromEntries(["LIKELY_TURN", "CONFIRMED"].map((st) => [st, turnStopSummary(r.filter((x) => x.event.type === st))]));
     }
     if (sec === "TRAP_SHADOW") out.sections[sec].byVariant = Object.fromEntries(TRAP_SHADOW_VARIANTS.map(([v]) => [v, statsFor(r.filter((x) => x.event.type === v), { minSample })]));
-    if (sec === "SIGNAL") out.sections[sec].byDecision = Object.fromEntries(["APPROVED", "VETOED", "NOT_EXECUTED", "BLOCKED", "DOWNGRADED"].map((c) => [c, statsFor(r.filter((x) => x.event.data?.category === c), { minSample })]));
+    if (sec === "SIGNAL") out.sections[sec].byDecision = Object.fromEntries(["APPROVED", "VETOED", "NOT_EXECUTED", "BLOCKED", "DOWNGRADED", ...["WAITING", "SKIPPED"].filter((c) => r.some((x) => x.event.data?.category === c))].map((c) => [c, statsFor(r.filter((x) => x.event.data?.category === c), { minSample })]));
     if (sec === "CANDIDATE") {
       out.sections[sec].byCategory = Object.fromEntries(CANDIDATE_SC_CATEGORIES.map((c) => [c, statsFor(r.filter((x) => x.event.data?.category === c), { minSample })]));
       out.sections[sec].byGrade = Object.fromEntries(CANDIDATE_SC_GRADES.map((g) => [g, statsFor(r.filter((x) => x.event.type === g), { minSample })]));
