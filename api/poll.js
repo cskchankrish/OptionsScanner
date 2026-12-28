@@ -42,7 +42,7 @@ import {
   redisRestCommand,
   withStoredTimeline,
 } from "./nifty-oi.js";
-import { sendTelegramText } from "./tv-webhook.js";
+import { sendTelegramText, stepWaitingEntry } from "./tv-webhook.js";
 import { notePollerSuccess } from "../src/collectorAlerts.js";
 import { takePreOpenPlanSnapshot, recordPlanEventsOnce } from "../src/planDocShadow.js";
 import { istParts } from "../src/marketCalendar.js";
@@ -108,6 +108,9 @@ async function runPlanStep(fn, ms) {
     clearTimeout(timer);
   }
 }
+
+// A synergy that waits for its dip and turn (src/waitForTurn.js): the time by which its step must be done.
+const WAIT_STEP_DEADLINE_FROM_START_MS = 13000;
 
 export const HEARTBEAT_KEY = "nifty:poller:last_ok";
 const HEARTBEAT_TTL_SEC = 7 * 86400;
@@ -217,6 +220,7 @@ function defaultDeps() {
     buildPlanEvents,
     recordScorecardEvent: scRecordEvent,
     convertBundle: convertUpstoxBundle,
+    stepWaiting: stepWaitingEntry,
     ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
     // Brent for the header tile, pushed by the VM (nifty-algo live/brent_feed.py). Display only.
     ingestBrent: (raw, { nowMs }) => ingestBrent(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
@@ -464,6 +468,11 @@ export function createPollHandler(overrides = {}) {
       result = { ok: false, stage: "nse", error: e?.message || String(e) };
     }
 
+    // A waiting synergy is judged on the finished 5-minute candles the VM's push brought, against the option chain
+    // just saved. It may send the order, so it runs whether or not the refresh worked. A poll without candles can
+    // only end a wait whose time is over, so the owner is told also when the VM has stopped. Off: no work at all.
+    const waiting = await runPlanStep(() => deps.stepWaiting({ candles: pushedRaw?.candles5, requestStartMs: started }), Math.max(1000, started + WAIT_STEP_DEADLINE_FROM_START_MS - deps.now()));
+
     if (!result?.ok) {
       const isRedis = result?.stage === "redis";
       const failStatus = isRedis ? "REDIS_WRITE_FAILED" : nseBundle ? "PUSH_FAILED" : "NSE_FETCH_FAILED";
@@ -541,6 +550,7 @@ export function createPollHandler(overrides = {}) {
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
       ...(pushMeta ? { pushed: pushMeta } : {}),
+      ...(waiting && waiting.status !== "OFF" ? { waitForTurn: waiting } : {}),
       // Live stream (phase 2): only a VM push that asks for it gets the slim snapshot back.
       ...(pushMeta && wantsStreamPayload(readHeader(req.headers, STREAM_HEADER))
         ? { stream: buildStreamPayload(result.payload) }

@@ -75,6 +75,9 @@ import { ivShadowFromSnapshot } from "../src/ivShadow.js";
 import { flowShadowOf } from "../src/holdShadow.js";
 import { dayRangeNote, dayRangeLine } from "../src/dayRangeNote.js";
 import { wouldBeOf, describeWouldBe } from "../src/blockedVerdict.js";
+import {
+  WAIT_KEY, WAIT_DONE_PREFIX, waitForTurnEnabled, waitsForTurn, planWait, stepWait, readCandles, alertAtTurn, waitAlertLines, turnLine, clockOf,
+} from "../src/waitForTurn.js";
 
 /** Appends one scorecard event (measurement only; never throws, never changes a response). */
 async function scRecord(redis, event) {
@@ -1051,6 +1054,9 @@ function describeOpenCarry(c) {
 
 /** Builds the Telegram text for a fused signal (pure; exported for tests). */
 export function formatTelegramAlert(fused) {
+  const held = waitAlertLines(fused, mdEscape);
+  if (held) return [...held, describeOpenCarry(fused.openCarry)].filter(Boolean).join("\n");
+
   const isTrap = fused.grade === "BEAR_TRAP_BUY" || fused.grade === "BULL_TRAP_SELL";
   const isSynergy = fused.grade === "SYNERGY_BULL" || fused.grade === "SYNERGY_BEAR";
   const icon =
@@ -1143,7 +1149,7 @@ export function formatTelegramAlert(fused) {
       `${icon} *${fused.decision}* · \`${fused.grade}\`${kindBadge} (${fused.direction})${armedBadge}`,
       `• *Symbol / TF:* ${mdEscape(fused.symbol)} (${fused.timeframe}m | Swing: ${fused.swingTimeframe})`,
       algoHandled
-        ? `• *Signal Close (spot):* \`${fused.entryPrice}\``
+        ? `• *${fused.turn ? "Turn" : "Signal"} Close (spot):* \`${fused.entryPrice}\``
         : `• *Entry (Signal Close):* \`${fused.entryPrice}\` *(Fill at next bar open)*`,
       `• *Stop Loss:* \`${fused.stopLoss ?? "N/A"}\` (${fused.riskPoints ? fused.riskPoints + " pts, ATR-Capped" : "N/A"})`,
       algoHandled && fused.target1Price
@@ -1199,6 +1205,8 @@ export function formatTelegramAlert(fused) {
     const at = lines.findIndex((l) => l.includes("Verdict:*"));
     lines.splice(at === -1 ? lines.length : at, 0, rangeLine);
   }
+
+  if (fused.turn) lines.splice(1, 0, turnLine(fused));
 
   if (fused.openCarry) lines.push(describeOpenCarry(fused.openCarry));
 
@@ -1378,6 +1386,7 @@ async function handleSignalNegated({ redis, payload, res, istDate }) {
     try { activeTrade = parseMaybeJson(await redis.get(ACTIVE_TRADE_KEY)); } catch (e) {}
   }
   const m = negationMatchesTrade(activeTrade, payload);
+  const waitDropped = await dropNegatedWait({ redis, payload, nowMs: deps.now() }).catch(() => false);
   const record = {
     type: "SIGNAL_NEGATED",
     timestamp: new Date(deps.now()).toISOString(),
@@ -1388,8 +1397,8 @@ async function handleSignalNegated({ redis, payload, res, istDate }) {
     basisLive: payload.basisLive ?? null,
     basisFinal: payload.basisFinal ?? null,
     matchedTradeId: m.match ? activeTrade.id ?? null : null,
-    action: "LOG_ONLY",
-    reasoning: m.match ? "" : `No open trade from this signal (${m.reason}).`,
+    action: waitDropped ? "WAIT_DROPPED" : "LOG_ONLY",
+    reasoning: m.match ? "" : waitDropped ? "The signal was still waiting for its turn: dropped, no order was sent." : `No open trade from this signal (${m.reason}).`,
   };
   if (m.match) {
     if (!config.negationExitEnabled) {
@@ -2249,6 +2258,420 @@ export async function notifyCandidateVerdict({ redis, record, payload, istDate, 
   return out;
 }
 
+// ── Entry timing for synergies (src/waitForTurn.js; off unless SYNERGY_WAIT_FOR_TURN is "true") ──
+const WAIT_TTL_SEC = 3 * 3600; // the wait itself is at most an hour
+const WAIT_DONE_TTL_SEC = 86400;
+// A turn found later than this into a request is left to the next minute's push: too little time to order safely.
+const WAIT_ORDER_START_BY_MS = 7000;
+
+/** An approved synergy gets no order now: it is left out, or stored until its dip and turn. Mutates `fused`. */
+async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
+  const { date, minutes } = scIstOf(nowMs);
+  const plan = planWait({ fused, dayFixed, date, nowMin: minutes });
+  fused.wouldBe = wouldBeOf(fused); // the checks it passed, for the record
+  if (plan.decision === "WAIT_FOR_TURN") {
+    const { secret, ...tv } = payload; // the secret is never stored
+    const id = `${date}:${plan.wait.from}:${fused.grade}`; // the same alert sent twice is one signal
+    const skip = (decision, reasoning) => Object.assign(plan, { decision, reasoning });
+    try {
+      const old = parseMaybeJson(await redis.get(WAIT_KEY));
+      const other = old?.wait?.date === date && old.id !== id ? old.wait : null;
+      if (await redis.get(WAIT_DONE_PREFIX + id)) skip("SKIP_REPEATED", "The same alert came again; this signal was already ordered or dropped.");
+      else if (other?.from > plan.wait.from) skip("SKIP_OLDER", `The alert came late: the newer ${clockOf(other.from)} signal is already waiting.`);
+      else {
+        await redis.set(WAIT_KEY, JSON.stringify({ id, tv, wait: plan.wait }), { ex: WAIT_TTL_SEC });
+        if (other) fused.replaces = `${clockOf(other.from)} ${other.dir === "LONG" ? "buy" : "sell"}`;
+      }
+    } catch (e) {
+      console.error("[wait-for-turn] the signal could not be stored:", e?.message || e);
+      skip("SKIP_NOT_STORED", "The signal could not be stored, so its turn cannot be watched.");
+      // Only the answer may have been lost: the marker keeps a signal reported as skipped from ever being ordered.
+      try { await redis.set(WAIT_DONE_PREFIX + id, "NOT_STORED", { nx: true, ex: WAIT_DONE_TTL_SEC }); } catch (e2) {}
+    }
+  }
+  fused.decision = plan.decision;
+  fused.recommendedLots = 0;
+  fused.reasoning = plan.reasoning;
+  fused.wait = plan.wait;
+}
+
+/** Removes the waiting signal. False when a newer one has taken its place. */
+async function dropWaiting(redis, id) {
+  if (parseMaybeJson(await redis.get(WAIT_KEY))?.id !== id) return false;
+  await redis.del(WAIT_KEY);
+  return true;
+}
+
+/** Ends a wait for good. True for the one run that writes the marker, so a signal can never be ordered twice. */
+async function settleWait(redis, id, outcome) {
+  const first = (await redis.set(WAIT_DONE_PREFIX + id, outcome, { nx: true, ex: WAIT_DONE_TTL_SEC })) === "OK";
+  try {
+    return (await dropWaiting(redis, id)) && first;
+  } catch (e) {
+    return first; // no other run can act on it any more, so a store error must not stop this one
+  }
+}
+
+async function reportDropped({ redis, rec, snapshot, nowMs, reasoning }) {
+  const fused = { ...fuseChartWithOptionChain(rec.tv, snapshot, nowMs), decision: "WAIT_CANCELLED", recommendedLots: 0, reasoning, wait: rec.wait };
+  await getWebhookDeps().sendText(formatTelegramAlert(fused));
+  await storeSignal(redis, rec.wait.date, fused);
+}
+
+/** SIGNAL_NEGATED for a synergy that is still waiting: it is dropped. False when the alert is about another signal. */
+async function dropNegatedWait({ redis, payload, nowMs }) {
+  if (!redis || !payload.t || !waitForTurnEnabled()) return false;
+  const rec = parseMaybeJson(await redis.get(WAIT_KEY));
+  if (!rec?.wait || rec.tv.t !== payload.t || rec.tv.grade !== payload.negates) return false;
+  if (!(await settleWait(redis, rec.id, "NEGATED"))) return false;
+  await reportDropped({ redis, rec, snapshot: await readFlowSnapshot(redis), nowMs, reasoning: "On the final futures data the signal no longer holds." });
+  return true;
+}
+
+/**
+ * One look at the waiting synergy, on every minute's push of the finished 5-minute candles (api/poll.js; a poll
+ * without candles can only end a wait whose time is over).
+ * At the turn the signal runs through processSignal like a new alert at the turn's price: fresh option chain,
+ * every veto, the one-position lock, then the order. `candles`: { date, bars: [[startMin, o, h, l, c], ...] }.
+ */
+export async function stepWaitingEntry({ candles, requestStartMs }) {
+  if (!waitForTurnEnabled()) return { status: "OFF" };
+  const redis = getRedisClient();
+  const rec = redis ? parseMaybeJson(await redis.get(WAIT_KEY)) : null;
+  if (!rec?.wait) return { status: "NONE" };
+  const nowMs = getWebhookDeps().now();
+  const { date, minutes } = scIstOf(nowMs);
+  if (rec.wait.date !== date) {
+    await dropWaiting(redis, rec.id);
+    return { status: "OLD" };
+  }
+  const snapshot = await readFlowSnapshot(redis);
+  const r = stepWait({
+    wait: rec.wait,
+    bars: candles?.date === date ? readCandles(candles.bars) : [],
+    dayFixed: snapshot?.dayFixed,
+    nowMin: minutes,
+    nowSec: Math.floor(((nowMs + 330 * 60000) % 86400000) / 1000),
+  });
+  if (r.state === "WAIT") return { status: "WAITING", dipAt: r.dipAt === null ? null : clockOf(r.dipAt) };
+  if (r.state === "ENTER" && Date.now() - requestStartMs > WAIT_ORDER_START_BY_MS) return { status: "NEXT_PUSH" };
+  if (!(await settleWait(redis, rec.id, r.why || r.state))) return { status: "DONE" };
+
+  if (r.state === "CANCEL") {
+    await reportDropped({ redis, rec, snapshot, nowMs, reasoning: r.reasoning });
+    return { status: "CANCELLED", why: r.why };
+  }
+  const out = { status() { return this; }, json(body) { this.body = body; return this; } };
+  await processSignal({
+    res: out, redis, istDate: date, requestStartMs,
+    payload: alertAtTurn({ tv: rec.tv, wait: rec.wait, at: r.at, price: r.price }),
+    turn: { signalAt: rec.wait.from, signalPrice: rec.wait.entry, dipAt: r.dipAt, at: r.at },
+  });
+  return { status: "TURN", decision: out.body?.decision ?? out.body?.error ?? null };
+}
+
+/** The waiting synergy for the status GET. Never throws. */
+async function readWaiting(redis) {
+  const enabled = waitForTurnEnabled();
+  try {
+    const w = enabled && redis ? parseMaybeJson(await redis.get(WAIT_KEY))?.wait : null;
+    return { enabled, waiting: w ? { ...w, from: clockOf(w.from), until: clockOf(w.until) } : null };
+  } catch (e) {
+    return { enabled, waiting: null };
+  }
+}
+
+/** The day's list, the archive and the dashboard's latest signal. */
+async function storeSignal(redis, istDate, fused) {
+  const signalKey = `nifty:tv:signals:${istDate}`;
+  const archiveKey = "nifty:tv:signals:master_archive";
+  if (redis) {
+    try {
+      await Promise.all([
+        redis.lpush(signalKey, JSON.stringify(fused)),
+        redis.ltrim(signalKey, 0, 99),
+        redis.lpush(archiveKey, JSON.stringify(fused)),
+        redis.ltrim(archiveKey, 0, 999), // Keep up to 1,000 historical signals forever
+        redis.set("nifty:tv:latest_signal", JSON.stringify(fused), { ex: 86400 }),
+      ]);
+    } catch (e) {
+      await redisRestSet("nifty:tv:latest_signal", fused, 86400);
+    }
+  } else {
+    await redisRestSet("nifty:tv:latest_signal", fused, 86400);
+  }
+}
+
+/**
+ * The alert pipeline (steps 2-7): checks a signal against the live option chain, applies the one-position rule,
+ * opens the trade, then stores, reports and measures it. Runs for every alert from TradingView, and a second time
+ * for a synergy that waited for its dip and turn (`turn` set by stepWaitingEntry, src/waitForTurn.js).
+ */
+async function processSignal({ res, payload, redis, istDate, requestStartMs, coldStart = false, ackInfo = {}, ackState = {}, turn = null }) {
+  try {
+    // 2. Fetch Latest Real-Time 22-Strike Option Chain Snapshot from Upstash Redis.
+    //    Actionable grades may only be verified against the live `nifty:flow:latest`
+    //    snapshot; the 14-day session payload is an informational fallback for other grades.
+    //    Exact grade matches on purpose: shadow candidates (e.g. SYNERGY_BULL_CAND) must never
+    //    match here (they are answered earlier by handleCandidateShadow; tested).
+    const isTrap = payload.grade === "BEAR_TRAP_BUY" || payload.grade === "BULL_TRAP_SELL";
+    const isSynergy = payload.grade === "SYNERGY_BULL" || payload.grade === "SYNERGY_BEAR";
+    const isActionable = isTrap || isSynergy;
+    const deps = getWebhookDeps();
+    const maxAgeSec = getFlowMaxAgeSec();
+    const isStale = (snap, atMs) => {
+      const age = getSnapshotAgeSec(snap, atMs);
+      return !snap || age === null || age > maxAgeSec;
+    };
+
+    let liveScanner = await readFlowSnapshot(redis, { allowSessionFallback: !isActionable });
+
+    // 2b. Self-refresh: an actionable alert against a missing/stale snapshot triggers ONE bounded
+    //     on-demand refresh (live market hours only), then the snapshot is re-read and re-validated.
+    let isLiveMarket = null;
+    let refreshInfo = null;
+    if (isActionable && isStale(liveScanner, deps.now())) {
+      try {
+        isLiveMarket = await deps.isLiveMarket();
+      } catch (e) {
+        isLiveMarket = false;
+      }
+      if (!isLiveMarket) {
+        refreshInfo = { attempted: false, ok: false, error: "outside live market hours" };
+      } else {
+        refreshInfo = await attemptOnDemandRefresh({
+          refresh: deps.refresh,
+          timeoutMs: getFlowRefreshTimeoutMs(),
+          nowMs: deps.now(),
+        });
+        if (refreshInfo.ok) {
+          liveScanner = await readFlowSnapshot(redis);
+          if (isStale(liveScanner, deps.now())) {
+            refreshInfo.ok = false;
+            refreshInfo.stage = "reread";
+            refreshInfo.error = liveScanner
+              ? "refresh reported success but the re-read snapshot is still not fresh"
+              : "refresh reported success but nifty:flow:latest could not be re-read";
+          }
+        }
+      }
+    }
+    const refreshedNow = Boolean(refreshInfo?.attempted && refreshInfo.ok);
+
+    // 3. Fuse TradingView v4.3 Signal with Live 22-Strike Option Chain
+    const nowMs = deps.now();
+    const fusedVerdict = fuseChartWithOptionChain(payload, liveScanner, nowMs);
+    if (turn) fusedVerdict.turn = turn;
+    // IV shadow (measurement only; read by the scorecard, never by any decision below).
+    fusedVerdict.ivShadow = ivShadowFromSnapshot(liveScanner);
+    // Hold shadow (same: measurement only), taken before the staleness and one-position checks below.
+    fusedVerdict.flowShadow = flowShadowOf(liveScanner, fusedVerdict.decision, getSynergyPcrVetoConfig());
+    // T1 against today's likely range: a Telegram line and a stored field, read by no decision.
+    if (isActionable) fusedVerdict.dayRange = dayRangeNote(liveScanner?.dayType, fusedVerdict.target1Price, istDate);
+
+    // 4. Enforce Baseline Paper Trading Policy (Traps & High-Conviction Synergy)
+    const snapshotAgeSec = fusedVerdict.liveOptionChainMetrics.snapshotAgeSec;
+    const isSnapshotStale = !liveScanner || snapshotAgeSec === null || snapshotAgeSec > maxAgeSec;
+
+    if (isActionable) {
+      const sourceLabel = liveScanner ? describeSnapshotSource(liveScanner, refreshedNow) : "none";
+      fusedVerdict.liveOptionChainMetrics.snapshotSource = liveScanner?.snapshotSource || null;
+      fusedVerdict.snapshotProvenance = liveScanner
+        ? `${sourceLabel} · age ${snapshotAgeSec === null ? "unknown" : `${snapshotAgeSec}s`}`
+        : "missing";
+      if (refreshInfo) {
+        fusedVerdict.snapshotRefresh = refreshInfo;
+        if (refreshInfo.attempted && !refreshInfo.ok) {
+          fusedVerdict.snapshotProvenance += ` · on-demand refresh failed (${refreshInfo.error})`;
+        }
+      }
+    }
+
+    if (isActionable && isSnapshotStale) {
+      // Fail closed: never open a position without a fresh, live option-chain snapshot.
+      fusedVerdict.decision = "VETO_STALE_OPTION_CHAIN";
+      fusedVerdict.recommendedLots = 0;
+      fusedVerdict.tier = "VETOED_STALE_DATA";
+      fusedVerdict.liveOptionChainMetrics.maxAgeSec = maxAgeSec;
+      fusedVerdict.reasoning = !liveScanner
+        ? `VETOED: No live option-chain snapshot (nifty:flow:latest) available to verify ${payload.grade}. Snapshot age: unknown (missing). 0 Lots.`
+        : snapshotAgeSec === null
+        ? `VETOED: Option-chain snapshot has no snapshotAt timestamp, so its freshness cannot be verified for ${payload.grade}. Snapshot age: unknown. 0 Lots.`
+        : `VETOED: Option-chain snapshot is stale (age ${snapshotAgeSec}s > max ${maxAgeSec}s); cannot verify ${payload.grade}. 0 Lots.`;
+      if (refreshInfo?.attempted) {
+        fusedVerdict.reasoning += ` On-demand refresh attempted (${refreshInfo.durationMs}ms) and failed: ${refreshInfo.error}.`;
+      } else if (refreshInfo) {
+        fusedVerdict.reasoning += ` No on-demand refresh attempted (${refreshInfo.error}).`;
+      }
+    } else if (!isActionable) {
+      // Non-actionable signals (MEGA, SIGNAL, VBO_BREAK, SWING_BOTTOM, etc.) are informational only
+      fusedVerdict.decision = "LOG_ONLY";
+      fusedVerdict.recommendedLots = 0;
+      fusedVerdict.reasoning = `Informational ${payload.grade || "SIGNAL"} alert logged for review. Forward paper trading executes Traps and Verified Synergy.`;
+    } else {
+      // Check Single-Position Rule for Traps & Synergy. The read below only shapes the BLOCKED
+      // message; the actual lock is the atomic SET NX claim further down.
+      let activeTrade = null;
+      if (redis) {
+        try {
+          const raw = await redis.get("nifty:tv:active_trade");
+          activeTrade = typeof raw === "string" ? JSON.parse(raw) : raw;
+        } catch (e) {}
+      }
+      const blockAsActive = (t) => {
+        fusedVerdict.wouldBe = wouldBeOf(fusedVerdict); // shown in the message, read by no decision
+        fusedVerdict.decision = "BLOCKED_BY_ACTIVE_TRADE";
+        fusedVerdict.recommendedLots = 0;
+        fusedVerdict.reasoning = t
+          ? `BLOCKED: Active trade already open (${t.grade} ${t.direction} @ ${t.entryPrice}${t.id ? `, id ${t.id}` : ""}). The tested system strictly enforces one position at a time.`
+          : `BLOCKED: Another trade claimed the single-position lock at the same moment. The tested system strictly enforces one position at a time.`;
+      };
+
+      if (activeTrade && activeTrade.active) {
+        if (isBridgeOwned(activeTrade)) await checkStuckAcceptedTrade(redis, activeTrade, deps);
+        // Close-and-flip on an opposite signal (src/positionFlip.js; off unless SIGNAL_FLIP_ENABLED). Never for a
+        // synergy that waits for its turn: it would close the trade for an order that may never come.
+        const flip = waitsForTurn(fusedVerdict) ? { action: "BLOCK" } : evaluateFlip({ activeTrade, fused: fusedVerdict });
+        let flipped = false;
+        if (flip.action === "FLIP") {
+          const closed = await closeTradeForSignal({ redis, trade: activeTrade, reason: "FLIP", exitPrice: fusedVerdict.entryPrice, note: `Flipped to ${fusedVerdict.grade} ${fusedVerdict.direction}.`, deps });
+          fusedVerdict.flip = { action: closed.ok ? "FLIPPED" : "FLIP_FAILED", closedTradeId: activeTrade.id ?? null, via: closed.via, reason: closed.ok ? flip.reason : closed.reason };
+          flipped = closed.ok;
+        } else if (flip.action === "REFUSE_FLIP") {
+          fusedVerdict.flip = { action: "FLIP_REFUSED", closedTradeId: null, reason: flip.reason, wouldHaveBeen: fusedVerdict.decision };
+        }
+        if (!flipped) {
+          blockAsActive(activeTrade);
+          if (fusedVerdict.flip) fusedVerdict.reasoning += ` Flip ${fusedVerdict.flip.action === "FLIP_FAILED" ? "failed" : "refused"}: ${fusedVerdict.flip.reason}.`;
+        }
+      }
+      // A synergy waits for a dip and a 5-minute turn instead of being ordered at the signal candle.
+      if (!turn && fusedVerdict.decision.startsWith("EXECUTE") && waitsForTurn(fusedVerdict)) {
+        await holdForTurn({ redis, payload, fused: fusedVerdict, dayFixed: liveScanner?.dayFixed, nowMs });
+      }
+      if (fusedVerdict.decision.startsWith("EXECUTE") && (!activeTrade || !activeTrade.active || fusedVerdict.flip?.action === "FLIPPED")) {
+        const isHtf = fusedVerdict.timeframe === "125" || fusedVerdict.timeframe === "D" || Number(fusedVerdict.timeframe) >= 60 || fusedVerdict.grade?.includes("SYNERGY");
+        const activeTtl = isHtf ? 604800 : 28800; // 7 days for 125m/Daily/Synergy, 8 hours for 15m intraday
+        const activeData = {
+          active: true,
+          grade: fusedVerdict.grade,
+          direction: fusedVerdict.direction,
+          timeframe: fusedVerdict.timeframe,
+          swingTimeframe: fusedVerdict.swingTimeframe,
+          entryPrice: fusedVerdict.entryPrice,
+          stopLoss: fusedVerdict.stopLoss,
+          riskPoints: fusedVerdict.riskPoints,
+          target1Price: fusedVerdict.target1Price,
+          target2Price: fusedVerdict.target2Price,
+          target1Dist: fusedVerdict.target1Dist,
+          target2Dist: fusedVerdict.target2Dist,
+          timestamp: fusedVerdict.timestamp,
+          istTime: fusedVerdict.istTime,
+        };
+        const bridgeConfig = getFlowBridgeConfig();
+        const dispatchPlanned = shouldDispatch(bridgeConfig, fusedVerdict);
+        const tradeId = deps.newTradeId(nowMs);
+        activeData.id = tradeId;
+        if (dispatchPlanned) activeData.execution = { status: "PENDING", at: new Date(nowMs).toISOString() };
+
+        // Atomic single-position claim: exactly one of several concurrent alerts gets "OK".
+        let claim = "NO_REDIS";
+        if (redis) {
+          try {
+            const r = await redis.set("nifty:tv:active_trade", JSON.stringify(activeData), { nx: true, ex: activeTtl });
+            claim = r === "OK" ? "CLAIMED" : "TAKEN";
+          } catch (e) {
+            claim = "ERROR";
+          }
+        }
+
+        if (claim === "TAKEN") {
+          let holder = null;
+          try {
+            holder = parseMaybeJson(await redis.get("nifty:tv:active_trade"));
+          } catch (e) {}
+          blockAsActive(holder);
+        } else {
+          fusedVerdict.tradeId = tradeId;
+          ackInfo.tradeId = tradeId; // reported in an early TradingView ack (no effect on the decision)
+          if (dispatchPlanned) {
+            if (claim !== "CLAIMED") {
+              // Without a held lock a real order could double up: never dispatch.
+              fusedVerdict.execution = {
+                status: "NOT_EXECUTED",
+                outcome: "NOT_SENT",
+                reason: `not dispatched: position lock unavailable (${claim === "NO_REDIS" ? "Redis not configured" : "Redis error"})`,
+                mode: null,
+                orderRef: null,
+                at: new Date(deps.now()).toISOString(),
+              };
+              try {
+                await deps.sendText(`⚠️ *APPROVED BUT NOT EXECUTED* · \`${fusedVerdict.grade}\` · Trade ID \`${tradeId}\`\n• *Reason:* ${fusedVerdict.execution.reason}`);
+              } catch (e) {}
+            } else {
+              fusedVerdict.execution = await runBridgeDispatch({
+                redis,
+                config: bridgeConfig,
+                fused: fusedVerdict,
+                activeData,
+                activeTtl,
+                deps,
+                requestStartMs,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Persist Fused Signal to Upstash Redis (Daily List + Master Archive)
+    // Diagnostics: how TradingView was answered (mode NOT_YET = still inside the ack deadline).
+    if (!turn) fusedVerdict.tvAck = { mode: ackState.mode || "NOT_YET", elapsedMs: ackState.elapsedMs ?? null, deadlineMs: ackState.deadlineMs ?? null, waitUntil: ackState.waitUntil ?? null, coldStart, persistedAfterMs: Date.now() - requestStartMs };
+    await storeSignal(redis, istDate, fusedVerdict);
+
+    // 6. Fire Telegram Notification (with the open overnight carry, if any, for visibility only).
+    if (isActionable) {
+      const openCarry = await readOpenCarry(redis);
+      if (openCarry) fusedVerdict.openCarry = openCarry;
+    }
+    await sendTelegramAlert(fusedVerdict);
+
+    // Scorecard (measurement only): the signal as received and decided, after every decision above.
+    if (isActionable) {
+      await scRecord(redis, buildSignalEvent(fusedVerdict, deps.now()));
+    }
+
+    // 7. Scanner-blind watchdog (live market hours only; deduped once per outage).
+    if (isLiveMarket === null) {
+      try {
+        isLiveMarket = await deps.isLiveMarket();
+      } catch (e) {
+        isLiveMarket = false;
+      }
+    }
+    const watchdog = await runWebhookWatchdog({
+      redis,
+      // Actionable alerts only ever read nifty:flow:latest; for others the snapshot may be the
+      // un-stamped session payload, so let the watchdog re-read nifty:flow:latest itself.
+      snapshotAt: Number(liveScanner?.snapshotAt) > 0 ? liveScanner.snapshotAt : (isActionable ? null : undefined),
+      isLiveMarket,
+      lastError: refreshInfo?.attempted && !refreshInfo.ok ? refreshInfo.error : null,
+      deps,
+    });
+
+    return res.status(200).json({
+      ok: true,
+      decision: fusedVerdict.decision,
+      recommendedLots: fusedVerdict.recommendedLots,
+      fusedVerdict,
+      watchdog: watchdog.status,
+    });
+  } catch (err) {
+    console.error("[tv-webhook] Error processing TradingView alert:", err);
+    return res.status(500).json({ error: "Internal Server Error", details: err.message });
+  }
+}
+
 // First request served by this function instance (a cold start) — recorded with each verdict.
 let instanceServedRequest = false;
 
@@ -2528,6 +2951,7 @@ export default async function handler(req, res) {
           activeTrade,
           // The overnight carry is tracked separately and does not block intraday validation.
           openCarry,
+          waitForTurn: await readWaiting(redis),
           message: isFlat
             ? "Market is FLAT. No active trades. You may take the next Trap setup or evaluate Bull/Bear Synergy."
             : `Active trade OPEN: ${activeTrade.grade} ${activeTrade.direction} @ ${activeTrade.entryPrice} (SL: ${activeTrade.stopLoss}, T1: ${activeTrade.target1Price}). Single-position lock active.`
@@ -2773,288 +3197,14 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, event: "TRADE_CLOSED", exitRecord });
     }
 
-    // Steps 2-7 (the Pine-alert fusion pipeline) run as one unit. It is unchanged; it only writes
-    // through `res` handed in here, which is the real response unless the TradingView ack deadline
-    // applies (see runWithAckDeadline): then a response written after an early ack is swallowed.
+    // Steps 2-7 (processSignal) run as one unit. It only writes through the `res` handed in here, which is
+    // the real response unless the TradingView ack deadline applies (see runWithAckDeadline): then a response
+    // written after an early ack is swallowed.
     const ackInfo = { grade: payload.grade ?? null, tradeId: null };
     const ackState = {};
-    const runPipeline = async (res) => {
-      try {
-        // 2. Fetch Latest Real-Time 22-Strike Option Chain Snapshot from Upstash Redis.
-        //    Actionable grades may only be verified against the live `nifty:flow:latest`
-        //    snapshot; the 14-day session payload is an informational fallback for other grades.
-        //    Exact grade matches on purpose: shadow candidates (e.g. SYNERGY_BULL_CAND) must never
-        //    match here (they are answered earlier by handleCandidateShadow; tested).
-        const isTrap = payload.grade === "BEAR_TRAP_BUY" || payload.grade === "BULL_TRAP_SELL";
-        const isSynergy = payload.grade === "SYNERGY_BULL" || payload.grade === "SYNERGY_BEAR";
-        const isActionable = isTrap || isSynergy;
-        const deps = getWebhookDeps();
-        const maxAgeSec = getFlowMaxAgeSec();
-        const isStale = (snap, atMs) => {
-          const age = getSnapshotAgeSec(snap, atMs);
-          return !snap || age === null || age > maxAgeSec;
-        };
-
-        let liveScanner = await readFlowSnapshot(redis, { allowSessionFallback: !isActionable });
-
-        // 2b. Self-refresh: an actionable alert against a missing/stale snapshot triggers ONE bounded
-        //     on-demand refresh (live market hours only), then the snapshot is re-read and re-validated.
-        let isLiveMarket = null;
-        let refreshInfo = null;
-        if (isActionable && isStale(liveScanner, deps.now())) {
-          try {
-            isLiveMarket = await deps.isLiveMarket();
-          } catch (e) {
-            isLiveMarket = false;
-          }
-          if (!isLiveMarket) {
-            refreshInfo = { attempted: false, ok: false, error: "outside live market hours" };
-          } else {
-            refreshInfo = await attemptOnDemandRefresh({
-              refresh: deps.refresh,
-              timeoutMs: getFlowRefreshTimeoutMs(),
-              nowMs: deps.now(),
-            });
-            if (refreshInfo.ok) {
-              liveScanner = await readFlowSnapshot(redis);
-              if (isStale(liveScanner, deps.now())) {
-                refreshInfo.ok = false;
-                refreshInfo.stage = "reread";
-                refreshInfo.error = liveScanner
-                  ? "refresh reported success but the re-read snapshot is still not fresh"
-                  : "refresh reported success but nifty:flow:latest could not be re-read";
-              }
-            }
-          }
-        }
-        const refreshedNow = Boolean(refreshInfo?.attempted && refreshInfo.ok);
-
-        // 3. Fuse TradingView v4.3 Signal with Live 22-Strike Option Chain
-        const nowMs = deps.now();
-        const fusedVerdict = fuseChartWithOptionChain(payload, liveScanner, nowMs);
-        // IV shadow (measurement only; read by the scorecard, never by any decision below).
-        fusedVerdict.ivShadow = ivShadowFromSnapshot(liveScanner);
-        // Hold shadow (same: measurement only), taken before the staleness and one-position checks below.
-        fusedVerdict.flowShadow = flowShadowOf(liveScanner, fusedVerdict.decision, getSynergyPcrVetoConfig());
-        // T1 against today's likely range: a Telegram line and a stored field, read by no decision.
-        if (isActionable) fusedVerdict.dayRange = dayRangeNote(liveScanner?.dayType, fusedVerdict.target1Price, istDate);
-
-        // 4. Enforce Baseline Paper Trading Policy (Traps & High-Conviction Synergy)
-        const snapshotAgeSec = fusedVerdict.liveOptionChainMetrics.snapshotAgeSec;
-        const isSnapshotStale = !liveScanner || snapshotAgeSec === null || snapshotAgeSec > maxAgeSec;
-
-        if (isActionable) {
-          const sourceLabel = liveScanner ? describeSnapshotSource(liveScanner, refreshedNow) : "none";
-          fusedVerdict.liveOptionChainMetrics.snapshotSource = liveScanner?.snapshotSource || null;
-          fusedVerdict.snapshotProvenance = liveScanner
-            ? `${sourceLabel} · age ${snapshotAgeSec === null ? "unknown" : `${snapshotAgeSec}s`}`
-            : "missing";
-          if (refreshInfo) {
-            fusedVerdict.snapshotRefresh = refreshInfo;
-            if (refreshInfo.attempted && !refreshInfo.ok) {
-              fusedVerdict.snapshotProvenance += ` · on-demand refresh failed (${refreshInfo.error})`;
-            }
-          }
-        }
-
-        if (isActionable && isSnapshotStale) {
-          // Fail closed: never open a position without a fresh, live option-chain snapshot.
-          fusedVerdict.decision = "VETO_STALE_OPTION_CHAIN";
-          fusedVerdict.recommendedLots = 0;
-          fusedVerdict.tier = "VETOED_STALE_DATA";
-          fusedVerdict.liveOptionChainMetrics.maxAgeSec = maxAgeSec;
-          fusedVerdict.reasoning = !liveScanner
-            ? `VETOED: No live option-chain snapshot (nifty:flow:latest) available to verify ${payload.grade}. Snapshot age: unknown (missing). 0 Lots.`
-            : snapshotAgeSec === null
-            ? `VETOED: Option-chain snapshot has no snapshotAt timestamp, so its freshness cannot be verified for ${payload.grade}. Snapshot age: unknown. 0 Lots.`
-            : `VETOED: Option-chain snapshot is stale (age ${snapshotAgeSec}s > max ${maxAgeSec}s); cannot verify ${payload.grade}. 0 Lots.`;
-          if (refreshInfo?.attempted) {
-            fusedVerdict.reasoning += ` On-demand refresh attempted (${refreshInfo.durationMs}ms) and failed: ${refreshInfo.error}.`;
-          } else if (refreshInfo) {
-            fusedVerdict.reasoning += ` No on-demand refresh attempted (${refreshInfo.error}).`;
-          }
-        } else if (!isActionable) {
-          // Non-actionable signals (MEGA, SIGNAL, VBO_BREAK, SWING_BOTTOM, etc.) are informational only
-          fusedVerdict.decision = "LOG_ONLY";
-          fusedVerdict.recommendedLots = 0;
-          fusedVerdict.reasoning = `Informational ${payload.grade || "SIGNAL"} alert logged for review. Forward paper trading executes Traps and Verified Synergy.`;
-        } else {
-          // Check Single-Position Rule for Traps & Synergy. The read below only shapes the BLOCKED
-          // message; the actual lock is the atomic SET NX claim further down.
-          let activeTrade = null;
-          if (redis) {
-            try {
-              const raw = await redis.get("nifty:tv:active_trade");
-              activeTrade = typeof raw === "string" ? JSON.parse(raw) : raw;
-            } catch (e) {}
-          }
-          const blockAsActive = (t) => {
-            fusedVerdict.wouldBe = wouldBeOf(fusedVerdict); // shown in the message, read by no decision
-            fusedVerdict.decision = "BLOCKED_BY_ACTIVE_TRADE";
-            fusedVerdict.recommendedLots = 0;
-            fusedVerdict.reasoning = t
-              ? `BLOCKED: Active trade already open (${t.grade} ${t.direction} @ ${t.entryPrice}${t.id ? `, id ${t.id}` : ""}). The tested system strictly enforces one position at a time.`
-              : `BLOCKED: Another trade claimed the single-position lock at the same moment. The tested system strictly enforces one position at a time.`;
-          };
-
-          if (activeTrade && activeTrade.active) {
-            if (isBridgeOwned(activeTrade)) await checkStuckAcceptedTrade(redis, activeTrade, deps);
-            // Close-and-flip on an opposite signal (src/positionFlip.js; off unless SIGNAL_FLIP_ENABLED).
-            const flip = evaluateFlip({ activeTrade, fused: fusedVerdict });
-            let flipped = false;
-            if (flip.action === "FLIP") {
-              const closed = await closeTradeForSignal({ redis, trade: activeTrade, reason: "FLIP", exitPrice: fusedVerdict.entryPrice, note: `Flipped to ${fusedVerdict.grade} ${fusedVerdict.direction}.`, deps });
-              fusedVerdict.flip = { action: closed.ok ? "FLIPPED" : "FLIP_FAILED", closedTradeId: activeTrade.id ?? null, via: closed.via, reason: closed.ok ? flip.reason : closed.reason };
-              flipped = closed.ok;
-            } else if (flip.action === "REFUSE_FLIP") {
-              fusedVerdict.flip = { action: "FLIP_REFUSED", closedTradeId: null, reason: flip.reason, wouldHaveBeen: fusedVerdict.decision };
-            }
-            if (!flipped) {
-              blockAsActive(activeTrade);
-              if (fusedVerdict.flip) fusedVerdict.reasoning += ` Flip ${fusedVerdict.flip.action === "FLIP_FAILED" ? "failed" : "refused"}: ${fusedVerdict.flip.reason}.`;
-            }
-          }
-          if (fusedVerdict.decision.startsWith("EXECUTE") && (!activeTrade || !activeTrade.active || fusedVerdict.flip?.action === "FLIPPED")) {
-            const isHtf = fusedVerdict.timeframe === "125" || fusedVerdict.timeframe === "D" || Number(fusedVerdict.timeframe) >= 60 || fusedVerdict.grade?.includes("SYNERGY");
-            const activeTtl = isHtf ? 604800 : 28800; // 7 days for 125m/Daily/Synergy, 8 hours for 15m intraday
-            const activeData = {
-              active: true,
-              grade: fusedVerdict.grade,
-              direction: fusedVerdict.direction,
-              timeframe: fusedVerdict.timeframe,
-              swingTimeframe: fusedVerdict.swingTimeframe,
-              entryPrice: fusedVerdict.entryPrice,
-              stopLoss: fusedVerdict.stopLoss,
-              riskPoints: fusedVerdict.riskPoints,
-              target1Price: fusedVerdict.target1Price,
-              target2Price: fusedVerdict.target2Price,
-              target1Dist: fusedVerdict.target1Dist,
-              target2Dist: fusedVerdict.target2Dist,
-              timestamp: fusedVerdict.timestamp,
-              istTime: fusedVerdict.istTime,
-            };
-            const bridgeConfig = getFlowBridgeConfig();
-            const dispatchPlanned = shouldDispatch(bridgeConfig, fusedVerdict);
-            const tradeId = deps.newTradeId(nowMs);
-            activeData.id = tradeId;
-            if (dispatchPlanned) activeData.execution = { status: "PENDING", at: new Date(nowMs).toISOString() };
-
-            // Atomic single-position claim: exactly one of several concurrent alerts gets "OK".
-            let claim = "NO_REDIS";
-            if (redis) {
-              try {
-                const r = await redis.set("nifty:tv:active_trade", JSON.stringify(activeData), { nx: true, ex: activeTtl });
-                claim = r === "OK" ? "CLAIMED" : "TAKEN";
-              } catch (e) {
-                claim = "ERROR";
-              }
-            }
-
-            if (claim === "TAKEN") {
-              let holder = null;
-              try {
-                holder = parseMaybeJson(await redis.get("nifty:tv:active_trade"));
-              } catch (e) {}
-              blockAsActive(holder);
-            } else {
-              fusedVerdict.tradeId = tradeId;
-              ackInfo.tradeId = tradeId; // reported in an early TradingView ack (no effect on the decision)
-              if (dispatchPlanned) {
-                if (claim !== "CLAIMED") {
-                  // Without a held lock a real order could double up: never dispatch.
-                  fusedVerdict.execution = {
-                    status: "NOT_EXECUTED",
-                    outcome: "NOT_SENT",
-                    reason: `not dispatched: position lock unavailable (${claim === "NO_REDIS" ? "Redis not configured" : "Redis error"})`,
-                    mode: null,
-                    orderRef: null,
-                    at: new Date(deps.now()).toISOString(),
-                  };
-                  try {
-                    await deps.sendText(`⚠️ *APPROVED BUT NOT EXECUTED* · \`${fusedVerdict.grade}\` · Trade ID \`${tradeId}\`\n• *Reason:* ${fusedVerdict.execution.reason}`);
-                  } catch (e) {}
-                } else {
-                  fusedVerdict.execution = await runBridgeDispatch({
-                    redis,
-                    config: bridgeConfig,
-                    fused: fusedVerdict,
-                    activeData,
-                    activeTtl,
-                    deps,
-                    requestStartMs,
-                  });
-                }
-              }
-            }
-          }
-        }
-
-        // 5. Persist Fused Signal to Upstash Redis (Daily List + Master Archive)
-        // Diagnostics: how TradingView was answered (mode NOT_YET = still inside the ack deadline).
-        fusedVerdict.tvAck = { mode: ackState.mode || "NOT_YET", elapsedMs: ackState.elapsedMs ?? null, deadlineMs: ackState.deadlineMs ?? null, waitUntil: ackState.waitUntil ?? null, coldStart, persistedAfterMs: Date.now() - requestStartMs };
-        const signalKey = `nifty:tv:signals:${istDate}`;
-        const archiveKey = "nifty:tv:signals:master_archive";
-        if (redis) {
-          try {
-            await Promise.all([
-              redis.lpush(signalKey, JSON.stringify(fusedVerdict)),
-              redis.ltrim(signalKey, 0, 99),
-              redis.lpush(archiveKey, JSON.stringify(fusedVerdict)),
-              redis.ltrim(archiveKey, 0, 999), // Keep up to 1,000 historical signals forever
-              redis.set("nifty:tv:latest_signal", JSON.stringify(fusedVerdict), { ex: 86400 }),
-            ]);
-          } catch (e) {
-            await redisRestSet("nifty:tv:latest_signal", fusedVerdict, 86400);
-          }
-        } else {
-          await redisRestSet("nifty:tv:latest_signal", fusedVerdict, 86400);
-        }
-
-        // 6. Fire Telegram Notification (with the open overnight carry, if any, for visibility only).
-        if (isActionable) {
-          const openCarry = await readOpenCarry(redis);
-          if (openCarry) fusedVerdict.openCarry = openCarry;
-        }
-        await sendTelegramAlert(fusedVerdict);
-
-        // Scorecard (measurement only): the signal as received and decided, after every decision above.
-        if (isActionable) {
-          await scRecord(redis, buildSignalEvent(fusedVerdict, deps.now()));
-        }
-
-        // 7. Scanner-blind watchdog (live market hours only; deduped once per outage).
-        if (isLiveMarket === null) {
-          try {
-            isLiveMarket = await deps.isLiveMarket();
-          } catch (e) {
-            isLiveMarket = false;
-          }
-        }
-        const watchdog = await runWebhookWatchdog({
-          redis,
-          // Actionable alerts only ever read nifty:flow:latest; for others the snapshot may be the
-          // un-stamped session payload, so let the watchdog re-read nifty:flow:latest itself.
-          snapshotAt: Number(liveScanner?.snapshotAt) > 0 ? liveScanner.snapshotAt : (isActionable ? null : undefined),
-          isLiveMarket,
-          lastError: refreshInfo?.attempted && !refreshInfo.ok ? refreshInfo.error : null,
-          deps,
-        });
-
-        return res.status(200).json({
-          ok: true,
-          decision: fusedVerdict.decision,
-          recommendedLots: fusedVerdict.recommendedLots,
-          fusedVerdict,
-          watchdog: watchdog.status,
-        });
-      } catch (err) {
-        console.error("[tv-webhook] Error processing TradingView alert:", err);
-        return res.status(500).json({ error: "Internal Server Error", details: err.message });
-      }
-    };
     return await runWithAckDeadline({
       res,
-      run: runPipeline,
+      run: (out) => processSignal({ res: out, payload, redis, istDate, requestStartMs, coldStart, ackInfo, ackState }),
       requestStartMs,
       deadlineMs: getTvAckDeadlineMs(),
       getWaitUntil: getWebhookDeps().getWaitUntil,

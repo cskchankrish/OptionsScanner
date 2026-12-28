@@ -42,6 +42,7 @@ by hand once you have checked the broker:
 | `FLOW_BRIDGE_DECISIONS` | Comma-separated decision allow-list. Default `EXECUTE_TIER1_SCOUT,EXECUTE_HIGH_CONVICTION_SYNERGY,EXECUTE_MODERATE_SYNERGY` (moderate added 27-Nov-2026). The Algo must allow the same decisions (`flow_bridge.allowed_decisions`). |
 | `FLOW_BRIDGE_TIMEOUT_MS` | Upper bound for the dispatch call. Default 3000, clamped to 1000..5000. |
 | `FLOW_BRIDGE_FILL_WAIT_SEC` | Seconds an `ACCEPTED` trade may wait for ENTRY_FILLED or ENTRY_FAILED before the one-time "no fill report" alert. Default 120. |
+| `SYNERGY_WAIT_FOR_TURN` | `true` makes a synergy wait for a dip and a 5-minute turn before its order (see below). Anything else means off. |
 | `TV_WEBHOOK_SECRET` | Existing secret. The Algo's sync-back must carry it. |
 
 The bridge is enabled only when the flag is `true` **and** both the URL and the secret are set.
@@ -90,6 +91,27 @@ The bridge is enabled only when the flag is `true` **and** both the URL and the 
     limit, and an approved signal against a one-sided positioning reading (bear with longs > 90%, bull
     with longs < 10%) entered once that eases. 60-minute limit, dropped if the stop or T1 is touched
     first. It never holds or sends an order.
+- **Synergy entry timing (28-Dec-2026, `src/waitForTurn.js`, off unless `SYNERGY_WAIT_FOR_TURN=true`).** An
+  approved 15-minute `SYNERGY_BULL` / `SYNERGY_BEAR` is not ordered at the signal candle. For a buy (a sell is
+  the mirror image; the stop, T1 and T2 never move):
+  1. From 10:00 on, the top of the 10:00 range (`dayFixed.band50`) must be at least 1.5 stop distances away,
+     otherwise `SKIP_NO_ROOM`. Also skipped: a stop over 120 points, no time left before 15:15, bad levels.
+  2. `WAIT_FOR_TURN` (0 lots, no lock): price must come back by 0.2 of the stop distance, then a later 5-minute
+     candle must close above the high of the candle before it, within 60 minutes and not past 15:15.
+  3. At that close the signal goes through **every check above again** (option chain, PCR, freshness, position
+     lock) with `entry` = the close, and is ordered once.
+  4. Dropped with one Telegram message (`WAIT_CANCELLED`) if price touches the stop or T1 first, the turn is more
+     than 120 points from the stop, the time runs out, the candles do not arrive, or a `SIGNAL_NEGATED` alert says
+     the signal no longer holds on the final futures data.
+  - The order leaves about 25 to 30 seconds after the turn candle closes (the VM pushes at hh:mm:20). The Algo still
+    refuses it when spot is more than 10 points from `entry`: about 1 turn in 14 at the pace of Nov to Dec 2026.
+  - The VM's minute push must carry `upstox.candles5` (`{ date, bars: [[start minute, open, high, low, close]] }`,
+    finished candles only; nifty-algo `live/chain_collector.py`). Without it no waiting synergy is ever ordered,
+    so the VM part goes live first.
+  - A newer synergy replaces the waiting one. While a trade is open a synergy is blocked, at the signal and at the
+    turn; it never closes and flips a trade. Traps and the overnight carry do not wait.
+  - Turned off, a signal that is still waiting is not ordered. `GET /api/tv-webhook?status=1` shows
+    `waitForTurn: { enabled, waiting }`.
 - The scanner **never retries automatically**. A manual resend with the same `id` is safe because
   the Algo answers `duplicate`.
 
