@@ -56,6 +56,7 @@ import { saveSwingDay } from "../src/swingLevels.js";
 import { holdEodAfterWindow } from "../src/eodHold.js";
 import { dailyAlertMinute, dispatchDailyAlerts, dailyAlertSwitches } from "../src/dailyAlerts.js";
 import { stepOpeningRange } from "../src/dayBias.js";
+import { computeDayPlan, planTelegramLine } from "../src/dayPlan.js";
 import {
   timelineStoreMode, isoOfDateKey, tlHashKey, tlBackfillHashKey, TL_TTL_SEC, readHashTicks, readHashMissing,
   writeHashTicks, readDayTimeline, ticksToWrite, stripTimelineForStore,
@@ -3515,8 +3516,8 @@ export async function buildPositioning({ nseBundle, rows, spot, expiry, date, mi
         if (step.doc && fixed.status === "OK") step.doc.dayFixed = fixed;
         if (step.doc || doc?.dayFixed || fixed.status !== "OK") out.dayFixed = fixed; // never show one that was not saved
       } catch (e) { /* display only */ }
-      // The opening range as NSE's official high and low stood at 09:30, for the prevailing-trend
-      // panel (src/dayBias.js). Same document, no extra Redis calls. Display only.
+      // The opening range as NSE's official high and low stood at 09:30, for the day view
+      // (src/dayBias.js, src/dayPlan.js). Same document, no extra Redis calls. Display only.
       try {
         const q = nseBundle?.allIndices?.data?.[0] || {};
         const or = stepOpeningRange({ saved: doc?.openRange, date, minutes, spot, high: q.high, low: q.low, open: q.open });
@@ -4139,6 +4140,20 @@ async function refreshLiveSnapshotCore({
             tracker: turnTracker,
             istDateStr: getISTIsoDateStr(),
             deps: { ...alertDeps, get: (k) => redisRestGet(k), set: (k, v, ttl) => redisRestSet(k, v, ttl) },
+            // The day view (src/dayPlan.js): the 10:00 plan and headline, and whether this turn agrees.
+            // Read only when an alert goes out: one extra GET per alert, for the 09:30 range and 10:00
+            // plan. A failed read leaves the lines out; it never says a plan is missing.
+            dayView: async () => {
+              const doc = await redisRestGet(positioningKey(getISTIsoDateStr(), expiryDate));
+              if (!doc) return null;
+              return planTelegramLine(computeDayPlan({
+                timeline,
+                nowMins: getISTMinutes(),
+                date: getISTIsoDateStr(),
+                official: doc.openRange,
+                dayFixed: doc.dayFixed,
+              }), turnTracker);
+            },
           });
         }
       } catch (e) {

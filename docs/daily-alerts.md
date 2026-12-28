@@ -11,7 +11,8 @@ carry or Algo order.
   reading is the final result, and it is sent once, between 14:45 and 15:00.
 - **Why not earlier.** On 1,219 sessions (Jan-2022 to 11-Dec-2026) the label changed about 2.3 times a
   day between 10:15 and 14:30, and on 43% of days it changed three or more times. A "same label twice
-  in a row" rule would have called Trend by about 13:00 (median), but wrongly 27% of the time.
+  in a row" rule would have called Trend by about 13:00 (median), but 28% of those did not end as trend
+  days. The 10:00 plan in `docs/prevailing-trend.md` is the early answer, with the level where it fails.
 - **How good it is.** Walk-forward (each year scored by a model trained only on earlier years): a 14:30
   reading of Trend ended as a trend day 77% of the time, a reading of Range 7%, against 33% for any day.
 - **What it is not.** A direction call. After a move of half a VIX day or more, the rest of the day went
@@ -39,6 +40,24 @@ carry or Algo order.
   falls among the 25 large-drop days. Across the history the pattern was followed by fewer falls than
   an ordinary up day, not more. Every message carries these numbers and ends "Information only — not
   advice and not a trade signal."
+- **Pairing it with futures does not turn it into a signal** (checked 28-Dec-2026). NSE bhavcopy, 2009 to
+  4-Dec-2026, expiry days left out: 2,066 up days, 293 of them with the PCR down 2% or more. There are
+  more days than in the table above because the first day of each new weekly expiry is included.
+
+  | The pattern, and also | Days | Next day down | Same days without the PCR fall |
+  |---|---|---|---|
+  | Nothing else | 293 | 39% | 45% |
+  | Short build-up or long unwinding earlier in the week | 116 | 43% | 43% |
+  | Short build-up or long unwinding the day before | 83 | 46% | 45% |
+  | The same on 2 of the last 3 days | 84 | 46% | 46% |
+  | Short covering on the day | 68 | 50% | 45% |
+  | Long build-up on the day | 148 | 34% | 44% |
+  | Close below the 20-day average | 72 | 50% | 47% |
+
+  Twelve pairings were tried. None made a next-day fall clearly more likely than on the same kind of day
+  without the PCR drop. Short covering looked best at 50%, but that came from 2009-17 (60%); in 2018-26 it
+  was 44%. Over the next three days the results leaned the other way, if anything. Nothing was added to
+  the alert.
 
 ## Once a day, retries and switches
 

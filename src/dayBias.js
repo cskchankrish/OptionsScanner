@@ -1,7 +1,7 @@
 /**
- * Prevailing trend for the day (owner request, 27-Dec-2026): one reading that holds until an
- * important level breaks, instead of a label that flips with every new high or low. DISPLAY ONLY:
- * nothing reads it back; no Telegram, no decision, never sent to the Algo.
+ * The morning read of the day view (src/dayPlan.js, owner 28-Dec-2026), before the 10:00 plan. First
+ * built on 27-Dec as the prevailing trend for the whole day; from 10:00 the day plan replaces it.
+ * DISPLAY ONLY, plus one line in the Turn Tracker Telegram: no decision, never sent to the Algo.
  *
  * Price reference: the opening range, Nifty spot 09:15-09:30. The trend is set by the first 5-minute
  * close more than 0.05% beyond one side and holds until a 5-minute close as far beyond the OTHER side
@@ -28,8 +28,6 @@ export const BREAK_BUFFER = 0.0005; // 0.05% of price, about 13 points at 25,500
 export const CASH_CLOSE = 930; // 15:30: later readings are the closing auction, not continuous trading
 const MIN_OR_TICKS = 8; // of the 15 one-minute readings
 const MAX_FIRST_TICK = 557; // the range must start by 09:17
-
-export const BIAS_TESTED = Object.freeze({ sessions: 1219, setPct: 96, setBy1030Pct: 73, changesPerDay: 0.28, dayAgreePct: 78, restAgreePct: 55 });
 
 const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -92,19 +90,28 @@ function usableOfficial(official, readHi, readLo) {
 }
 
 /**
+ * The session's real one-minute readings, oldest first. Placeholders (synthetic) and the points the page
+ * draws across a gap (isLiveTick: false) are left out; live, so is anything later than the clock.
+ */
+export function readTicks(timeline, live = null) {
+  const byMin = new Map();
+  for (const p of Array.isArray(timeline) ? timeline : []) {
+    if (!p || p.synthetic === true || p.isLiveTick === false) continue;
+    const m = Number(p.minutes), s = Number(p.spot);
+    if (!Number.isInteger(m) || !(s > 0) || m < OR_FROM || m > CASH_CLOSE || (live !== null && m > live)) continue;
+    byMin.set(m, s); // a later reading of the same minute wins
+  }
+  return [...byMin.entries()].map(([m, s]) => ({ m, s })).sort((a, b) => a.m - b.m);
+}
+
+/**
  * @param {{ timeline: Array<{minutes, spot, synthetic?}>, nowMins?: number, quadrant?: string, lean?: string,
  *   official?: { status, high, low } }} i  official: the saved 09:30 range (stepOpeningRange)
  * @returns {{ status: "OK"|"FORMING"|"INSUFFICIENT_DATA"|"NO_DATA", ... }}
  */
 export function computeDayBias({ timeline, nowMins = null, quadrant = null, lean = null, official = null } = {}) {
-  const byMin = new Map();
-  for (const p of Array.isArray(timeline) ? timeline : []) {
-    if (!p || p.synthetic === true) continue;
-    const m = Number(p.minutes), s = Number(p.spot);
-    if (!Number.isInteger(m) || !(s > 0) || m < OR_FROM || m > CASH_CLOSE) continue;
-    byMin.set(m, s); // a later reading of the same minute wins
-  }
-  const ticks = [...byMin.entries()].map(([m, s]) => ({ m, s })).sort((a, b) => a.m - b.m);
+  const live = Number.isFinite(nowMins) ? nowMins : null;
+  const ticks = readTicks(timeline, live);
   if (!ticks.length) return { status: "NO_DATA", message: "Waiting for today's first prices." };
   const last = ticks[ticks.length - 1];
   const orTicks = ticks.filter((t) => t.m < OR_TO);
@@ -114,12 +121,11 @@ export function computeDayBias({ timeline, nowMins = null, quadrant = null, lean
   const span = { from: hhmm(OR_FROM), to: hhmm(OR_TO) };
   const range = off ? { ...off, ...span, source: "official" } : orTicks.length ? { high: readHi, low: readLo, ...span, source: "readings" } : null;
   const now = { price: r1(last.s), time: hhmm(last.m) };
-  const live = Number.isFinite(nowMins) ? nowMins : null;
   if (last.m < OR_TO && (live === null || live < OR_TO)) {
     return { status: "FORMING", range: range && { ...range, high: r1(range.high), low: r1(range.low) }, ...now, message: "The opening range (09:15–09:30) is still forming." };
   }
   if (!range || (!off && (orTicks.length < MIN_OR_TICKS || orTicks[0].m > MAX_FIRST_TICK))) {
-    return { status: "INSUFFICIENT_DATA", ...now, message: "The opening range (09:15–09:30) was not recorded fully today, so no prevailing trend is set." };
+    return { status: "INSUFFICIENT_DATA", ...now, message: "The opening range (09:15–09:30) was not recorded fully, so there is no morning read." };
   }
   // 5-minute closes from 09:30: the last reading inside each bar; a bar counts once a later reading
   // exists (or, live, once its end has passed).
@@ -170,12 +176,4 @@ function describe(o) {
   const other = o.bias === "BEARISH" ? "above" : "below";
   const back = o.inside ? " Price is back inside the opening range, but the trend holds." : "";
   return `Likely ${o.bias.toLowerCase()} since ${o.since}: a 5-minute close ${word} the opening range ${rng}.${back} It holds until a 5-minute close ${other} ${n(o.flipLevel)}.`;
-}
-
-/** How a Turn Tracker reading relates to the prevailing trend (display text), or null. */
-export function turnRelation(bias, tracker) {
-  if (!bias?.bias || !tracker || tracker.status !== "OK" || !tracker.stage || tracker.stage === "NO_TURN" || !tracker.direction) return null;
-  return tracker.direction === bias.bias
-    ? "in the direction of the prevailing trend"
-    : `a counter-move against the ${bias.bias.toLowerCase()} trend; the trend holds unless ${Math.round(bias.flipLevel).toLocaleString("en-IN")} breaks`;
 }

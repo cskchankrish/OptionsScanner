@@ -26,7 +26,7 @@ import { WeeklyAstroGrid } from "./WeeklyAstroGrid.jsx";
 import { DataQualityStrip, PanelDataMarker } from "./DataQualityStrip.jsx";
 import { TurnTrackerPanel, TurnRadarRow } from "./TurnTrackerPanel.jsx";
 import { DayBiasPanel } from "./DayBiasPanel.jsx";
-import { computeDayBias, turnRelation } from "./dayBias.js";
+import { computeDayPlan, planRelation } from "./dayPlan.js";
 import { OfficialClosePanel } from "./OfficialClosePanel.jsx";
 import { PositioningPanel } from "./PositioningPanel.jsx";
 import { EodVerdictCard } from "./EodVerdictCard.jsx";
@@ -1664,7 +1664,11 @@ export function NiftyFlowView({ t, isDark }) {
 
     // Check local storage to merge past points collected during the day (ONLY for default/near expiry)
     const isNearOrAuto = activeTab === "auto" || activeTab === "near" || activeTab === "today" || !activeTab || data.expiryDate === data.rollover?.nearExpiry;
-    if (isNearOrAuto) {
+    // Before the open the payload is still the last session. Kept under today's date, its prices would
+    // fill any minute the server misses this morning, so nothing is stored and an earlier copy is dropped.
+    if (isNearOrAuto && !sessionStatus.isAutoActive && nowMins < openMins) {
+      try { localStorage.removeItem(`nifty_timeline_v2_${todayKey}`); } catch (e) { /* storage blocked */ }
+    } else if (isNearOrAuto) {
       try {
         const stored = localStorage.getItem(`nifty_timeline_v2_${todayKey}`);
         if (stored) {
@@ -1694,7 +1698,10 @@ export function NiftyFlowView({ t, isDark }) {
       }
     }
 
-    const fullData = { ...data, intradayTimeline: finalTimeline };
+    // A refresh without the VM's NSE data carries no 10:00 plan or 09:30 range: keep the day's saved ones.
+    const istDay = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+    const keepSaved = (k) => (data[k]?.status !== "OK" && globalOiCache?.[k]?.status === "OK" && globalOiCache[k].date === istDay ? globalOiCache[k] : data[k]);
+    const fullData = { ...data, intradayTimeline: finalTimeline, dayFixed: keepSaved("dayFixed"), openRange: keepSaved("openRange") };
     globalOiCache = fullData;
     setOiData(fullData);
 
@@ -2134,17 +2141,24 @@ export function NiftyFlowView({ t, isDark }) {
         const fusion = oiData?.fusion || oiData?.eodDecision?.fusion;
         const quadrant = fusion?.quadrantInfo || (fut ? classifyFuturesQuadrant(fut) : null);
         const isBasisPos = (fut?.rawBasis || 0) >= 0;
-        // Prevailing trend (src/dayBias.js): live views pass the clock so the last 5-minute bar closes on time.
+        // Day view (src/dayPlan.js): the 10:00 plan and the headline; live views pass the clock so candles close on time.
+        // Before the open, and on closed days, the payload is still the last session: its date says whose prices these are.
         const istNow = new Date(Date.now() + 330 * 60000);
-        const dayBias = computeDayBias({
+        const istDay = istNow.toISOString().slice(0, 10);
+        const sessionDay = oiData?.isLive ? istDay : oiData?.timelineRef?.iso || oiData?.dayFixed?.date || istDay;
+        const dayView = computeDayPlan({
           timeline: oiData?.intradayTimeline,
           nowMins: oiData?.isLive ? istNow.getUTCHours() * 60 + istNow.getUTCMinutes() : null,
+          date: sessionDay,
+          today: istDay,
           quadrant: fut?.quadrantDay?.quadrant || quadrant?.quadrant || null,
           lean: oiData?.positioning?.status === "OK" ? oiData.positioning.open?.lean || null : null,
           official: oiData?.openRange || null, // NSE high/low at 09:30, saved by the server
+          dayFixed: oiData?.dayFixed || null, // the 10:00 range and plan, saved by the server
+          dayType: oiData?.dayType || null,
         });
         const tt = oiData?.turnTracker;
-        const rel = turnRelation(dayBias, tt);
+        const rel = planRelation(dayView, tt);
         const turnLine = tt?.status === "OK" && tt.stage && tt.stage !== "NO_TURN"
           ? `${tt.stageLabel}${tt.direction ? ` ${tt.direction.toLowerCase()}` : ""}${rel ? ` (${rel})` : ""}`
           : tt?.status === "OK" ? "no turn" : "";
@@ -2176,9 +2190,9 @@ export function NiftyFlowView({ t, isDark }) {
               </div>
             </div>
 
-            {/* PREVAILING TREND — primary reading (src/dayBias.js): holds until the other side of the opening
-                range breaks. TURN WATCH below is the old Turn Tracker, folded (no proven edge). Display only. */}
-            <DayBiasPanel bias={dayBias} t={t} isDark={isDark} isMobile={isMobile} />
+            {/* DAY VIEW — primary reading (src/dayPlan.js): range or trend day fixed at 10:00, and the levels that
+                change it. TURN WATCH below is the old Turn Tracker, folded (no proven edge). Display only. */}
+            <DayBiasPanel view={dayView} session={sessionDay === istDay ? null : sessionDay} t={t} isDark={isDark} isMobile={isMobile} />
             <details data-testid="turn-watch" style={{ marginBottom: 8 }}>
               <summary style={{ cursor: "pointer", fontSize: isMobile ? 11.5 : 12.5, fontWeight: 700, color: t.textSub, padding: "2px 0" }}>
                 Turn watch{turnLine ? `: ${turnLine}` : ""} <span style={{ fontWeight: 600, color: t.textMuted }}>· counter-moves from the day's high or low, no proven edge</span>
