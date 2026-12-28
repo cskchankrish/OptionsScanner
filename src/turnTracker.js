@@ -300,8 +300,10 @@ export function stopLine(stop) {
  * Telegram on entering LIKELY_TURN and on CONFIRMED, once per (direction, extreme, stage) with an
  * atomic SET NX; for the same direction and stage, a new alert only after a new extreme at least
  * minMovePct away from the last alerted one. deps = { get, set, setNx, del, send }.
+ * dayView: optional lines from the day view (src/dayPlan.js planTelegramLine), or a function returning
+ * them, called only when an alert is about to go out; if it fails the alert is sent without them.
  */
-export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnConfig(), deps }) {
+export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnConfig(), deps, dayView = null }) {
   try {
     if (!tracker || tracker.status !== "OK" || !["LIKELY_TURN", "CONFIRMED"].includes(tracker.stage)) return { status: "NO_ALERT_STAGE", sent: false };
     const dir = tracker.direction;
@@ -320,8 +322,11 @@ export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnC
     const f = tracker.futuresLeg;
     const o = tracker.optionsLeg;
     const lv = (x, name) => (x ? ` · ${name} ${x.from}→${x.to}` : "");
+    let dayLines = null;
+    try { dayLines = typeof dayView === "function" ? await dayView() : dayView; } catch (e) { dayLines = null; }
     const text = [
       `${dir === "BEARISH" ? "🔻" : "🔺"} *TURN TRACKER · ${tracker.stageLabel} ${dir}* — ${dir === "BEARISH" ? "short build-up from the high" : "long build-up from the low"}`,
+      ...(dayLines ? [dayLines] : []),
       `• *Since:* ${tracker.reference.time} ${tracker.reference.kind} at \`${tracker.reference.price}\` (NIFTY futures) → now \`${tracker.current.price}\` at ${tracker.current.time}`,
       `• *Futures leg:* \`${sgn(f.movePts, 1)} pts (${sgn(f.movePct, 2)}%)\` · OI \`${sgn(f.oiPct, 2)}%\` (${f.oiFrom} → ${f.oiTo}) · ${f.quadrant.replace(/_/g, " ")}`,
       `• *Options leg:* call writing ${fmtLots(o.callLegDelta)} (${absLots(o.callFrom)}→${absLots(o.callTo)}), put writing ${fmtLots(o.putLegDelta)} (${absLots(o.putFrom)}→${absLots(o.putTo)}) · ${o.driver}${o.dominantLeg ? ` (${o.dominantLeg})` : ""} · ΔPCR ${o.deltaPcrAtExtreme}→${o.deltaPcrNow}${lv(o.floor, "floor")}${lv(o.roof, "roof")}`,

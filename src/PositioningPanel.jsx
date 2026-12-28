@@ -34,14 +34,16 @@ function Card({ title, children, t, isDark, isMobile }) {
 const Big = ({ children, t, isMobile }) => <div style={{ fontSize: isMobile ? 17 : 19, fontWeight: 800, color: t.text, lineHeight: 1.25 }}>{children}</div>;
 const Sub = ({ children, t, isMobile }) => <div style={{ fontSize: isMobile ? 11 : 12, color: t.textSub, lineHeight: 1.45, marginTop: 4 }}>{children}</div>;
 
-const TYPE_TEXT = { TREND: "Trend day likely", RANGE: "Range day likely", UNDECIDED: "No clear day type yet", EARLY: "Too early to call" };
+// The label is shown only for the last reading (14:45). Before that the card gives the odds alone: the day
+// view above (src/dayPlan.js) is the one place that names the kind of day, so two labels never disagree.
+const TYPE_TEXT = { TREND: "Trend day likely", RANGE: "Range day likely", UNDECIDED: "No clear day type" };
 
 function DayType({ d, ...p }) {
   if (!d || d.status !== "OK") return <Card title="Trend or range?" {...p}><Sub {...p}>{d?.message || "Starts with the next live update."}</Sub></Card>;
   const dir = d.dir === "UP" ? "up" : "down";
   return (
-    <Card title={d.frozen ? `Trend or range? Last reading, ${d.at}` : "Trend or range?"} {...p}>
-      <Big {...p}>{TYPE_TEXT[d.type]}</Big>
+    <Card title={d.frozen ? `Trend or range? Last reading, ${d.at}` : "Trend or range? Live odds"} {...p}>
+      <Big {...p}>{d.frozen ? TYPE_TEXT[d.type] : d.trendPct !== null ? `Trend odds ${d.trendPct}%` : "From 10:15"}</Big>
       {d.trendPct !== null ? (
         <>
           <div role="img" aria-label={`Trend-day chance ${d.trendPct}%, normal day ${d.basePct}%`} style={{ position: "relative", height: 8, borderRadius: 4, background: p.isDark ? "#1e293b" : "#e2e8f0", margin: "8px 0 4px" }}>
@@ -50,7 +52,7 @@ function DayType({ d, ...p }) {
           </div>
           <Sub {...p}>{d.trendPct}% chance the whole day ends as a trend day. The mark is a normal day, {d.basePct}%. Later in the day this mostly sums up what has already happened.</Sub>
         </>
-      ) : <Sub {...p}>Trend odds start at 10:15. Before that they were no better than a guess.</Sub>}
+      ) : <Sub {...p}>Live odds start at 10:15. The 10:00 plan is in the day view above.</Sub>}
       <Sub {...p}>Nifty spot {d.frozen ? "was" : "is"} {sgn(d.movedPts)} pts from the open{d.frozen ? ` at ${d.at}` : ""}{d.strong ? `, a strong move. From there it went further ${dir} by the close about ${d.continuePct}% of the time, close to a coin flip` : ""}.</Sub>
       {d.frozen ? <Sub {...p}>The model stops at 14:45, so this is its last reading of the day.</Sub> : null}
     </Card>

@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { computeDayBias, gradePositioning, turnRelation, stepOpeningRange } from "../src/dayBias.js";
+import { computeDayBias, gradePositioning, stepOpeningRange } from "../src/dayBias.js";
 
 // One reading a minute from 09:15; path(m) gives the spot at minute m.
 const ticks = (to, path, from = 555) => Array.from({ length: to - from + 1 }, (_, i) => ({ minutes: from + i, spot: path(from + i) }));
@@ -92,7 +92,7 @@ test("the server saves the official range once, between 09:30 and 09:32, and onl
   assert.equal(stepOpeningRange({ ...base, minutes: 570, high: 0 }).status, "EARLY");
 });
 
-test("positioning grade and the turn relation", () => {
+test("positioning grade", () => {
   assert.equal(gradePositioning("BULLISH", "LONG_BUILDUP", "LONG").verdict, "AGREES");
   assert.equal(gradePositioning("BULLISH", "SHORT_BUILDUP", "SHORT").verdict, "DISAGREES");
   assert.equal(gradePositioning("BULLISH", "NEUTRAL_CHOP", "BALANCED").verdict, "NEUTRAL");
@@ -100,8 +100,4 @@ test("positioning grade and the turn relation", () => {
   assert.equal(gradePositioning("BEARISH", null, null).verdict, "UNKNOWN");
   assert.equal(gradePositioning(null, "LONG_BUILDUP", "LONG").verdict, "UNKNOWN");
   const bias = { bias: "BEARISH", flipLevel: 25463 };
-  assert.equal(turnRelation(bias, { status: "OK", stage: "EARLY", direction: "BULLISH" }), "a counter-move against the bearish trend; the trend holds unless 25,463 breaks");
-  assert.equal(turnRelation(bias, { status: "OK", stage: "CONFIRMED", direction: "BEARISH" }), "in the direction of the prevailing trend");
-  assert.equal(turnRelation(bias, { status: "OK", stage: "NO_TURN" }), null);
-  assert.equal(turnRelation({ bias: null }, { status: "OK", stage: "EARLY", direction: "BULLISH" }), null);
 });

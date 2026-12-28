@@ -41,10 +41,46 @@ export const TREND_BASE_RATE = 0.33;
 const fin = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : NaN);
 const r1 = (v) => Math.round(v * 10) / 10;
 
+const featuresOf = (price, open, high, low, vix) => {
+  const sigma = (price * vix) / 100 / Math.sqrt(252);
+  return {
+    sigma,
+    x: Math.min(4, Math.max(0.15, (high - low) / sigma)),
+    mv: Math.min(4, Math.abs(price - open) / sigma),
+    body: Math.abs(price - open) / (high - low),
+  };
+};
+
+/** Between two tested times: a straight line between their two answers. */
+function evalBetween(t, f) {
+  const M = DAY_TYPE_MODEL;
+  const hi = M.findIndex((m) => m.t >= t);
+  if (hi === -1) return evalAt(M[M.length - 1], f);
+  if (hi === 0 || M[hi].t === t) return evalAt(M[hi], f);
+  const a = evalAt(M[hi - 1], f);
+  const b = evalAt(M[hi], f);
+  const w = (t - M[hi - 1].t) / (M[hi].t - M[hi - 1].t);
+  return Object.fromEntries(Object.keys(a).map((k) => [k, a[k] + (b[k] - a[k]) * w]));
+}
+
 function evalAt(m, { sigma, x, mv, body }) {
   const base = m.band[0] + m.band[1] * Math.log(x);
   const z = m.trend[0] + m.trend[1] * mv + m.trend[2] * x + m.trend[3] * body;
   return { k50: sigma * Math.exp(base + m.q50), k80: sigma * Math.exp(base + m.q80), p: 1 / (1 + Math.exp(-z)), cont: m.cont };
+}
+
+/**
+ * Trend-day odds (0-1) at any time from 09:45 to 14:45, without computeDayType's 10:15 start. The 10:00
+ * day plan uses it (src/dayPlan.js): walk-forward on 972 days (2023-26), odds under 33% at 10:00 ended
+ * as trend days 23% of the time, odds of 42% or more 50%, against 32% for any day.
+ * @returns {number|null}
+ */
+export function trendOddsAt(t, { price, open, high, low, vix } = {}) {
+  const P = fin(price), O = fin(open), V = fin(vix);
+  if (!(t >= DAY_TYPE_FROM_MIN && t <= DAY_TYPE_TO_MIN) || !(P > 0) || !(O > 0) || !(V >= 5 && V <= 100)) return null;
+  const h = Math.max(fin(high), P, O), l = Math.min(fin(low), P, O);
+  if (!Number.isFinite(h) || !Number.isFinite(l) || !(h > l)) return null;
+  return evalBetween(t, featuresOf(P, O, h, l, V)).p;
 }
 
 /**
@@ -65,25 +101,9 @@ export function computeDayType(i = {}) {
   const low = Math.min(fin(i.low), price, open);
   if (!Number.isFinite(high) || !Number.isFinite(low) || !(high > low)) return { status: "NO_DATA", message: "Waiting for today's open, high and low." };
 
-  const sigma = (price * vix) / 100 / Math.sqrt(252);
-  const f = {
-    sigma,
-    x: Math.min(4, Math.max(0.15, (high - low) / sigma)),
-    mv: Math.min(4, Math.abs(price - open) / sigma),
-    body: Math.abs(price - open) / (high - low),
-  };
-  // Between two tested times: a straight line between their two answers.
-  const M = DAY_TYPE_MODEL;
-  const hi = M.findIndex((m) => m.t >= t);
-  let e;
-  if (hi === -1) e = evalAt(M[M.length - 1], f);
-  else if (hi === 0 || M[hi].t === t) e = evalAt(M[hi], f);
-  else {
-    const a = evalAt(M[hi - 1], f);
-    const b = evalAt(M[hi], f);
-    const w = (t - M[hi - 1].t) / (M[hi].t - M[hi - 1].t);
-    e = Object.fromEntries(Object.keys(a).map((k) => [k, a[k] + (b[k] - a[k]) * w]));
-  }
+  const f = featuresOf(price, open, high, low, vix);
+  const e = evalBetween(t, f);
+  const sigma = f.sigma;
   const trendReady = t >= TREND_FROM_MIN;
   const type = !trendReady ? "EARLY" : e.p >= TREND_LIKELY ? "TREND" : e.p <= RANGE_LIKELY ? "RANGE" : "UNDECIDED";
   return {
