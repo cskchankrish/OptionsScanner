@@ -101,7 +101,10 @@ The bridge is enabled only when the flag is `true` **and** both the URL and the 
   3. At that close the signal goes through **every check above again** (option chain, PCR, freshness, position
      lock) with `entry` = the close, and is ordered once.
   4. Dropped with one Telegram message (`WAIT_CANCELLED`) if price touches the stop or T1 first, the turn is more
-     than 120 points from the stop, the time runs out, or the candles do not arrive.
+     than 120 points from the stop, the time runs out, the candles do not arrive, or a `SIGNAL_NEGATED` alert says
+     the signal no longer holds on the final futures data.
+  - The order leaves about 25 to 30 seconds after the turn candle closes (the VM pushes at hh:mm:20). The Algo still
+    refuses it when spot is more than 10 points from `entry`: about 1 turn in 14 at the pace of Nov to Dec 2026.
   - The VM's minute push must carry `upstox.candles5` (`{ date, bars: [[start minute, open, high, low, close]] }`,
     finished candles only; nifty-algo `live/chain_collector.py`). Without it no waiting synergy is ever ordered,
     so the VM part goes live first.

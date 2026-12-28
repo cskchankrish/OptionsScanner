@@ -1386,6 +1386,7 @@ async function handleSignalNegated({ redis, payload, res, istDate }) {
     try { activeTrade = parseMaybeJson(await redis.get(ACTIVE_TRADE_KEY)); } catch (e) {}
   }
   const m = negationMatchesTrade(activeTrade, payload);
+  const waitDropped = await dropNegatedWait({ redis, payload, nowMs: deps.now() }).catch(() => false);
   const record = {
     type: "SIGNAL_NEGATED",
     timestamp: new Date(deps.now()).toISOString(),
@@ -1396,8 +1397,8 @@ async function handleSignalNegated({ redis, payload, res, istDate }) {
     basisLive: payload.basisLive ?? null,
     basisFinal: payload.basisFinal ?? null,
     matchedTradeId: m.match ? activeTrade.id ?? null : null,
-    action: "LOG_ONLY",
-    reasoning: m.match ? "" : `No open trade from this signal (${m.reason}).`,
+    action: waitDropped ? "WAIT_DROPPED" : "LOG_ONLY",
+    reasoning: m.match ? "" : waitDropped ? "The signal was still waiting for its turn: dropped, no order was sent." : `No open trade from this signal (${m.reason}).`,
   };
   if (m.match) {
     if (!config.negationExitEnabled) {
@@ -2260,6 +2261,8 @@ export async function notifyCandidateVerdict({ redis, record, payload, istDate, 
 // ── Entry timing for synergies (src/waitForTurn.js; off unless SYNERGY_WAIT_FOR_TURN is "true") ──
 const WAIT_TTL_SEC = 3 * 3600; // the wait itself is at most an hour
 const WAIT_DONE_TTL_SEC = 86400;
+// A turn found later than this into a request is left to the next minute's push: too little time to order safely.
+const WAIT_ORDER_START_BY_MS = 7000;
 
 /** An approved synergy gets no order now: it is left out, or stored until its dip and turn. Mutates `fused`. */
 async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
@@ -2269,14 +2272,21 @@ async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
   if (plan.decision === "WAIT_FOR_TURN") {
     const { secret, ...tv } = payload; // the secret is never stored
     const id = `${date}:${plan.wait.from}:${fused.grade}`; // the same alert sent twice is one signal
+    const skip = (decision, reasoning) => Object.assign(plan, { decision, reasoning });
     try {
       const old = parseMaybeJson(await redis.get(WAIT_KEY));
-      await redis.set(WAIT_KEY, JSON.stringify({ id, tv, wait: plan.wait }), { ex: WAIT_TTL_SEC });
-      if (old?.wait?.date === date && old.id !== id) fused.replaces = `${clockOf(old.wait.from)} ${old.wait.dir === "LONG" ? "buy" : "sell"}`;
+      const other = old?.wait?.date === date && old.id !== id ? old.wait : null;
+      if (await redis.get(WAIT_DONE_PREFIX + id)) skip("SKIP_REPEATED", "The same alert came again; this signal was already ordered or dropped.");
+      else if (other?.from > plan.wait.from) skip("SKIP_OLDER", `The alert came late: the newer ${clockOf(other.from)} signal is already waiting.`);
+      else {
+        await redis.set(WAIT_KEY, JSON.stringify({ id, tv, wait: plan.wait }), { ex: WAIT_TTL_SEC });
+        if (other) fused.replaces = `${clockOf(other.from)} ${other.dir === "LONG" ? "buy" : "sell"}`;
+      }
     } catch (e) {
       console.error("[wait-for-turn] the signal could not be stored:", e?.message || e);
-      plan.decision = "SKIP_NOT_STORED";
-      plan.reasoning = "The signal could not be stored, so its turn cannot be watched.";
+      skip("SKIP_NOT_STORED", "The signal could not be stored, so its turn cannot be watched.");
+      // Only the answer may have been lost: the marker keeps a signal reported as skipped from ever being ordered.
+      try { await redis.set(WAIT_DONE_PREFIX + id, "NOT_STORED", { nx: true, ex: WAIT_DONE_TTL_SEC }); } catch (e2) {}
     }
   }
   fused.decision = plan.decision;
@@ -2285,12 +2295,42 @@ async function holdForTurn({ redis, payload, fused, dayFixed, nowMs }) {
   fused.wait = plan.wait;
 }
 
+/** Removes the waiting signal. False when a newer one has taken its place. */
 async function dropWaiting(redis, id) {
-  if (parseMaybeJson(await redis.get(WAIT_KEY))?.id === id) await redis.del(WAIT_KEY);
+  if (parseMaybeJson(await redis.get(WAIT_KEY))?.id !== id) return false;
+  await redis.del(WAIT_KEY);
+  return true;
+}
+
+/** Ends a wait for good. True for the one run that writes the marker, so a signal can never be ordered twice. */
+async function settleWait(redis, id, outcome) {
+  const first = (await redis.set(WAIT_DONE_PREFIX + id, outcome, { nx: true, ex: WAIT_DONE_TTL_SEC })) === "OK";
+  try {
+    return (await dropWaiting(redis, id)) && first;
+  } catch (e) {
+    return first; // no other run can act on it any more, so a store error must not stop this one
+  }
+}
+
+async function reportDropped({ redis, rec, snapshot, nowMs, reasoning }) {
+  const fused = { ...fuseChartWithOptionChain(rec.tv, snapshot, nowMs), decision: "WAIT_CANCELLED", recommendedLots: 0, reasoning, wait: rec.wait };
+  await getWebhookDeps().sendText(formatTelegramAlert(fused));
+  await storeSignal(redis, rec.wait.date, fused);
+}
+
+/** SIGNAL_NEGATED for a synergy that is still waiting: it is dropped. False when the alert is about another signal. */
+async function dropNegatedWait({ redis, payload, nowMs }) {
+  if (!redis || !payload.t || !waitForTurnEnabled()) return false;
+  const rec = parseMaybeJson(await redis.get(WAIT_KEY));
+  if (!rec?.wait || rec.tv.t !== payload.t || rec.tv.grade !== payload.negates) return false;
+  if (!(await settleWait(redis, rec.id, "NEGATED"))) return false;
+  await reportDropped({ redis, rec, snapshot: await readFlowSnapshot(redis), nowMs, reasoning: "On the final futures data the signal no longer holds." });
+  return true;
 }
 
 /**
- * One look at the waiting synergy, on every minute's push of the finished 5-minute candles (api/poll.js).
+ * One look at the waiting synergy, on every minute's push of the finished 5-minute candles (api/poll.js; a poll
+ * without candles can only end a wait whose time is over).
  * At the turn the signal runs through processSignal like a new alert at the turn's price: fresh option chain,
  * every veto, the one-position lock, then the order. `candles`: { date, bars: [[startMin, o, h, l, c], ...] }.
  */
@@ -2314,16 +2354,11 @@ export async function stepWaitingEntry({ candles, requestStartMs }) {
     nowSec: Math.floor(((nowMs + 330 * 60000) % 86400000) / 1000),
   });
   if (r.state === "WAIT") return { status: "WAITING", dipAt: r.dipAt === null ? null : clockOf(r.dipAt) };
-
-  // The answer is final. Only the run that writes this marker acts on it, so a signal can never be ordered twice.
-  const first = await redis.set(WAIT_DONE_PREFIX + rec.id, r.why || r.state, { nx: true, ex: WAIT_DONE_TTL_SEC });
-  await dropWaiting(redis, rec.id);
-  if (first !== "OK") return { status: "DONE" };
+  if (r.state === "ENTER" && Date.now() - requestStartMs > WAIT_ORDER_START_BY_MS) return { status: "NEXT_PUSH" };
+  if (!(await settleWait(redis, rec.id, r.why || r.state))) return { status: "DONE" };
 
   if (r.state === "CANCEL") {
-    const fused = { ...fuseChartWithOptionChain(rec.tv, snapshot, nowMs), decision: "WAIT_CANCELLED", recommendedLots: 0, reasoning: r.reasoning, wait: rec.wait };
-    await storeSignal(redis, date, fused);
-    await getWebhookDeps().sendText(formatTelegramAlert(fused));
+    await reportDropped({ redis, rec, snapshot, nowMs, reasoning: r.reasoning });
     return { status: "CANCELLED", why: r.why };
   }
   const out = { status() { return this; }, json(body) { this.body = body; return this; } };

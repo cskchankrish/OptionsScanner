@@ -468,11 +468,10 @@ export function createPollHandler(overrides = {}) {
       result = { ok: false, stage: "nse", error: e?.message || String(e) };
     }
 
-    // A waiting synergy is judged on the finished 5-minute candles this push brought, against the option chain
-    // just saved. It may send the order, so it runs whether or not the refresh worked. Off: no work at all.
-    const waiting = nseBundle
-      ? await runPlanStep(() => deps.stepWaiting({ candles: pushedRaw.candles5, requestStartMs: started }), Math.max(1000, started + WAIT_STEP_DEADLINE_FROM_START_MS - deps.now()))
-      : null;
+    // A waiting synergy is judged on the finished 5-minute candles the VM's push brought, against the option chain
+    // just saved. It may send the order, so it runs whether or not the refresh worked. A poll without candles can
+    // only end a wait whose time is over, so the owner is told also when the VM has stopped. Off: no work at all.
+    const waiting = await runPlanStep(() => deps.stepWaiting({ candles: pushedRaw?.candles5, requestStartMs: started }), Math.max(1000, started + WAIT_STEP_DEADLINE_FROM_START_MS - deps.now()));
 
     if (!result?.ok) {
       const isRedis = result?.stage === "redis";

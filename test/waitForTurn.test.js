@@ -48,10 +48,22 @@ test("a sell is the exact mirror image", () => {
   assert.deepEqual(play([DIP, QUIET, TURN].map(flip), sell), { state: "ENTER", at: min("11:45"), price: 25001, risk: 49, dipAt: min("11:35") });
 });
 
+test("the dip counts from the exact level shown in the message, for a buy and for a sell", () => {
+  const touch = (dir, entry, stop, level) => W.replayTurn({ dir, entry, stop, t1: dir === "LONG" ? entry + 130 : entry - 130, from: min("11:30"), bars: W.readCandles(candles([entry, Math.max(entry, level), Math.min(entry, level), entry])) }).dipAt;
+  assert.equal(W.planWait({ fused: signal({ entryPrice: 24922.75, stopLoss: 24861.25, target1Price: 25050, target2Price: 25160 }), date: DATE, nowMin: min("11:30") }).wait.dip, 24910.45);
+  assert.equal(touch("LONG", 24922.75, 24861.25, 24910.45), min("11:35"));
+  assert.equal(touch("LONG", 24922.75, 24861.25, 24910.5), null);
+  assert.equal(touch("SHORT", 24922.75, 24984.25, 24935.05), min("11:35"));
+  assert.equal(touch("SHORT", 24922.75, 24984.25, 24935), null);
+  // and exactly 1.5 stop distances of room are enough
+  assert.equal(W.roomToRange({ dir: "LONG", entry: 24922.75, stop: 24861.25, date: DATE, dayFixed: { ...RANGE, band50: [24800, 25015] } }).room, 1.5);
+});
+
 test("dropped when the stop or T1 is touched first, the turn is too far from the stop, or the hour is over", () => {
   assert.deepEqual(play([DIP, [24988, 24990, 24950, 24985]]), { state: "CANCEL", why: "STOP", at: min("11:40"), dipAt: min("11:35") });
   assert.equal(play([[25000, 25125, 24999, 25100]]).why, "TARGET");
   assert.equal(play([[25000, 25001, 24980, 24985], [24985, 25130, 24984, 25126]]).why, "TARGET", "a turn that closes beyond T1");
+  assert.equal(play([[25000, 25001, 24980, 24985], [24985, 25126, 24984, 25060]]).why, "TARGET", "T1 was touched before the turn was complete");
   assert.equal(play([[25000, 25004, 24960, 24988], [24988, 25030, 24984, 25021]], { stop: 24900 }).why, "RISK");
   assert.deepEqual(play(Array(12).fill([25000, 25004, 24995, 25000])), { state: "CANCEL", why: "TIME", at: min("12:30"), dipAt: null });
   assert.equal(play(Array(9).fill([25000, 25004, 24995, 25000]), { from: min("14:30"), bars: Array.from({ length: 9 }, (_, i) => ({ m: min("14:30") + 5 * i, o: 25000, h: 25004, l: 24995, c: 25000 })) }).at, min("15:15"), "never past 15:15");
@@ -87,6 +99,7 @@ test("at the signal: room to the edge of the 10:00 range decides between waiting
 test("at the signal: skipped when no turn can finish by 15:15, the stop is over 120 points, or a level is missing", () => {
   assert.equal(plan({ istTime: `${DATE}T15:00` }, { nowMin: min("15:00") }).decision, "WAIT_FOR_TURN");
   assert.equal(plan({ istTime: `${DATE}T15:15` }, { nowMin: min("15:15") }).decision, "SKIP_NO_TIME");
+  assert.match(plan({ istTime: `${DATE}T11:15` }, { nowMin: min("13:00") }).reasoning, /came too late: the wait for this signal ended at 12:15/);
   assert.equal(plan({ stopLoss: 24879 }).decision, "SKIP_STOP_TOO_WIDE");
   for (const over of [{ stopLoss: null }, { target1Price: null }, { target2Price: null }, { stopLoss: 25010 }, { target1Price: 24990 }]) {
     assert.equal(plan(over).decision, "SKIP_BAD_LEVELS", JSON.stringify(over));
@@ -154,9 +167,9 @@ function run(env, fn) {
       await webhook.default({ method: "POST", body: JSON.stringify(alert({ t: `${DATE}T${hhmm}`, ...over })), query: {}, headers: {} }, res);
       return res.body;
     };
-    x.push = async (hhmm, rows, date = DATE) => {
+    x.push = async (hhmm, rows, { date = DATE, spentMs = 0 } = {}) => {
       x.now = at(hhmm, 24); fresh();
-      return webhook.stepWaitingEntry({ candles: rows && { date, bars: candles(...rows) }, requestStartMs: Date.now() });
+      return webhook.stepWaitingEntry({ candles: rows && { date, bars: candles(...rows) }, requestStartMs: Date.now() - spentMs });
     };
     x.status = async () => {
       const res = { setHeader() { return this; }, status() { return this; }, json(b) { this.body = b; return this; } };
@@ -204,9 +217,48 @@ test("on: no order at the signal; at the turn one order with the turn's price an
   // the same candles again, and the same alert sent again, never make a second order
   assert.deepEqual(await x.push("11:46", [DIP, QUIET, TURN]), { status: "NONE" });
   delete x.store["nifty:tv:active_trade"];
-  await x.alert();
-  assert.deepEqual(await x.push("11:46", [DIP, QUIET, TURN]), { status: "DONE" });
+  assert.equal((await x.alert()).decision, "SKIP_REPEATED");
+  assert.deepEqual(await x.push("11:46", [DIP, QUIET, TURN]), { status: "NONE" });
   assert.equal(x.orders.length, 1);
+}));
+
+test("a turn found with too little of the request left is ordered on the next minute's push", run(ON, async (x) => {
+  await x.alert();
+  assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN], { spentMs: 8000 }), { status: "NEXT_PUSH" });
+  assert.equal(x.orders.length, 0);
+  assert.equal((await x.push("11:46", [DIP, QUIET, TURN])).status, "TURN");
+  assert.equal(x.orders.length, 1);
+}));
+
+test("a store error after the decision never loses the order; a signal replaced meanwhile is not ordered", async (t) => {
+  const patch = (x, over) => { const real = webhook.getRedisClient(); webhook.setRedisClientForTesting({ ...real, ...over(real) }); };
+  await t.test("delete fails", run(ON, async (x) => {
+    await x.alert();
+    patch(x, () => ({ del: async () => { throw new Error("reset"); } }));
+    assert.equal((await x.push("11:45", [DIP, QUIET, TURN])).status, "TURN");
+    assert.equal((await x.push("11:46", [DIP, QUIET, TURN])).status, "DONE");
+    assert.equal(x.orders.length, 1);
+  }));
+  await t.test("replaced during the look", run(ON, async (x) => {
+    await x.alert();
+    const newer = JSON.stringify({ id: "newer", tv: {}, wait: { date: DATE } });
+    patch(x, (real) => ({ get: async (k) => { if (k === "nifty:flow:latest") x.store[W.WAIT_KEY] = newer; return real.get(k); } }));
+    assert.equal((await x.push("11:45", [DIP, QUIET, TURN])).status, "DONE");
+    assert.equal(x.orders.length, 0);
+    assert.equal(x.store[W.WAIT_KEY], newer);
+  }));
+});
+
+test("a waiting signal that no longer holds on the final data (SIGNAL_NEGATED) is dropped", run(ON, async (x) => {
+  await x.alert();
+  const other = await x.alert({ grade: "SIGNAL_NEGATED", negates: "SYNERGY_BULL", t: `${DATE}T11:15` });
+  assert.equal(other.record.action, "LOG_ONLY", "another signal's alert changes nothing");
+  assert.ok(x.store[W.WAIT_KEY]);
+  const r = await x.alert({ grade: "SIGNAL_NEGATED", negates: "SYNERGY_BULL" });
+  assert.equal(r.record.action, "WAIT_DROPPED");
+  assert.match(x.sent.at(-1), /DROPPED, NO ORDER WAS SENT[\s\S]*no longer holds/);
+  assert.deepEqual(await x.push("11:45", [DIP, QUIET, TURN]), { status: "NONE" });
+  assert.equal(x.orders.length, 0);
 }));
 
 test("two pushes at the same moment make one order", run(ON, async (x) => {
@@ -273,7 +325,7 @@ test("a newer signal replaces the waiting one; candles of another day or none at
   const r = await x.alert({ close: 25010, sl: 24960, cappedSl: 24960 }, "11:45");
   assert.equal(r.fusedVerdict.replaces, "11:30 buy");
   assert.equal(JSON.parse(x.store[W.WAIT_KEY]).wait.from, min("11:45"));
-  assert.equal((await x.push("11:50", [DIP, QUIET, TURN], "2026-12-24")).status, "WAITING");
+  assert.equal((await x.push("11:50", [DIP, QUIET, TURN], { date: "2026-12-24" })).status, "WAITING");
   assert.equal((await x.push("11:51", null)).status, "WAITING");
   assert.deepEqual(await x.push("12:48", null), { status: "CANCELLED", why: "NO_DATA" });
   assert.equal(x.orders.length, 0);
@@ -289,11 +341,18 @@ test("switched off while a signal waits: it is not ordered. A trap is never held
   assert.equal(x.orders.length, 1);
 }));
 
-test("when the signal cannot be stored there is no order at all", run(ON, async (x) => {
+test("when the signal cannot be stored there is no order, not even if it was stored and only the answer got lost", run(ON, async (x) => {
   const real = webhook.getRedisClient();
-  webhook.setRedisClientForTesting({ ...real, set: async (k, ...a) => { if (k === W.WAIT_KEY) throw new Error("down"); return real.set(k, ...a); } });
+  webhook.setRedisClientForTesting({ ...real, set: async (k, ...a) => { const r = await real.set(k, ...a); if (k === W.WAIT_KEY) throw new Error("reset"); return r; } });
   assert.equal((await x.alert()).decision, "SKIP_NOT_STORED");
+  assert.equal((await x.push("11:45", [DIP, QUIET, TURN])).status, "DONE");
   assert.equal(x.orders.length, 0);
+}));
+
+test("an alert that comes after a newer one is already waiting does not replace it", run(ON, async (x) => {
+  await x.alert({}, "11:45");
+  assert.equal((await x.alert({ t: `${DATE}T11:30` }, "11:46")).decision, "SKIP_OLDER");
+  assert.equal(JSON.parse(x.store[W.WAIT_KEY]).wait.from, min("11:45"));
 }));
 
 // ── messages, dashboard, scorecard, poll ──
@@ -341,6 +400,6 @@ test("poll: a VM push hands its candles to the step; a failing step never costs 
   const bad = await call(async () => { throw new Error("boom"); }, { upstox: {} });
   assert.deepEqual([bad.code, bad.body.status, bad.body.waitForTurn.status], [200, "LIVE_POLL_SUCCESS", "ERROR"]);
   await call(async (a) => { seen.push(a); return {}; }, {});
-  assert.equal(seen.length, 1, "a poll without a VM push has no candles and no step");
+  assert.equal(seen[1].candles, undefined, "a poll without a VM push has no candles: it can only end an overdue wait");
   assert.equal((await call(webhook.stepWaitingEntry, { upstox: {} })).body.waitForTurn, undefined, "switched off: nothing in the answer");
 });

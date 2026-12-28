@@ -12,8 +12,8 @@
  *   END   price touches the stop or T1 first, the turn leaves a stop over 120 points, or the time runs out.
  *
  * Study (NIFTY, Jan-2025 to Dec-2026, judged at the system's own stop and targets, after costs): 382 trades with
- * 37% won at the signal close, 141 with 48% won this way; trades opened in the worst fifth of the day's range fell
- * from 27% to 13%. Better than the signal close in both years and at nearly all nearby settings, but the size of
+ * 37% won at the signal close, 139 with 49% won this way; trades opened in the worst fifth of the day's range fell
+ * from 27% to 14%. Better than the signal close in both years and at nearly all nearby settings, but the size of
  * the profit is not proven and hangs on a few big days. The settings are not to be tuned on this data again.
  *
  * Pure: no I/O and no clock reads. api/tv-webhook.js stores the waiting signal and sends the order.
@@ -35,6 +35,8 @@ const BAR = 5;
 
 const num = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 const r2 = (v) => Math.round(v * 100) / 100;
+/** The level the dip must reach, to the paisa as the message shows it. s is 1 for a buy, -1 for a sell. */
+const dipLevel = (s, entry, stop, rule) => r2(entry - s * rule.dipShare * r2(s * (entry - stop)));
 const x1 = (v) => `${(Math.floor(v * 10) / 10).toFixed(1)}x`; // rounded down, so 1.49 never reads as 1.5
 export const clockOf = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 
@@ -71,7 +73,7 @@ export function roomToRange({ dir, entry, stop, dayFixed, date }) {
   const s = dir === "LONG" ? 1 : -1;
   const risk = s * (entry - stop);
   if (!(edge > 0) || !(risk > 0)) return null;
-  return { edge, room: (s * (edge - entry)) / risk };
+  return { edge, room: Math.round(((s * (edge - entry)) / risk) * 1e6) / 1e6 }; // so exactly 1.5 is not 1.4999999
 }
 
 /**
@@ -96,7 +98,7 @@ export function readCandles(raw) {
  */
 export function replayTurn({ dir, entry, stop, t1, from, bars, rule = WAIT_RULE }) {
   const s = dir === "LONG" ? 1 : -1;
-  const risk = s * (entry - stop);
+  const dip = dipLevel(s, entry, stop, rule);
   const until = waitUntil(from, rule);
   const at = new Map(bars.map((b) => [b.m, b]));
   let dipAt = null;
@@ -108,14 +110,13 @@ export function replayTurn({ dir, entry, stop, t1, from, bars, rule = WAIT_RULE 
     const fwd = s > 0 ? b.h : b.l;
     const end = m + BAR;
     if (s * (back - stop) <= 0) return { state: "CANCEL", why: "STOP", at: end, dipAt };
+    if (s * (fwd - t1) >= 0) return { state: "CANCEL", why: "TARGET", at: end, dipAt };
     if (dipAt !== null && prev && s * (b.c - (s > 0 ? prev.h : prev.l)) > 0) {
-      if (s * (b.c - t1) >= 0) return { state: "CANCEL", why: "TARGET", at: end, dipAt };
       const left = s * (b.c - stop);
       if (left > rule.maxRiskPts) return { state: "CANCEL", why: "RISK", at: end, dipAt };
       return { state: "ENTER", at: end, price: b.c, risk: r2(left), dipAt };
     }
-    if (dipAt === null && s * (entry - back) >= rule.dipShare * risk) dipAt = end;
-    if (s * (fwd - t1) >= 0) return { state: "CANCEL", why: "TARGET", at: end, dipAt };
+    if (dipAt === null && s * (back - dip) <= 0) dipAt = end;
     prev = b;
   }
   return { state: "CANCEL", why: "TIME", at: until, dipAt };
@@ -136,13 +137,16 @@ export function planWait({ fused, dayFixed, date, nowMin, rule = WAIT_RULE }) {
   const from = signalMinute(fused.istTime, date, nowMin);
   const until = waitUntil(from, rule);
   const room = from >= rule.roomFromMin ? roomToRange({ dir, entry, stop, dayFixed, date }) : null;
-  const dip = r2(entry - s * rule.dipShare * risk);
+  const dip = dipLevel(s, entry, stop, rule);
   const wait = { v: 1, date, from, until, dir, entry, stop, t1, t2, dip, room };
   if (risk > rule.maxRiskPts) {
     return { decision: "SKIP_STOP_TOO_WIDE", wait, reasoning: `The stop is ${risk} points away; the Algo takes up to ${rule.maxRiskPts}.` };
   }
   if (until - from < 2 * BAR) {
     return { decision: "SKIP_NO_TIME", wait, reasoning: `Too late in the day: a dip and a turn cannot finish by ${clockOf(rule.lastMin)}.` };
+  }
+  if (nowMin >= until) {
+    return { decision: "SKIP_NO_TIME", wait, reasoning: `The alert came too late: the wait for this signal ended at ${clockOf(until)}.` };
   }
   if (room && room.room < rule.minRoom) {
     return { decision: "SKIP_NO_ROOM", wait, reasoning: noRoomText(room, dir, rule) };
