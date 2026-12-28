@@ -180,12 +180,12 @@ export function stepWait({ wait, bars, dayFixed, nowMin, nowSec, rule = WAIT_RUL
   const word = dir === "LONG" ? "dip" : "bounce";
   if (r.state === "WAIT") {
     if (nowMin < until + rule.noDataMin) return { ...r, room };
-    return { state: "CANCEL", why: "NO_DATA", at: nowMin, dipAt: r.dipAt, room, reasoning: `The 5-minute candle of ${clockOf(r.missing)} never arrived, so the turn could not be judged.` };
+    return { state: "CANCEL", why: "NO_DATA", at: nowMin, dipAt: r.dipAt, room, reasoning: `${bars.length ? `The 5-minute candle of ${clockOf(r.missing)} never arrived` : "The 5-minute candles stopped arriving"}, so the turn could not be judged.` };
   }
   if (r.state === "ENTER") {
     const lateSec = Math.round(nowSec - r.at * 60);
     if (lateSec <= rule.maxLateSec) return { ...r, room, lateSec };
-    return { state: "CANCEL", why: "LATE", at: r.at, dipAt: r.dipAt, room, reasoning: `The turn came at ${clockOf(r.at)} but its candle arrived ${lateSec} seconds late. The price has moved on.` };
+    return { state: "CANCEL", why: "LATE", at: r.at, dipAt: r.dipAt, room, reasoning: `The turn came at ${clockOf(r.at)}, but it could only be acted on ${lateSec} seconds later. The price has moved on.` };
   }
   const why = {
     STOP: `Price touched the stop level ${stop} by ${clockOf(r.at)}, before any turn.`,
