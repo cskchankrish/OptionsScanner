@@ -958,11 +958,11 @@ function slotClockMins(hhmm) {
  * Plain Telegram text sender (watchdog / operational alerts). Returns true only when Telegram
  * accepted the message. A Markdown rejection (HTTP 400) is re-sent once as plain text. With
  * { retry: true }, a network error, timeout, 429 or 5xx is tried once more after a short pause.
- * At most two requests, so the worst case is about 2 × timeoutMs. Never throws.
+ * At most two requests, so the worst case is about 2 × timeoutMs. Never throws. It goes to the owner's
+ * chat; another `chatId` is named only for the copies of the Turn Tracker's alerts (src/turnCopies.js).
  */
-export async function sendTelegramText(text, { timeoutMs = 3000, retry = false } = {}) {
+export async function sendTelegramText(text, { timeoutMs = 3000, retry = false, chatId = process.env.TELEGRAM_CHAT_ID } = {}) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!botToken || !chatId) return false;
   const post = (body) => fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
     method: "POST",
