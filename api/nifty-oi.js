@@ -42,6 +42,7 @@ import { getFlowBridgeConfig } from "../src/flowBridge.js";
 import { describeCarryConfig } from "../src/carryBridge.js";
 export { buildEodCard, formatEodCardLines };
 import { computeTurnTracker, dispatchTurnAlert } from "../src/turnTracker.js";
+import { sendTurnCopies, turnCopyChatIds } from "../src/turnCopies.js";
 import { istParts, getSessionKindForDate, isMuhuratTomorrow, getSessionDayOfWeek } from "../src/marketCalendar.js";
 import { getSwingConfig, shouldCaptureSwing, runSwingCapture, loadSwingHistory, lastDates, swingKeys } from "../src/swingSummary.js";
 import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } from "../src/prevCloseOi.js";
@@ -4124,7 +4125,7 @@ async function refreshLiveSnapshotCore({
     if (REDIS_URL && REDIS_TOKEN && sessionInfo.isLiveMarket && !isEodTest) {
       try {
         const { alertNewGaps, checkPollerHeartbeat } = await import("../src/collectorAlerts.js");
-        const { sendTelegramText } = await import("./tv-webhook.js");
+        const { sendTelegramText, resolveVercelWaitUntil } = await import("./tv-webhook.js");
         const alertDeps = {
           setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
           del: async (k) => Number(await redisRestCommand(["DEL", k])) || 0,
@@ -4136,7 +4137,7 @@ async function refreshLiveSnapshotCore({
           await checkPollerHeartbeat({ nowMs: Date.now(), isLiveMarket: true, trigger: source, deps: alertDeps });
         }
         if (turnTracker.stage === "LIKELY_TURN" || turnTracker.stage === "CONFIRMED") {
-          await dispatchTurnAlert({
+          const turnAlert = await dispatchTurnAlert({
             tracker: turnTracker,
             istDateStr: getISTIsoDateStr(),
             deps: { ...alertDeps, get: (k) => redisRestGet(k), set: (k, v, ttl) => redisRestSet(k, v, ttl) },
@@ -4156,6 +4157,14 @@ async function refreshLiveSnapshotCore({
               }), turnTracker);
             },
           });
+          // The same text for the people on the private list (src/turnCopies.js), in the background where the
+          // platform allows it: the VM trades a turn on the answer to this very push and must not wait for them.
+          const copyTo = turnAlert.sent ? turnCopyChatIds() : [];
+          if (copyTo.length) {
+            const copies = sendTurnCopies({ text: turnAlert.text, ids: copyTo, send: sendTelegramText });
+            const waitUntil = await resolveVercelWaitUntil();
+            if (waitUntil) waitUntil(copies); else await copies;
+          }
         }
       } catch (e) {
         console.error("Collector alert error:", e?.message);
