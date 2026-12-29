@@ -54,6 +54,7 @@ import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
 import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 import { buildCarryRead } from "../src/carryBridge.js";
+import { buildTurnRead } from "../src/turnRead.js";
 import { buildDayViewRead } from "../src/dayViewRead.js";
 import { positioningKey } from "../src/optionPositioning.js";
 
@@ -64,6 +65,17 @@ function withCarryRead(eodDecision, snapshotAt) {
   try {
     const r = buildCarryRead(eodDecision, { snapshotAt });
     return r ? { carryRead: r } : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// `turn` (2026-12-29): the Turn Tracker's reading of this very push, for the VM's LIKELY spread (nifty-algo
+// live/likely_spread.py). Only in the answer to a VM push; a failure here never changes the poll answer.
+function withTurnRead(payload, snapshotAt) {
+  try {
+    const r = buildTurnRead(payload?.turnTracker, { snapshotAt, futuresExpiry: payload?.futures?.expiryDate });
+    return r ? { turn: r } : {};
   } catch (e) {
     return {};
   }
@@ -549,7 +561,7 @@ export function createPollHandler(overrides = {}) {
       ...withCarryRead(result.payload?.smartMoney?.eodDecision, snapshotAt),
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
-      ...(pushMeta ? { pushed: pushMeta } : {}),
+      ...(pushMeta ? { pushed: pushMeta, ...withTurnRead(result.payload, snapshotAt) } : {}),
       ...(waiting && waiting.status !== "OFF" ? { waitForTurn: waiting } : {}),
       // Live stream (phase 2): only a VM push that asks for it gets the slim snapshot back.
       ...(pushMeta && wantsStreamPayload(readHeader(req.headers, STREAM_HEADER))
