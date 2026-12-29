@@ -91,7 +91,7 @@ The bridge is enabled only when the flag is `true` **and** both the URL and the 
     limit, and an approved signal against a one-sided positioning reading (bear with longs > 90%, bull
     with longs < 10%) entered once that eases. 60-minute limit, dropped if the stop or T1 is touched
     first. It never holds or sends an order.
-- **Synergy entry timing (28-Dec-2026, `src/waitForTurn.js`, off unless `SYNERGY_WAIT_FOR_TURN=true`).** An
+- **Synergy entry timing (28-Dec-2026, `src/waitForTurn.js`, off unless `SYNERGY_WAIT_FOR_TURN=true`; on in production since 29-Dec-2026).** An
   approved 15-minute `SYNERGY_BULL` / `SYNERGY_BEAR` is not ordered at the signal candle. For a buy (a sell is
   the mirror image; the stop, T1 and T2 never move):
   1. From 10:00 on, the top of the 10:00 range (`dayFixed.band50`) must be at least 1.5 stop distances away,
