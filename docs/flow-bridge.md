@@ -590,3 +590,12 @@ overnight (nifty-algo `docs/flow-bridge.md` §15). Scanner side:
   morning `CARRY_EXIT` still closes it). If that read fails, the outcome is written as before.
   If another carry is recorded and the Algo accepted the scanner's, a loud Telegram says so.
   `CARRY_FAILED` and `CARRY_EXIT` remove the record only while it is still their carry.
+
+## The Turn Tracker's reading in the answer to a push (2026-12-29)
+
+An answer to a pushed snapshot (never to any other caller) carries `turn` (`src/turnRead.js` `buildTurnRead`):
+`{status, stage, direction, at, now {kind, time, minutes, price}, extreme {kind, time, minutes, price}, stop,
+futuresExpiry}`. It is the object behind the Turn Tracker panel and its Telegram message, for this very snapshot (`at`),
+futures prices throughout; nothing is decided here. nifty-algo's LIKELY spread (`live/likely_spread.py`) reads it once a minute
+and applies the scorecard's rule itself: the first `LIKELY_TURN` for each `direction` and `extreme.minutes`.
+Absent while the market is closed or when the tracker gave nothing. Test: `test/turnRead.test.js`.

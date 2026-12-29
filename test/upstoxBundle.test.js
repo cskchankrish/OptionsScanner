@@ -308,6 +308,22 @@ test("poll: a push that asks for the live-stream payload gets the slim snapshot 
   assert.deepEqual(res.body.stream.ticks.map((t) => t.minutes), [600, 601]);
 }));
 
+test("poll: a push gets the Turn Tracker's reading of that push back (`turn`), nobody else does", pollCase({
+  refresh: async (opts) => ({ ok: true, snapshotAt: opts.now, ticks: 2, payload: {
+    spotPrice: 25715.85, futures: { expiryDate: "29-Dec-2026" },
+    turnTracker: { status: "OK", stage: "LIKELY_TURN", direction: "BEARISH", current: { time: "10:00", minutes: 600, price: 25338.4 }, reference: { kind: "high", time: "09:52", minutes: 592, price: 25414 }, stop: { level: 25424 } },
+  } }),
+}, async (handler) => {
+  const res = await callPoll(handler, { headers: PUSH_HEADERS, body: { upstox: FIX.upstox } });
+  assert.equal(res.body.status, "LIVE_POLL_SUCCESS", JSON.stringify(res.body));
+  assert.deepEqual([res.body.turn.stage, res.body.turn.direction, res.body.turn.now.price, res.body.turn.extreme.minutes, res.body.turn.stop, res.body.turn.futuresExpiry],
+    ["LIKELY_TURN", "BEARISH", 25338.4, 592, 25424, "29-Dec-2026"]);
+  assert.equal(res.body.turn.at, new Date(NOW).toISOString());
+  const poll = await callPoll(handler, { headers: { ...PUSH_HEADERS } });
+  assert.equal(poll.body.status, "LIVE_POLL_SUCCESS");
+  assert.equal("turn" in poll.body, false, "a poll without a push gets no turn field");
+}));
+
 test("poll: without the stream header a push answers exactly as before (no stream field)", pollCase({}, async (handler) => {
   const res = await callPoll(handler, { headers: PUSH_HEADERS, body: { upstox: FIX.upstox } });
   assert.equal(res.body.status, "LIVE_POLL_SUCCESS");
