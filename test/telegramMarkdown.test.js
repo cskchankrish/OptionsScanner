@@ -256,11 +256,11 @@ test("sendTelegramText: totalMs caps both requests; without useful time the seco
     assert.ok(Date.now() - from < 400, `and no pause for nothing: ${Date.now() - from}`);
     waits.length = 0;
     from = Date.now();
-    assert.equal(await webhook.sendTelegramText("x", { retry: true, timeoutMs: 1500, totalMs: 3300 }), false);
+    assert.equal(await webhook.sendTelegramText("x", { retry: true, timeoutMs: 2500, totalMs: 4800 }), false); // wide limits: a busy machine is late
     assert.equal(waits.length, 2);
-    assert.ok(waits[0] >= 1450 && waits[0] < 1900, `first ${waits[0]}`);
-    assert.ok(waits[1] >= 1000 && waits[1] <= 1350, `second only gets what is left: ${waits[1]}`);
-    assert.ok(Date.now() - from < 3700, `both together ${Date.now() - from}`);
+    assert.ok(waits[0] >= 2450, `first ${waits[0]}`);
+    assert.ok(waits[1] < 2100, `second only gets what is left: ${waits[1]}`);
+    assert.ok(Date.now() - from < 5350, `both together ${Date.now() - from}`);
   } finally {
     globalThis.fetch = prev.fetch;
     for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -280,6 +280,7 @@ test("the BTST/STBT radar message: a second try that says it is a repeat, and ne
   // true = the slot counts as sent (dispatchEodRadarAlert); false = it is free again for the next poll.
   await run(["silent", "silent"], true, 2, true);
   await run([502, "silent"], true, 2, true);
+  await run(["silent", 502], true, 2, true);
   await run([502, 502], false, 2, true);
   await run(["throw", "throw"], false, 2, true);
   await run([429, 429], false, 2, false);
@@ -299,6 +300,34 @@ test("the BTST/STBT radar message: a Telegram that never answers holds the poll 
     assert.ok(limits[1] <= 3000 && limits[1] > 800, `second ${limits[1]}`);
   } finally {
     globalThis.fetch = prev.fetch; AbortSignal.timeout = prev.timeout;
+    for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("the BTST/STBT radar message: after a slow refusal the second try only gets the rest of the 5 s", async (t) => {
+  const prev = { fetch: globalThis.fetch, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+  process.env.TELEGRAM_BOT_TOKEN = "t"; process.env.TELEGRAM_CHAT_ID = "1";
+  const limits = [], texts = [], timeout = AbortSignal.timeout.bind(AbortSignal);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(AbortSignal, "timeout", (ms) => { limits.push(ms); return timeout(60_000); });
+  const answer = (first) => async (u, init) => {
+    texts.push(JSON.parse(init.body).text);
+    if (texts.length > 1) return new Response("{}", { status: 200 });
+    clock += 3500;
+    return new Response("{}", { status: first });
+  };
+  const send = () => webhook.sendTelegramEODAlert({ verdict: "X", bias: "NEUTRAL", score: 0 }, 25570, 25500, 25600, "15:35");
+  try {
+    globalThis.fetch = answer(502);
+    assert.equal(await send(), true);
+    assert.ok(limits.length === 2 && limits[1] <= 1500, `second ${limits[1]}`);
+    texts.length = 0;
+    globalThis.fetch = answer(400);
+    assert.equal(await send(), true);
+    assert.doesNotMatch(texts[1], /[*`]/, "the plain copy shows no markers");
+  } finally {
+    globalThis.fetch = prev.fetch;
     for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });

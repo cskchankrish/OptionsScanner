@@ -336,7 +336,9 @@ test("15:38 report: sent once with the failing condition", async () => {
   assert.equal(h.sent.length, 1);
 });
 
-test("every carry message gets a second try that says it is a repeat, within the time the poll has left", async () => {
+test("every carry message gets a second try that says it is a repeat, within the time the poll has left", async (t) => {
+  const still = Date.now(); // the clock stands still, so a busy machine cannot make this fail
+  t.mock.method(Date, "now", () => still);
   const near = (x, want) => assert.ok(Math.abs(x - want) <= 60, `${x} instead of ${want}`);
   const check = (o, total) => {
     assert.equal(o.retry, true);
@@ -376,6 +378,27 @@ test("every carry message gets a second try that says it is a repeat, within the
   check(e.opts[0], 7000);
 });
 
+test("the messages of the rare outcomes keep to the time the poll has left as well", async (t) => {
+  const still = Date.now();
+  t.mock.method(Date, "now", () => still);
+  const other = { id: "oc-1", execution: { status: "FILLED" } };
+  const dispatch = async (h) => { for (const m of [931, 932]) await h.poll(m); return (await h.poll(933, { deadline: still + 9_000 })).status; };
+  // The carry cannot be written down.
+  const a = harness();
+  const write = a.store.setNx;
+  a.store.setNx = async (k, ...rest) => { if (k === carry.CARRY_ACTIVE_KEY) throw new Error("down"); return write(k, ...rest); };
+  assert.equal(await dispatch(a), "NOT_SENT_STATE_WRITE_FAILED");
+  // Another carry was recorded first.
+  const b = harness();
+  const first = b.store.setNx;
+  b.store.setNx = async (k, ...rest) => { if (k === carry.CARRY_ACTIVE_KEY) { b.store.data[k] = other; return false; } return first(k, ...rest); };
+  assert.equal(await dispatch(b), "NOT_SENT_CARRY_RECORDED");
+  // Another carry took its place while the Algo answered.
+  const c = harness({ algo: () => { c.store.data[carry.CARRY_ACTIVE_KEY] = other; return new Response(JSON.stringify({ status: "accepted", mode: "live" }), { status: 200 }); } });
+  assert.equal(await dispatch(c), "DISPATCHED");
+  assert.deepEqual([a, b, c].map((h) => h.opts.map((o) => o.totalMs)), [[6000], [6000], [6000, 6000, 6000]]);
+});
+
 test("the poll hands the options for the second try on to Telegram", async () => {
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../api/nifty-oi.js", import.meta.url), "utf8");
@@ -383,6 +406,10 @@ test("the poll hands the options for the second try on to Telegram", async () =>
   assert.match(call, /sendText: async \(text, opts\) => \{[\s\S]*return sendTelegramText\(text, opts\);/);
   // The scorecard's message goes out just before the 15:38 report in the same poll: two tries, but within 4.5 s.
   assert.match(src, /const scSend = async \(text\) => \{[\s\S]{0,120}return sendTelegramText\(text, \{ timeoutMs: 3000, totalMs: 4500, retry: true, markRepeat: true \}\);/);
+  // The Algo's own reports come in through the webhook.
+  const hook = fs.readFileSync(new URL("../api/tv-webhook.js", import.meta.url), "utf8");
+  assert.match(hook, /\n {4}sendText: sendTelegramText,\r?\n/);
+  assert.match(hook, /deps: \{ now: d\.now, sendText: d\.sendText \},/);
 });
 
 test("15:38 report: says when no poll ran in the window; not sent after a dispatch; not sent at weekends", async () => {
