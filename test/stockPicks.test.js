@@ -1,0 +1,122 @@
+/**
+ * The stock names of the 15:15 list on the Top tab: what is accepted, what is kept, when it is over, and the way in and out.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+process.env.UPSTASH_REDIS_REST_URL ||= "https://redis.test.invalid";
+process.env.UPSTASH_REDIS_REST_TOKEN ||= "test-token";
+const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY } = await import("../src/stockPicks.js");
+
+const IST = (s) => Date.parse(`${s}:00+05:30`);
+const NOW = IST("2026-12-30T15:16");
+const call = { sym: "PNB", price: 142.76, level: 143.98, option: "25 Jan 143 CE", premium: 5.22, lot: 8000, why: ["Confluence", "Inside Day"],
+  more: ["small green", "fresh MACD cross"], watched: "2026-12-23", against: "2026-12-02" };
+const put = { sym: "M&M", price: 3000, level: 2970.5, option: "25 Jan 3000 PE", premium: 70, lot: 200, why: ["Inside Value"], more: ["small red"],
+  watched: null, against: null };
+const push = (change = {}) => ({
+  v: 1, day: "2026-12-30", at: "15:15", next: "2026-12-31",
+  nifty: { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] },
+  CE: [call], PE: [put],
+  last: { day: "2026-12-29", rows: [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", then: 55, unread: [] }] },
+  result: { PE: [1, 1, 2013] },
+  ...change,
+});
+
+test("a good push is kept with the fields the page shows, and no others", () => {
+  const p = picksFromPush(push({ CE: [{ ...call, key: "NSE_FO|1", secret: "x" }] }), NOW);
+  assert.deepEqual(p.CE, [call]);
+  assert.deepEqual(p.PE, [put]);
+  assert.deepEqual(p.nifty, { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] });
+  assert.deepEqual(p.last.rows, [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [] }]);
+  assert.deepEqual(p.result, { PE: { n: 1, won: 1, rupees: 2013 } });
+  const first = picksFromPush(push({ last: null, result: null, CE: [] }), NOW);
+  assert.deepEqual([first.CE, first.last, first.result], [[], null, null], "the first list has nothing before it; a side may be empty");
+});
+
+test("anything that is not right refuses the whole list", () => {
+  const bad = {
+    "wrong version": { v: 2 }, "a day to come": { day: "2026-12-31", next: "2027-01-01" }, "an old day": { day: "2026-12-10" },
+    "next before the day": { next: "2026-12-30" }, "no time": { at: "25:15" }, "no NIFTY": { nifty: null },
+    "unknown word": { nifty: { ...push().nifty, word: "fine" } }, "no put side": { PE: undefined }, "four names": { CE: [call, call, call, call] },
+    "a put level above the price": { PE: [{ ...put, level: 3030 }] }, "a call level below the price": { CE: [{ ...call, level: 141 }] },
+    "a call among the puts": { PE: [{ ...put, option: "25 Jan 3000 CE" }] }, "no price": { CE: [{ ...call, premium: 0 }] },
+    "price as text": { CE: [{ ...call, premium: "5.22" }] }, "half a lot": { CE: [{ ...call, lot: 0.5 }] },
+    "markup as a name": { CE: [{ ...call, sym: "<b>PNB" }] }, "a very long reason": { CE: [{ ...call, more: ["x".repeat(81)] }] },
+    "an unknown gap": { last: { day: "2026-12-29", rows: [{ ...push().last.rows[0], unread: ["all"] }] } },
+    "more winners than trades": { result: { CE: [1, 2, 5] } }, "a broken last row": { last: { day: "2026-12-29", rows: [{ side: "PE" }] } },
+  };
+  for (const [what, change] of Object.entries(bad)) assert.equal(picksFromPush(push(change), NOW), null, what);
+  for (const raw of [null, undefined, 5, "x", [], {}]) assert.equal(picksFromPush(raw, NOW), null);
+});
+
+test("the newest list stays: the same day may be sent again, an earlier day changes nothing", async () => {
+  const store = {};
+  const io = { nowMs: NOW, get: async (k) => store[k] || null, set: async (k, v) => { store[k] = v; return true; } };
+  assert.equal((await ingestStockPicks(push(), io)).status, "PICKS_STORED");
+  assert.equal((await ingestStockPicks(push({ CE: [] }), io)).status, "PICKS_STORED");
+  assert.deepEqual(store[STOCK_PICKS_KEY].picks.CE, []);
+  assert.deepEqual(await ingestStockPicks(push({ day: "2026-12-29", next: "2026-12-30" }), io), { ok: true, status: "PICKS_NOT_NEWER" });
+  assert.equal(store[STOCK_PICKS_KEY].picks.day, "2026-12-30");
+  assert.equal((await ingestStockPicks({}, io)).status, "PICKS_REJECTED");
+  assert.equal((await ingestStockPicks(push(), { ...io, set: async () => false })).status, "PICKS_FAILED");
+});
+
+test("the page knows when a list is current, late or over", () => {
+  const p = picksFromPush(push(), NOW);
+  for (const [when, state] of [["2026-12-30T15:16", "CURRENT"], ["2026-12-31T09:20", "CURRENT"], ["2026-12-31T15:19", "CURRENT"],
+    ["2026-12-31T15:20", "WAITING"], ["2027-01-01T09:00", "OLD"]]) assert.equal(picksState(p, IST(when)), state, when);
+  const friday = { ...p, day: "2027-01-01", next: "2027-01-04" };
+  assert.equal(picksState(friday, IST("2027-01-03T12:00")), "CURRENT", "over the weekend it is still the list for Monday");
+  for (const [when, due] of [["2026-12-31T15:14", false], ["2026-12-31T15:15", true], ["2026-12-31T15:44", true], ["2026-12-31T15:45", false],
+    ["2027-01-02T15:20", false]]) assert.equal(newListExpected(p, IST(when)), due, when);
+  assert.equal(newListExpected(p, NOW), false, "today's list is already here");
+  assert.equal(newListExpected(null, NOW), true);
+});
+
+test("POST /api/poll takes the list with the header secret only and starts no refresh; GET /api/nifty-oi?stockPicks=1 gives it back", async () => {
+  const { createPollHandler } = await import("../api/poll.js");
+  const before = process.env.TV_WEBHOOK_SECRET;
+  const realFetch = globalThis.fetch;
+  process.env.TV_WEBHOOK_SECRET = "test-secret";
+  const answer = () => ({ setHeader() {}, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } });
+  try {
+    const store = {};
+    let refreshes = 0;
+    const h = createPollHandler({
+      now: () => NOW, // in the live session: a bad list must not turn into a normal poll
+      refresh: async () => { refreshes += 1; return { ok: false }; },
+      ingestStockPicks: (raw, o) => ingestStockPicks(raw, { ...o, get: async (k) => store[k] || null, set: async (k, v) => { store[k] = v; return true; } }),
+    });
+    const send = async (body, headers = { "x-webhook-secret": "test-secret", "x-poll-source": "vm-stocks" }, query = {}) => {
+      const r = answer();
+      await h({ method: "POST", headers, query, body }, r);
+      return r;
+    };
+    const first = await send({ stockPicks: push() });
+    assert.equal(first.code, 200, JSON.stringify(first.body));
+    assert.deepEqual([first.body.status, first.body.day], ["PICKS_STORED", "2026-12-30"]);
+    assert.equal((await send({ stockPicks: null })).code, 422);
+    assert.equal((await send({ stockPicks: push() }, {})).code, 401);
+    assert.equal((await send({ stockPicks: push() }, {}, { key: "test-secret" })).code, 401, "header secret only");
+    assert.equal(refreshes, 0);
+
+    const { default: niftyOi } = await import("../api/nifty-oi.js");
+    let asked = [];
+    let stored = store[STOCK_PICKS_KEY];
+    globalThis.fetch = async (url) => {
+      asked.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ result: stored ? JSON.stringify(stored) : null }), text: async () => "" };
+    };
+    const read = async () => { const r = answer(); await niftyOi({ method: "GET", headers: {}, query: { stockPicks: "1" } }, r); return r; };
+    const got = await read();
+    assert.equal(got.code, 200);
+    assert.deepEqual(got.body, { success: true, picks: JSON.parse(JSON.stringify(stored.picks)) });
+    assert.ok(asked.length === 1 && asked.every((u) => u.startsWith("https://redis.test.invalid")), `one stored read, nothing else: ${asked}`);
+    stored = null;
+    assert.deepEqual((await read()).body, { success: false, reason: "NO_PICKS" });
+  } finally {
+    globalThis.fetch = realFetch;
+    if (before === undefined) delete process.env.TV_WEBHOOK_SECRET; else process.env.TV_WEBHOOK_SECRET = before;
+  }
+});

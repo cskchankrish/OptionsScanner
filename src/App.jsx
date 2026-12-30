@@ -7,6 +7,7 @@ import { macroFreshness } from "./macroPanel.js";
 import { NiftyFlowView } from "./NiftyFlowView.jsx";
 import { ScorecardView } from "./ScorecardView.jsx";
 import { LIGHT_INKS_CSS } from "./lightInks.js";
+import { StockPicksCard } from "./StockPicksCard.jsx";
 
 // ─── LIVE GOOGLE SHEETS LINK ──────────────────────────────────────────────────
 const CSV_URL    = (typeof import.meta !== "undefined" && import.meta.env?.VITE_GOOGLE_SHEETS_CSV_URL) || "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ7ytHIka0TPfS3uN4rVXKf0uGAKXLAp4q0vtHI6aPX4J0qDsz1jKHhRKs_jmlTKfkY85I-npDSihrU/pub?output=csv";
@@ -1260,6 +1261,7 @@ export default function App() {
         <StockListView stocks={stocks} t={t} isDark={isDark} />
       </div>
       <div style={{ display: activeTab==="top" ? "block" : "none" }}>
+        <StockPicksCard active={activeTab==="top"} t={t} />
         <StockListView stocks={topPicks} t={t} isDark={isDark} />
       </div>
       <div style={{ display: activeTab==="nifty" ? "block" : "none" }}>

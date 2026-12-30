@@ -1,0 +1,100 @@
+/**
+ * The stock names of the 15:15 list for the Top tab (owner, 30-Dec-2026): the first two for calls and the first two for
+ * puts, each side with a third in reserve.
+ *
+ * The VM pushes them to POST /api/poll as { stockPicks: {...} } (header secret only). This module checks the push, keeps the
+ * newest list and says for which day it is meant. The page reads it at GET /api/nifty-oi?stockPicks=1.
+ *
+ * DISPLAY ONLY: nothing here feeds a signal, an alert or an order.
+ */
+import { istParts } from "./marketCalendar.js";
+
+export const STOCK_PICKS_KEY = "stocks:picks:latest";
+export const STOCK_PICKS_TTL_SEC = 14 * 86400;
+/** Minutes of the day (IST): the list is made at 15:15 and is on the website a minute later; by 15:20 something is wrong. */
+export const LIST_AT = 915;
+export const LIST_DUE = 920;
+const MAX_NAMES = 3;
+const DAY_MS = 86400000;
+
+const isDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+const isTime = (v) => typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const isPrice = (v) => isNum(v) && v > 0;
+const isLot = (v) => Number.isInteger(v) && v > 0;
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+const isName = (v) => typeof v === "string" && /^[A-Z0-9&-]{1,20}$/.test(v);
+const isOption = (v, side) => typeof v === "string" && /^\d{2} [A-Z][a-z]{2} \d+(\.\d+)? (CE|PE)$/.test(v) && v.endsWith(side);
+const isWords = (v, most) => Array.isArray(v) && v.length <= most && v.every((x) => typeof x === "string" && x && x.length <= 80);
+const orNull = (v, good) => v === null || v === undefined || good(v);
+const pick = (from, keys) => Object.fromEntries(keys.map((k) => [k, from[k] ?? null]));
+
+const goodName = (x, side) => Boolean(x) && isName(x.sym) && isPrice(x.price) && isPrice(x.level)
+  && (side === "CE" ? x.level >= x.price : x.level <= x.price) && isOption(x.option, side) && isPrice(x.premium)
+  && isLot(x.lot) && isWords(x.why, 6) && isWords(x.more, 12) && orNull(x.watched, isDate) && orNull(x.against, isDate);
+
+const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") && isName(x.sym) && isOption(x.option, x.side)
+  && isLot(x.lot) && isPrice(x.was) && orNull(x.now, isPrice) && orNull(x.broke, isTime)
+  && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"));
+
+/** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
+export function picksFromPush(raw, nowMs) {
+  try {
+    if (!raw || raw.v !== 1 || !isDate(raw.day) || !isDate(raw.next) || raw.next <= raw.day || !isTime(raw.at)) return null;
+    if (raw.day > istParts(nowMs).date || Date.parse(raw.day) < nowMs - 10 * DAY_MS) return null;
+    const { nifty, last, result } = raw;
+    if (!nifty || !isPrice(nifty.close) || !isNum(nifty.change) || !["good", "mixed", "caution"].includes(nifty.word)
+      || !isWords(nifty.against, 5)) return null;
+    const names = {};
+    for (const side of ["CE", "PE"]) {
+      if (!Array.isArray(raw[side]) || raw[side].length > MAX_NAMES || !raw[side].every((x) => goodName(x, side))) return null;
+      names[side] = raw[side].map((x) => pick(x, ["sym", "price", "level", "option", "premium", "lot", "why", "more", "watched", "against"]));
+    }
+    if (last && (!isDate(last.day) || !Array.isArray(last.rows) || last.rows.length > 2 * MAX_NAMES || !last.rows.every(goodFollowUp))) return null;
+    const totals = {};
+    for (const side of ["CE", "PE"]) {
+      const r = result?.[side];
+      if (!r) continue;
+      if (!Array.isArray(r) || !isCount(r[0]) || !isCount(r[1]) || r[1] > r[0] || !isNum(r[2])) return null;
+      totals[side] = { n: r[0], won: r[1], rupees: r[2] };
+    }
+    return {
+      day: raw.day, at: raw.at, next: raw.next,
+      nifty: pick(nifty, ["close", "change", "word", "against"]),
+      ...names,
+      last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, ["side", "sym", "option", "lot", "was", "now", "broke", "unread"])) } : null,
+      result: Object.keys(totals).length ? totals : null,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Stores the VM's push. The list of an earlier day never replaces a later one; the same day may be sent again. */
+export async function ingestStockPicks(raw, { nowMs, get, set }) {
+  const picks = picksFromPush(raw, nowMs);
+  if (!picks) return { ok: false, status: "PICKS_REJECTED", error: "not a usable stock list" };
+  const stored = await get(STOCK_PICKS_KEY);
+  if (stored?.picks?.day > picks.day) return { ok: true, status: "PICKS_NOT_NEWER" };
+  if (!(await set(STOCK_PICKS_KEY, { at: nowMs, picks }, STOCK_PICKS_TTL_SEC))) {
+    return { ok: false, status: "PICKS_FAILED", error: "Redis SET failed" };
+  }
+  return { ok: true, status: "PICKS_STORED", day: picks.day };
+}
+
+/**
+ * CURRENT: the list is meant for today or for the next session.
+ * WAITING: today's own list should be here by now.
+ * OLD: the day it was meant for is over.
+ */
+export function picksState(picks, nowMs) {
+  const { date, minutes } = istParts(nowMs);
+  if (date > picks.next) return "OLD";
+  return date === picks.next && minutes >= LIST_DUE ? "WAITING" : "CURRENT";
+}
+
+/** True while a newer list may come in at any minute, so the page looks once a minute instead of every quarter of an hour. */
+export function newListExpected(picks, nowMs) {
+  const { date, minutes, dow } = istParts(nowMs);
+  return dow >= 1 && dow <= 5 && minutes >= LIST_AT && minutes < 945 && picks?.day !== date;
+}
