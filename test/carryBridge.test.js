@@ -220,6 +220,19 @@ test("the PCR rule stops only shorts, and only while it is on", async () => {
   }
 });
 
+test("a short whose PCR rule could not be checked counts for nothing: not for the last polls, not for the VM's carry choice", async () => {
+  const unchecked = stbt({ pcrRule: { on: true, checked: false, reason: "no reading" } });
+  const h = harness();
+  for (const m of [931, 932]) assert.equal((await h.poll(m, { decision: unchecked })).status, "BLOCKED");
+  assert.deepEqual(h.store.data[carry.carryPollsKey(DATE)].map((p) => p.category), ["NO_CARRY", "NO_CARRY"]);
+  for (const m of [933, 934]) assert.match((await h.poll(m)).reason, /not stable on the last 3 polls/);
+  assert.equal((await h.poll(935)).status, "DISPATCHED", "three checked readings in a row");
+  assert.equal(carry.buildCarryRead(unchecked, { snapshotAt: at(931) }).category, "NO_CARRY");
+  assert.equal(carry.buildCarryRead(stbt({ pcrRule: { on: true, checked: true } }), { snapshotAt: at(931) }).category, "STBT");
+  assert.equal(carry.buildCarryRead(stbt({ pcrRule: { on: false, checked: false } }), { snapshotAt: at(931) }).category, "STBT");
+  assert.equal(carry.buildCarryRead(btst({ pcrRule: { on: true, checked: false } }), { snapshotAt: at(931) }).category, "BTST");
+});
+
 test("the day's claim keeps the call that was sent, for the track record; a call that was not sent leaves none", async () => {
   const call = { verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -5 };
   const h = harness();
@@ -236,6 +249,17 @@ test("the day's claim keeps the call that was sent, for the track record; a call
   assert.equal((await g.poll(933, { call })).status, "NOT_SENT_STATE_WRITE_FAILED");
   const c2 = g.store.data[carry.carryClaimKey(DATE)];
   assert.deepEqual([c2.notSent, c2.call], [true, undefined]);
+
+  // Another refresh reading the claim before the trade is recorded sees no call; and an order never
+  // waits on that note: when it cannot be written, the order still goes out.
+  const k = harness();
+  const seen = [];
+  const [setNx3, set3] = [k.store.setNx, k.store.set];
+  k.store.setNx = async (key, v, t) => { if (key === carry.CARRY_ACTIVE_KEY) seen.push(k.store.data[carry.carryClaimKey(DATE)].call); return setNx3(key, v, t); };
+  k.store.set = async (key, v, t) => { if (key === carry.carryClaimKey(DATE)) throw new Error("down"); return set3(key, v, t); };
+  for (const m of [931, 932]) await k.poll(m, { call });
+  assert.equal((await k.poll(933, { call })).status, "DISPATCHED");
+  assert.deepEqual([seen, k.calls.length], [[undefined], 1]);
 });
 
 // ── One dispatch per day ──

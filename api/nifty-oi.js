@@ -2359,8 +2359,9 @@ export function calculateEODDecision({
   muhuratTomorrow = false,
   // The session's ISO date (default today, IST): the F&O close and the closing-auction window are by date.
   sessionIsoDate = null,
-  // The owner's rule for shorts (src/pcrDay.js, 30-Dec-2026): { on, checked, reason, veto }. `veto` is the
-  // text that stops an STBT (Nifty down on the day, PCR not lower); null = the rule does not object.
+  // The owner's rule for shorts (src/pcrDay.js, 30-Dec-2026): { on, tried, checked, reason, veto }. `veto` is
+  // the text that stops an STBT (Nifty down on the day, PCR not lower); null = the rule does not object.
+  // tried but not checked: no reading could be made, and then no short is sent (src/carryBridge.js).
   pcrRule = null,
 }) {
   const sessionIso = sessionIsoDate || getISTIsoDateStr();
@@ -2955,10 +2956,14 @@ export function calculateEODDecision({
     ? `⚠️ Data caveat: ${unverifiedReasons.join("; ")} — scored 0 (UNVERIFIED); the verdict rests on the verified groups only.`
     : null;
   if (dataQualityCaveat) action = `${dataQualityCaveat} ${action}`;
+  const pcrUnchecked = bias === "BEARISH" && pcrRule?.on && pcrRule.tried && !pcrRule.checked
+    ? `⚠️ No short is sent: your PCR rule could not be checked (${pcrRule.reason || "no reading"}).`
+    : null;
+  if (pcrUnchecked) action = `${pcrUnchecked} ${action}`;
 
   const decisionStop = (bias === "BEARISH" || isLateCallBlitz || fusion?.eodCarryVeto === "VETO_BTST") ? slShort : (bias === "BULLISH" || isLatePutBlitz || fusion?.eodCarryVeto === "VETO_STBT") ? slLong : null;
   const card = buildEodCard({
-    bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat, veto: pcrVeto,
+    bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat, veto: pcrVeto || pcrUnchecked,
     stop: bias === "NEUTRAL" ? null : decisionStop, targetContract, isRollover,
     a: { contribution: groupA, fullDayStatus, pcrStatus, levelStatus, levelDetail },
     b: { contribution: groupB, pending: !closingWindowActive || closingFlowPending, unverified: groupBUnverified, coverage: closingCoverage,
@@ -4054,12 +4059,19 @@ async function refreshLiveSnapshotCore({
       intradayHistory: timeline,
     });
 
-    // Today's PCR against yesterday's (src/pcrDay.js), from 14:30: the owner's rule for shorts below and
-    // the 15:35 Telegram. On an expiry-day afternoon both use the next expiry, like the score.
+    // The day's row, the BTST/STBT messages and the carry order follow the poller's chain only: another
+    // expiry opened on the website scores differently (as the default view does on an expiry afternoon).
+    const isMainChain = targetExpiry === nearExpiry;
+    // The call that went to the Algo today, if any: the track record keeps it.
+    const sentCall = await readSentCall(getISTIsoDateStr(), getISTMinutes());
+    const shortSentAt = sentCall?.bias === "BEARISH" ? sentCall.at : null;
+
+    // Today's PCR against yesterday's (src/pcrDay.js), from the first BTST/STBT message (14:15): the owner's
+    // rule for shorts below and the 15:35 Telegram. On an expiry-day afternoon both use the next expiry, like the score.
     const pcrRuleOn = !/^(off|false|0|no)$/i.test(String(process.env.STBT_PCR_VETO || "").trim());
     const rolled = Boolean(isAfternoonRollover && nextMetrics);
     let pcrDay = null;
-    if (REDIS_URL && REDIS_TOKEN && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday && getISTMinutes() >= 870) {
+    if (REDIS_URL && REDIS_TOKEN && isMainChain && sessionInfo.isLiveMarket && !sessionInfo.isSunday && getISTMinutes() >= EOD_WINDOW_START_MINS) {
       pcrDay = isAfternoonRollover && !nextMetrics
         ? { ok: false, reason: "the next expiry's chain is missing" }
         : readPcrDay({
@@ -4098,7 +4110,7 @@ async function refreshLiveSnapshotCore({
       futuresQuadrant: fusion?.quadrantInfo || null,
       futuresMetrics,
       macroTurn: smartMoney.macroTurn,
-      pcrRule: { on: pcrRuleOn, checked: Boolean(pcrDay?.ok), reason: pcrDay ? pcrDay.reason || null : "checked from 14:30", veto: stbtPcrVeto(pcrDay) },
+      pcrRule: { on: pcrRuleOn, tried: Boolean(pcrDay), checked: Boolean(pcrDay?.ok), reason: pcrDay ? pcrDay.reason || null : `checked from ${minsToHHMM(EOD_WINDOW_START_MINS)}`, veto: stbtPcrVeto(pcrDay, { sentAt: shortSentAt }) },
     });
 
     smartMoney.eodDecision = eodDecision;
@@ -4276,13 +4288,13 @@ async function refreshLiveSnapshotCore({
       spot,
       floorStrike,
       roofStrike,
-      eodDecision,
+      eodDecision: isMainChain ? eodDecision : null, // null: today's stored row stays as it is
       timeline, // today's ticks: the opening tick resolves the previous session's carry
       // Finalisation guard: `spot` above may be the display fallback; the row is finalised only
       // from NSE's real underlying value with a data time after the 15:15–15:30 freeze.
       spotIsReal: Number(v3Data.records?.underlyingValue) > 0,
       nseDataMins: nseTimestampIstMinutes(v3Data.records?.timestamp, getISTIsoDateStr()),
-      sentCall: await readSentCall(getISTIsoDateStr(), getISTMinutes()),
+      sentCall,
     });
 
     // A closed weekend day (Saturday or an ordinary Sunday; src/marketCalendar.js) has no session:
@@ -4298,7 +4310,7 @@ async function refreshLiveSnapshotCore({
     // Automatic BTST / STBT Carry Radar + flip alerts (14:15 to 15:38 IST; see dispatchEodRadarAlert)
     const istMinutes = getISTMinutes();
     const istDateStr = getISTIsoDateStr();
-    if (!weekendClosed || isEodTest) try { // the authorised ?test=eod_alert stays a manual test
+    if ((!weekendClosed && isMainChain) || isEodTest) try { // the authorised ?test=eod_alert stays a manual test
       await dispatchEodRadarAlert({
         istMinutes,
         istDateStr,
@@ -4314,7 +4326,7 @@ async function refreshLiveSnapshotCore({
 
     // Overnight carry bridge (BTST/STBT → Algo, src/carryBridge.js). Inert unless
     // CARRY_BRIDGE_ENABLED=true and the flow-bridge URL + secret are set.
-    if (!isEodTest && !weekendClosed) {
+    if (!isEodTest && !weekendClosed && isMainChain) {
       try {
         const { runCarryDispatch, storeFromCommand, newCarryId } = await import("../src/carryBridge.js");
         const rawSpot = Number(v3Data.records?.underlyingValue);
@@ -4399,6 +4411,7 @@ async function refreshLiveSnapshotCore({
           eodHistory,
           pcrDay,
           shortStopped: Boolean(eodDecision.pcrVeto),
+          shortSentAt,
           enabled: dailyAlertSwitches(process.env),
           deps: {
             setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),

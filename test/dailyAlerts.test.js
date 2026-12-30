@@ -164,6 +164,7 @@ test("price down, PCR up: the 29-Dec text, three short lines, no disclaimer", ()
   assert.doesNotMatch(t, /advice|signal/i);
   assert.equal(markdownError(t), null);
   assert.match(buildPcrUpText(DAY_29, { shortStopped: true }), /The score wanted a short tonight; your rule stopped it\.$/);
+  assert.match(buildPcrUpText(DAY_29, { shortStopped: true, shortSentAt: "15:33 IST" }), /52%\)\. A short already went out at 15:33 IST\.$/);
 });
 
 test("price down, PCR up: any rise counts; price up, a flat or a lower PCR and a missing reading do not", () => {

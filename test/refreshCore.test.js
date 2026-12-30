@@ -222,14 +222,14 @@ const alertKeys = (commands) => commands.filter((c) => c[0] === "SET" && String(
 
 for (const [name, now, checked, keys] of [
   ["10:00: not checked yet", LIVE_10AM, false, []],
-  ["14:45: checked before the first BTST/STBT message", Date.UTC(2026, 10, 11, 9, 15), true, []],
+  ["14:15: checked before the first BTST/STBT message", Date.UTC(2026, 10, 11, 8, 45), true, []],
   ["15:35: checked, and the price-down message is due", Date.UTC(2026, 10, 11, 10, 5), true, ["nifty:alert:pcr-up-price-down:2026-11-11"]],
 ]) {
   const commands = [];
   test(`refresh core, PCR rule ${name}`, withEnv({ now, stored: { nifty_eod_history_v3: [PREV_ROW] }, commands }, async () => {
     const r = await near();
     assert.equal(r.ok, true, r.error);
-    assert.deepEqual(r.payload.eodDecision.pcrRule, { on: true, checked, reason: checked ? null : "checked from 14:30" });
+    assert.deepEqual(r.payload.eodDecision.pcrRule, { on: true, checked, reason: checked ? null : "checked from 14:15" });
     assert.deepEqual(alertKeys(commands), keys);
   }));
 }
@@ -246,6 +246,25 @@ test("refresh core, PCR rule on an expiry-day afternoon: read from the next expi
 }));
 
 const claimedStbt = { id: "ct-1", at: "2026-11-11T10:03:00.000Z", call: { verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -3, time: "15:33" } };
+for (const [name, queryExpiry, writes] of [["the poller's chain", "near", true], ["another expiry opened on the website", "monthly", false]]) {
+  const commands = [];
+  const env = { now: Date.UTC(2026, 10, 11, 10, 2), nseTime: "11-Nov-2026 15:32:00", stored: { nifty_eod_history_v3: [PREV_ROW] }, commands };
+  test(`refresh core, 15:32: ${name} ${writes ? "writes" : "leaves"} the day's row, the BTST/STBT messages and the order check${writes ? "" : " alone"}`, withEnv(env, async () => {
+    const on = { CARRY_BRIDGE_ENABLED: "true", FLOW_BRIDGE_URL: "https://algo.invalid/x", FLOW_BRIDGE_SECRET: "s" };
+    Object.assign(process.env, on);
+    try {
+      const r = await mod.refreshLiveSnapshot({ queryExpiry, awaitPersist: true, source: "browser", deadlineMs: Date.now() + 12000 });
+      assert.equal(r.ok, true, r.error);
+      assert.equal(r.payload.eodHistory.some((x) => x.isoDate === "2026-11-11"), writes);
+      assert.equal(r.payload.eodHistory.some((x) => x.isoDate === "2026-11-09"), true, "the record is still shown");
+      const touched = (p) => commands.some((c) => c.some((x) => String(x).startsWith(p)));
+      assert.deepEqual([touched("nifty:carry:polls:"), touched("nifty:eod_slot_dispatched:")], [writes, writes]);
+    } finally {
+      for (const k of Object.keys(on)) delete process.env[k];
+    }
+  }));
+}
+
 test("refresh core: today's track-record row takes the call from the day's claim", withEnv({ now: Date.UTC(2026, 10, 11, 10, 4), nseTime: "11-Nov-2026 15:34:00", stored: { nifty_eod_history_v3: [PREV_ROW], "nifty:carry:claim:2026-11-11": claimedStbt } }, async () => {
   const r = await near();
   const row = r.payload.eodHistory.find((x) => x.isoDate === "2026-11-11");

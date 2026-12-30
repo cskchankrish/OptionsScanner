@@ -89,6 +89,16 @@ test("decision: a short is stopped, says which rule stopped it, and keeps the gr
   assert.equal(r.card.headline, "NO CARRY");
 });
 
+test("decision: after a short was sent the text says so, and a rule without a reading says that no short is sent", () => {
+  const late = calculateEODDecision({ ...SHORT_DAY, pcrRule: { on: true, tried: true, checked: true, reason: null, veto: stbtPcrVeto(readPcrDay(DAY), { sentAt: "15:33 IST" }) } });
+  assert.match(late.action, /^The score says short \(-\d\)\. A short already went out at 15:33 IST; your rule would stop it now: Nifty is 168 points down but the PCR is not lower\./);
+  assert.doesNotMatch(late.action, /Stopped by/);
+  const blind = calculateEODDecision({ ...SHORT_DAY, pcrRule: { on: true, tried: true, checked: false, reason: "no close reading for the previous session", veto: null } });
+  assert.equal(blind.bias, "BEARISH", "the reading itself is unchanged");
+  const text = "No short is sent: your PCR rule could not be checked (no close reading for the previous session).";
+  assert.ok(blind.action.includes(text) && blind.card.caveat.includes(text));
+});
+
 test("decision: the rule touches nothing when it is off, when it does not object, for a long, or below the threshold", () => {
   const same = (extra, base = SHORT_DAY) => {
     const a = calculateEODDecision(base), b = calculateEODDecision({ ...base, ...extra });

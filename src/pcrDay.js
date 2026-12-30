@@ -74,8 +74,11 @@ export function pcrPairText(d) {
   return `PCR ${n2(d.pcr)}, was ${n2(d.prev.pcr)}${extra}`;
 }
 
-/** The owner's rule for this reading: why an STBT is stopped, or null when the rule does not object. */
-export function stbtPcrVeto(d) {
+/**
+ * The owner's rule for this reading: why an STBT is stopped, or null when the rule does not object.
+ * sentAt ("15:33 IST"): a short already went to the Algo today, so the text must not say it was stopped.
+ */
+export function stbtPcrVeto(d, { sentAt = null } = {}) {
   if (!d || !d.ok || !d.priceDown || !d.pcrNotLower) return null;
-  return `Stopped by your rule: Nifty is ${Math.round(Math.abs(d.movePts))} points down but the PCR is not lower. ${pcrPairText(d)}.`;
+  return `${sentAt ? `A short already went out at ${sentAt}; your rule would stop it now` : "Stopped by your rule"}: Nifty is ${Math.round(Math.abs(d.movePts))} points down but the PCR is not lower. ${pcrPairText(d)}.`;
 }

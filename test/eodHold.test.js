@@ -14,7 +14,7 @@ const stbt = { verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -4, car
 
 function memStore() {
   const m = new Map();
-  return { m, get: async (k) => (m.has(k) ? m.get(k) : null), setNx: async (k, v) => (m.has(k) ? false : (m.set(k, v), true)) };
+  return { m, get: async (k) => (m.has(k) ? m.get(k) : null), set: async (k, v) => { m.set(k, v); return "OK"; }, setNx: async (k, v) => (m.has(k) ? false : (m.set(k, v), true)) };
 }
 
 test("final minute: 15:38 on a weekday with the held-verdict regime; not before, not on closed days or before 7-Dec", () => {
@@ -79,8 +79,15 @@ test("29-Dec replay: the call sent at 15:33 stays on the card although the readi
   assert.equal(v.verdict, "CARRY NIFTY PE (STBT)");
   assert.equal(v.card.heldNote, "The call sent to the Algo at 15:33 IST");
   assert.equal(v.card.afterWindow, "After the window, not acted on (15:38): No carry, score -1");
-  // Never replaced, never throws.
-  assert.equal(await holdSentDecision({ store: s, date: "2026-12-29", nowMins: 934, decision: noCarry }), false);
-  assert.equal(await holdSentDecision({ store: { setNx: async () => { throw new Error("down"); } }, date: "2026-12-29", nowMins: 933, decision: stbt }), false);
+  // Never throws.
+  assert.equal(await holdSentDecision({ store: { set: async () => { throw new Error("down"); } }, date: "2026-12-29", nowMins: 933, decision: stbt }), false);
   assert.equal(await holdSentDecision({ store: null, date: "2026-12-29", nowMins: 933, decision: stbt }), false);
+});
+
+test("an order sent at 15:37 while another refresh already held the 15:38 reading: the sent call wins", async () => {
+  const s = memStore();
+  await holdEodAfterWindow({ store: s, date: "2026-12-29", nowMins: 938, decision: noCarry });
+  assert.equal(await holdSentDecision({ store: s, date: "2026-12-29", nowMins: 937, decision: stbt }), true);
+  const v = await holdEodAfterWindow({ store: s, date: "2026-12-29", nowMins: 939, decision: noCarry });
+  assert.equal(v.card.heldNote, "The call sent to the Algo at 15:37 IST");
 });

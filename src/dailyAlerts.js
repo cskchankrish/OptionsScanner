@@ -138,13 +138,14 @@ export function buildPcrDivergenceText(e, timeStr = "15:35") {
 export const PCR_UP_HISTORY = Object.freeze({ n: 59, higher: 34, otherPct: 52 });
 
 /** The Telegram text when Nifty is down on the day and the PCR is up, or null. `d` is readPcrDay's answer. */
-export function buildPcrUpText(d, { timeStr = "15:35", shortStopped = false } = {}) {
+export function buildPcrUpText(d, { timeStr = "15:35", shortStopped = false, shortSentAt = null } = {}) {
   if (!d || !d.ok || !d.priceDown || !d.pcrUp) return null;
   const h = PCR_UP_HISTORY;
+  const short = shortSentAt ? ` A short already went out at ${shortSentAt}.` : shortStopped ? " The score wanted a short tonight; your rule stopped it." : "";
   return [
     `📈 *Price down, PCR up* — ${dayLabel(d.date)}, ${timeStr}`,
     `Nifty *${n0(d.spot)}*, ${n0(Math.abs(d.movePts))} below the ${dayLabel(d.prev.date)} close. *${pcrPairText(d)}*.`,
-    `After such days Nifty was higher at 09:20 the next morning ${h.higher} times out of ${h.n} (${Math.round((h.higher / h.n) * 100)}%; after other down days ${h.otherPct}%).${shortStopped ? " The score wanted a short tonight; your rule stopped it." : ""}`,
+    `After such days Nifty was higher at 09:20 the next morning ${h.higher} times out of ${h.n} (${Math.round((h.higher / h.n) * 100)}%; after other down days ${h.otherPct}%).${short}`,
   ].join("\n");
 }
 
@@ -170,8 +171,9 @@ export const pcrUpClaimKey = (date) => `nifty:alert:pcr-up-price-down:${date}`;
 /**
  * Runs the checks for this minute. Each sends at most once a day (SET NX claim, released when the
  * send fails so a later minute in its window retries). Never throws.
- * @param {{ date, minutes, timeStr, dayType, spot, pcr, expiry, eodHistory, pcrDay, shortStopped, enabled?: { dayType, pcr }, deps }} i
- *   pcrDay: readPcrDay's answer (src/pcrDay.js); shortStopped: the owner's PCR rule stopped a short today
+ * @param {{ date, minutes, timeStr, dayType, spot, pcr, expiry, eodHistory, pcrDay, shortStopped, shortSentAt, enabled?: { dayType, pcr }, deps }} i
+ *   pcrDay: readPcrDay's answer (src/pcrDay.js); shortStopped: the owner's PCR rule stopped a short today;
+ *   shortSentAt: a short had already gone to the Algo ("15:33 IST")
  */
 export async function dispatchDailyAlerts(i) {
   const res = { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" }, pcrUp: { status: "NOT_DUE" } };
@@ -186,7 +188,7 @@ export async function dispatchDailyAlerts(i) {
       res.pcr = e.status === "MATCH"
         ? await claimAndSend({ key: pcrClaimKey(i.date), text: buildPcrDivergenceText(e, i.timeStr), deps: i.deps })
         : { status: e.status, reason: e.reason || null };
-      const text = buildPcrUpText(i.pcrDay, { timeStr: i.timeStr, shortStopped: i.shortStopped });
+      const text = buildPcrUpText(i.pcrDay, { timeStr: i.timeStr, shortStopped: i.shortStopped, shortSentAt: i.shortSentAt });
       res.pcrUp = text
         ? await claimAndSend({ key: pcrUpClaimKey(i.date), text, deps: i.deps })
         : { status: i.pcrDay?.ok ? "NO_MATCH" : "SKIP", reason: i.pcrDay?.reason || null };

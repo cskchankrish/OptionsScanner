@@ -370,6 +370,10 @@ All of these must hold, checked in this order. The first one that fails is recor
 
 1. The poll falls inside the window, on a weekday (Mon–Fri; the Sunday Muhurat session is excluded).
 2. The carry category is BTST or STBT. The mapping is the same `bias` mapping the flip alerts use.
+   Only refreshes of the poller's chain count: another expiry opened on the website is not looked at.
+   A short also needs the owner's PCR rule (`src/pcrDay.js`, 30-Dec-2026): Nifty down on the day with a
+   PCR that is not lower makes it NO_CARRY, and without a reading no short is sent
+   (`STBT_PCR_VETO=off` switches the rule off; docs/daily-alerts.md, section 3).
 3. The category is identical on the last `CARRY_REQUIRED_POLLS` in-window polls. These are kept in
    `nifty:carry:polls:<date>`.
 4. Agreement is at least `CARRY_MIN_AGREEMENT`.

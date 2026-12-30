@@ -64,12 +64,14 @@ export function heldEodView(held, current, { nowMins } = {}) {
 /**
  * An order went out (15:31-15:37): the decision it was sent on is the day's official verdict, so it is
  * held from now on (29-Dec-2026: STBT sent at 15:33 while the card said "do not carry" from 15:38).
+ * It also replaces a 15:38 reading that another refresh stored while the order was being sent.
  * Never throws; when the write fails the card holds the 15:38 reading, as before.
  */
 export async function holdSentDecision({ store, date, nowMins, decision }) {
   try {
     if (!store || !decision) return false;
-    return Boolean(await store.setNx(eodHoldKey(date), { at: hhmm(Math.floor(Number(nowMins))), sent: true, decision }, EOD_HOLD_TTL_SEC));
+    await store.set(eodHoldKey(date), { at: hhmm(Math.floor(Number(nowMins))), sent: true, decision }, EOD_HOLD_TTL_SEC);
+    return true;
   } catch (e) {
     return false;
   }
