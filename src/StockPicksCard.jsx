@@ -1,0 +1,150 @@
+/**
+ * The first stock names of the 15:15 list, on top of the Top tab (owner, 30-Dec-2026): two for calls and two for puts, with a
+ * third in reserve on each side, and how the last list did. Data and checks: src/stockPicks.js. Display only.
+ */
+import { useEffect, useState } from "react";
+import { newListExpected, picksState } from "./stockPicks.js";
+
+const SIDES = {
+  CE: { icon: "📈", plan: "if it breaks out", level: "Buy Above", color: "#16a34a", daily: "down", fits: "good" },
+  PE: { icon: "📉", plan: "if it breaks down", level: "Sell Below", color: "#ef4444", daily: "up", fits: "caution" },
+};
+const NIFTY_WORD = { good: "strong", mixed: "mixed", caution: "weak" };
+const RESERVE = 2; // names from this place on are the reserve
+
+const day = (iso, opts) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", ...opts }).replace(",", "");
+const dayMonth = (iso) => day(iso, { day: "numeric", month: "short" });
+const weekday = (iso) => day(iso, { weekday: "short", day: "numeric", month: "short" });
+const price = (v) => v.toLocaleString("en-IN", v >= 1000 ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const premium = (v) => v.toLocaleString("en-IN", { maximumFractionDigits: 2 });
+const rupees = (v) => `₹${Math.round(Math.abs(v)).toLocaleString("en-IN")}`;
+const gain = (v) => `${v < 0 ? "−" : v > 0 ? "+" : ""}${rupees(v)}`;
+
+function Name({ x, side, place, t }) {
+  const s = SIDES[side];
+  const reserve = place >= RESERVE;
+  const [expiryDay, expiryMonth, strike] = x.option.split(" ");
+  const why = [...x.more, x.watched ? `on watch ${dayMonth(x.watched)}` : null].filter(Boolean).join(", ");
+  return (
+    <div style={{ borderTop: `1px solid ${t.border}`, padding: reserve ? "7px 0 2px" : "9px 0", opacity: reserve ? 0.8 : 1 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
+        <span>
+          <span style={{ color: t.textSub, fontSize: 11, fontWeight: 700 }}>{reserve ? "Reserve" : `${place + 1}.`} </span>
+          <b style={{ fontFamily: "monospace", fontSize: reserve ? 13 : 16, color: t.text }}>{x.sym}</b>
+          <span style={{ color: t.textSub, fontSize: 12 }}> {price(x.price)}</span>
+        </span>
+        <b style={{ color: s.color, fontSize: reserve ? 12 : 14, whiteSpace: "nowrap" }}>{s.level} {price(x.level)}</b>
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginTop: 2, fontSize: reserve ? 12 : 13, color: t.text }}>
+        <span><b>{strike} {side}</b> <span style={{ color: t.textSub }}>{Number(expiryDay)} {expiryMonth}</span> at <b>{premium(x.premium)}</b></span>
+        <span style={{ whiteSpace: "nowrap" }}>a lot <b>{rupees(x.premium * x.lot)}</b></span>
+      </div>
+      {!reserve && (
+        <div style={{ fontSize: 11, color: t.textSub, marginTop: 3, lineHeight: 1.45 }}>
+          <b>{x.why.join(" + ")}</b>{why ? `: ${why}` : ""}
+        </div>
+      )}
+      {x.against && (
+        <div style={{ fontSize: 11, color: "#d97706", marginTop: 2 }}>⚠️ daily MACD {s.daily} since {dayMonth(x.against)}: be quick</div>
+      )}
+    </div>
+  );
+}
+
+function Side({ side, names, word, t }) {
+  const s = SIDES[side];
+  return (
+    <div style={{ border: `1px solid ${t.border}`, borderTop: `3px solid ${s.color}`, borderRadius: 10, padding: "9px 12px 6px", background: t.surface2, minWidth: 0 }}>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 7 }}>
+        <b style={{ color: s.color, fontSize: 14 }}>{s.icon} {side}</b>
+        <span style={{ color: t.textSub, fontSize: 11 }}>{s.plan}</span>
+        {word === s.fits && <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 700, color: t.textSub }}>with NIFTY</span>}
+      </div>
+      {names.length ? names.map((x, i) => <Name key={x.sym} x={x} side={side} place={i} t={t} />)
+        : <div style={{ borderTop: `1px solid ${t.border}`, padding: "10px 0", fontSize: 12, color: t.textSub }}>No stock passed for {side}.</div>}
+    </div>
+  );
+}
+
+function LastList({ last, result, t }) {
+  const totals = ["CE", "PE"].filter((side) => result?.[side]?.n)
+    .map((side) => `${side} ${result[side].won} of ${result[side].n} gained, ${gain(result[side].rupees)}`).join(" · ");
+  if (!last?.rows.length && !totals) return null;
+  return (
+    <div style={{ marginTop: 10, fontSize: 12, color: t.textSub, lineHeight: 1.6 }}>
+      {last?.rows.length ? (
+        <>
+          <b style={{ color: t.text }}>The list of {dayMonth(last.day)}, a day later</b>
+          {last.rows.map((x) => {
+            const made = x.now === null ? null : (x.now - x.was) * x.lot;
+            return (
+              <div key={`${x.side}${x.sym}`} style={{ display: "flex", gap: "0 8px", flexWrap: "wrap" }}>
+                <span style={{ color: SIDES[x.side].color, fontWeight: 700 }}>{x.sym} {x.option.split(" ").slice(2).join(" ")}</span>
+                <span>{premium(x.was)} → {made === null ? "no trade" : premium(x.now)}</span>
+                {made !== null && <b style={{ color: made > 0 ? "#16a34a" : made < 0 ? "#ef4444" : t.textSub }}>{gain(made)}</b>}
+                <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : "no break"}</span>
+              </div>
+            );
+          })}
+        </>
+      ) : null}
+      {totals ? <div><b style={{ color: t.text }}>First two of every list so far:</b> {totals} <span style={{ color: t.textSub }}>(one lot each from 15:15 to 15:15 the next day, before charges)</span></div> : null}
+    </div>
+  );
+}
+
+export function StockPicksView({ picks, nowMs, t }) {
+  const state = picksState(picks, nowMs);
+  const { nifty } = picks;
+  const order = nifty.word === "caution" ? ["PE", "CE"] : ["CE", "PE"];
+  return (
+    <section aria-label="Stock picks of the 15:15 list" style={{ margin: "12px 14px 0", background: t.surface, border: `1.5px solid ${t.border}`, borderRadius: 12, padding: "12px 14px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+        <b style={{ fontSize: 16, color: t.text }}>🎯 Stock picks for {weekday(picks.next)}</b>
+        <span style={{ fontSize: 11, color: t.textSub }}>list of {dayMonth(picks.day)}, {picks.at}</span>
+      </div>
+      {state !== "CURRENT" && (
+        <div style={{ fontSize: 12, fontWeight: 700, color: "#d97706", marginTop: 4 }}>
+          {state === "WAITING" ? "Today's list is not here yet. This is the last one." : `This list is over: it was for ${weekday(picks.next)}.`}
+        </div>
+      )}
+      <div style={{ fontSize: 12, color: t.textSub, margin: "4px 0 10px", lineHeight: 1.5 }}>
+        NIFTY {price(nifty.close)} ({nifty.change < 0 ? "−" : "+"}{Math.abs(nifty.change).toFixed(1)}%) looked <b style={{ color: t.text }}>{NIFTY_WORD[nifty.word]}</b>
+        {nifty.against.length ? `: ${nifty.against.join(" · ")}` : ""}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(300px,100%),1fr))", gap: 10, alignItems: "start" }}>
+        {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} t={t} />)}
+      </div>
+      <LastList last={picks.last} result={picks.result} t={t} />
+    </section>
+  );
+}
+
+/** Reads the list while the tab is open: once a minute when a new one is due, otherwise every quarter of an hour. */
+export function StockPicksCard({ active, t }) {
+  const [picks, setPicks] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    let alive = true;
+    let latest = null;
+    let askedAt = 0;
+    const load = async () => {
+      askedAt = Date.now();
+      try {
+        const res = await fetch("/api/nifty-oi?stockPicks=1");
+        const body = await res.json();
+        if (alive && body?.success && body.picks) { latest = body.picks; setPicks(body.picks); }
+      } catch (e) { /* the list shown stays */ }
+    };
+    setNowMs(Date.now());
+    load();
+    const id = setInterval(() => {
+      const at = Date.now();
+      setNowMs(at);
+      if (document.visibilityState !== "hidden" && at - askedAt >= (newListExpected(latest, at) ? 55000 : 900000)) load();
+    }, 20000);
+    return () => { alive = false; clearInterval(id); };
+  }, [active]);
+  return picks ? <StockPicksView picks={picks} nowMs={nowMs} t={t} /> : null;
+}

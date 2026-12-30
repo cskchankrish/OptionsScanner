@@ -52,6 +52,7 @@ import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 import { ingestOfficialEod, OFFICIAL_SEND_OPTS } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
+import { ingestStockPicks } from "../src/stockPicks.js";
 import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 import { buildCarryRead } from "../src/carryBridge.js";
 import { buildTurnRead } from "../src/turnRead.js";
@@ -236,6 +237,8 @@ function defaultDeps() {
     ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
     // Brent for the header tile, pushed by the VM (nifty-algo live/brent_feed.py). Display only.
     ingestBrent: (raw, { nowMs }) => ingestBrent(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
+    // The first stock names of the 15:15 list for the Top tab (nifty-algo live/stock_shortlist.py). Display only.
+    ingestStockPicks: (raw, { nowMs }) => ingestStockPicks(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
     // Official end-of-day futures data (NSE bhavcopy) pushed by the VM after ~18:00 IST.
     ingestOfficial: (raw, { nowMs }) => {
       const store = scStoreFromCommand(redisRestCommand);
@@ -350,19 +353,23 @@ export function createPollHandler(overrides = {}) {
       return res.status(code).json({ ...out, source: authSource });
     }
 
-    // VM Brent push (live/brent_feed.py): one display number, round the clock. It never refreshes,
-    // alerts or decides anything — header secret only, like the pushes above.
-    if (secretAuth.ok && parsedBody && "brent" in parsedBody) {
+    // VM pushes that are only shown: Brent round the clock (live/brent_feed.py) and the stock names of the 15:15 list
+    // (live/stock_shortlist.py). They never refresh, alert or decide anything — header secret only, like the pushes above.
+    const shown = secretAuth.ok && parsedBody
+      ? [["brent", "BRENT", deps.ingestBrent], ["stockPicks", "PICKS", deps.ingestStockPicks]].find(([key]) => key in parsedBody)
+      : null;
+    if (shown) {
+      const [key, name, ingest] = shown;
       if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
-        return res.status(401).json({ ok: false, error: "a Brent push must send the secret in the x-webhook-secret header" });
+        return res.status(401).json({ ok: false, error: `a ${key} push must send the secret in the x-webhook-secret header` });
       }
       let out;
       try {
-        out = await deps.ingestBrent(parsedBody.brent, { nowMs: deps.now() });
+        out = await ingest(parsedBody[key], { nowMs: deps.now() });
       } catch (e) {
-        out = { ok: false, status: "BRENT_FAILED", error: String(e?.message || e).slice(0, 300) };
+        out = { ok: false, status: `${name}_FAILED`, error: String(e?.message || e).slice(0, 300) };
       }
-      return res.status(out.ok ? 200 : out.status === "BRENT_REJECTED" ? 422 : 502).json({ ...out, source: authSource });
+      return res.status(out.ok ? 200 : out.status === `${name}_REJECTED` ? 422 : 502).json({ ...out, source: authSource });
     }
 
     // The gate for every poller: a closed weekend day (any Saturday/Sunday not in the Muhurat date
