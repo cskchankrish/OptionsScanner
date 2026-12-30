@@ -52,6 +52,7 @@ const btst = (o = {}) => ({ bias: "BULLISH", verdict: "CARRY NIFTY CE (BTST)", s
 function harness({ env = ENV_ON, algo } = {}) {
   const store = fakeStore();
   const sent = [];
+  const opts = [];
   const calls = [];
   let seq = 0;
   let nowMs = at(931);
@@ -62,14 +63,14 @@ function harness({ env = ENV_ON, algo } = {}) {
       calls.push({ url, init });
       return algo ? algo(url, init) : new Response(JSON.stringify({ status: "accepted", reason: null, mode: "live", orderRef: "C-1" }), { status: 200 });
     },
-    sendText: async (t) => { sent.push(t); return true; },
+    sendText: async (t, o) => { sent.push(t); opts.push(o); return true; },
     newId: (ms) => `ct-${ms}-${String(++seq).padStart(8, "0")}`,
   };
   const poll = (m, { decision = stbt(), spot = 24000, ts = TS_FRESH, dow = THU, sec = 0, deadline = null, call = null } = {}) => {
     nowMs = at(m, sec);
     return carry.runCarryDispatch({ istMinutes: m, istDateStr: DATE, dayOfWeek: dow, eodDecision: decision, spot, dataTimestamp: ts, deadlineMs: deadline, call, store, deps });
   };
-  return { store, sent, calls, deps, poll, setNow: (ms) => { nowMs = ms; } };
+  return { store, sent, opts, calls, deps, poll, setNow: (ms) => { nowMs = ms; } };
 }
 
 // ── Disabled = no behaviour ──
@@ -333,6 +334,55 @@ test("15:38 report: sent once with the failing condition", async () => {
   assert.equal((await h.poll(939)).status, "REPORT_ALREADY_SENT");
   assert.equal((await h.poll(940)).status, "REPORT_ALREADY_SENT");
   assert.equal(h.sent.length, 1);
+});
+
+test("every carry message gets a second try that says it is a repeat, within the time the poll has left", async () => {
+  const near = (x, want) => assert.ok(Math.abs(x - want) <= 60, `${x} instead of ${want}`);
+  const check = (o, total) => {
+    assert.equal(o.retry, true);
+    assert.equal(o.markRepeat, true);
+    near(o.totalMs, total);
+    near(o.timeoutMs, Math.max(2500, total - 2500));
+    assert.ok(o.totalMs - o.timeoutMs >= 1440, "the pause and at least 0.9 s for the second try");
+  };
+  // The report of a poll that has just begun (deadline 12 s after its start): 7 s at most, 4.5 s for the first answer.
+  const a = harness();
+  await a.poll(938, { deadline: Date.now() + 12_000 });
+  check(a.opts[0], 7000);
+  // Late in the poll: still two tries, 4 s together.
+  const b = harness();
+  await b.poll(938, { deadline: Date.now() + 5000 });
+  check(b.opts[0], 4000);
+  // No deadline known.
+  const c = harness();
+  await c.poll(938);
+  check(c.opts[0], 5000);
+  // After a dispatch: the messages end 3 s before the deadline.
+  const d = harness();
+  for (const m of [931, 932]) await d.poll(m);
+  assert.equal((await d.poll(933, { deadline: Date.now() + 9_000 })).status, "DISPATCHED");
+  assert.equal(d.opts.length, 2);
+  d.opts.forEach((o) => check(o, 6000));
+  // The "no fill report" alert comes before this poll's own checks: the shortest time, however much there is.
+  const f = harness();
+  f.store.data[carry.CARRY_ACTIVE_KEY] = { id: "ct-8", verdict: "STBT", dir: "SHORT", execution: { status: "ACCEPTED", at: new Date(at(930)).toISOString() } };
+  await f.poll(937, { deadline: Date.now() + 12_000 });
+  assert.match(f.sent[0], /NO CARRY FILL REPORT/);
+  check(f.opts[0], 4000);
+  // The Algo's own reports: shorter than the 10 s it waits for the answer.
+  const e = harness();
+  e.store.data[carry.CARRY_ACTIVE_KEY] = { id: "ct-9", verdict: "STBT", dir: "SHORT", execution: { status: "ACCEPTED" } };
+  assert.equal((await carry.handleCarrySync({ payload: { grade: "CARRY_FAILED", tradeId: "ct-9", reason: "x" }, store: e.store, deps: e.deps })).status, 200);
+  check(e.opts[0], 7000);
+});
+
+test("the poll hands the options for the second try on to Telegram", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../api/nifty-oi.js", import.meta.url), "utf8");
+  const call = src.slice(src.indexOf("await runCarryDispatch({"), src.indexOf("newId: newCarryId"));
+  assert.match(call, /sendText: async \(text, opts\) => \{[\s\S]*return sendTelegramText\(text, opts\);/);
+  // The scorecard's message goes out just before the 15:38 report in the same poll: two tries, but within 4.5 s.
+  assert.match(src, /const scSend = async \(text\) => \{[\s\S]{0,120}return sendTelegramText\(text, \{ timeoutMs: 3000, totalMs: 4500, retry: true, markRepeat: true \}\);/);
 });
 
 test("15:38 report: says when no poll ran in the window; not sent after a dispatch; not sent at weekends", async () => {

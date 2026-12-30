@@ -954,21 +954,36 @@ function slotClockMins(hhmm) {
   return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
 }
 
+/** A second Telegram request with less time than this left is not started (new connection and answer: about 0.6 s). */
+const SECOND_SEND_MIN_MS = 800;
+const SEND_PAUSE_MS = 500;
+/** On top of a second copy when the first may have arrived, so that it never looks like another trade. */
+const REPEAT_NOTE = "🔁 Same message again: Telegram did not confirm the first one.";
+
 /**
  * Plain Telegram text sender (watchdog / operational alerts). Returns true only when Telegram
- * accepted the message. A Markdown rejection (HTTP 400) is re-sent once as plain text. With
- * { retry: true }, a network error, timeout, 429 or 5xx is tried once more after a short pause.
- * At most two requests, so the worst case is about 2 × timeoutMs. Never throws. It goes to the owner's
- * chat; another `chatId` is named only for the copies of the Turn Tracker's alerts (src/turnCopies.js).
+ * accepted the message. A Markdown rejection (HTTP 400) is re-sent once as plain text (`plain`, else the
+ * text without its escapes). With { retry: true }, a network error, timeout, 429 or 5xx is tried once
+ * more after a short pause. At most two requests, so the worst case is about 2 × timeoutMs, or `totalMs`
+ * for both together. Never throws. It goes to the owner's chat; another `chatId` is named only for the
+ * copies of the Turn Tracker's alerts (src/turnCopies.js).
+ * No answer in time does not mean "not delivered". `markRepeat` puts REPEAT_NOTE on top of the second copy
+ * when the first may have arrived; `onSilent` is called for each request that got no answer in time.
  */
-export async function sendTelegramText(text, { timeoutMs = 3000, retry = false, chatId = process.env.TELEGRAM_CHAT_ID } = {}) {
+export async function sendTelegramText(text, { timeoutMs = 3000, retry = false, totalMs = null, markRepeat = false, plain = null, onSilent = null, chatId = process.env.TELEGRAM_CHAT_ID } = {}) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   if (!botToken || !chatId) return false;
+  const endAt = Number.isFinite(totalMs) ? Date.now() + totalMs : Infinity;
+  const noTimeLeft = (pauseMs = 0) => {
+    if (endAt - Date.now() - pauseMs >= SECOND_SEND_MIN_MS) return false;
+    console.error("Telegram text: no time left for a second try");
+    return true;
+  };
   const post = (body) => fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, ...body }),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(timeoutMs, endAt - Date.now())))),
   });
   const markdown = { text, parse_mode: "Markdown" };
   let r = null;
@@ -976,6 +991,7 @@ export async function sendTelegramText(text, { timeoutMs = 3000, retry = false, 
     r = await post(markdown);
   } catch (err) {
     console.error("Telegram text send error:", err.message);
+    if (err?.name === "TimeoutError") onSilent?.();
     r = null;
   }
   if (r && r.ok) return true;
@@ -987,18 +1003,24 @@ export async function sendTelegramText(text, { timeoutMs = 3000, retry = false, 
   }
   try {
     if (r && r.status === 400) {
-      const r2 = await post({ text: String(text).replace(/\\([_*`[])/g, "$1") });
+      if (noTimeLeft()) return false;
+      const r2 = await post({ text: plain ?? String(text).replace(/\\([_*`[])/g, "$1") });
       if (!r2.ok) console.error(`Telegram text plain-text fallback also failed (HTTP ${r2.status})`);
       return r2.ok;
     }
     if (retry && transient) {
-      await new Promise((ok) => setTimeout(ok, 500));
-      const r2 = await post(markdown);
-      if (!r2.ok) console.error(`Telegram text retry also failed (HTTP ${r2.status})`);
+      if (noTimeLeft(SEND_PAUSE_MS)) return false;
+      await new Promise((ok) => setTimeout(ok, SEND_PAUSE_MS));
+      // 429 = refused, so the first copy surely did not arrive. Anything else leaves that open.
+      const again = markRepeat && r?.status !== 429 ? { ...markdown, text: `${REPEAT_NOTE}\n${text}` } : markdown;
+      const r2 = await post(again);
+      if (r2.ok) console.warn("Telegram text: the second try was accepted");
+      else console.error(`Telegram text retry also failed (HTTP ${r2.status})`);
       return r2.ok;
     }
   } catch (err) {
     console.error("Telegram text second attempt error:", err.message);
+    if (err?.name === "TimeoutError") onSilent?.();
   }
   return false;
 }
@@ -1558,37 +1580,20 @@ export async function sendTelegramEODAlert(eodDecision, spot, floorStrike, roofS
   lines.push(`• *Live OptionsScanner:* https://niftyninjaa.vercel.app`);
 
   const rawText = lines.join("\n");
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: rawText,
-        parse_mode: "Markdown",
-      }),
-    });
-    if (res.ok) {
-      return true;
-    }
-    const errText = await res.text();
-    console.error("Telegram Markdown Send Error:", res.status, errText);
-    // Fallback: plain text. Escaped characters keep their character; bare markers are dropped.
-    const plainText = rawText.replace(/\\([_*`[])|[*`_]/g, (m, esc) => esc || "");
-    const retryRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: plainText,
-      }),
-    });
-    if (!retryRes.ok) console.error("Telegram EOD plain-text fallback also failed:", retryRes.status);
-    return retryRes.ok;
-  } catch (err) {
-    console.error("Telegram EOD alert error:", err.message);
-    return false;
-  }
+  // The carry dispatch and the snapshot write follow in the same poll: 5 s for both tries together.
+  let silent = false;
+  const sent = await sendTelegramText(rawText, {
+    timeoutMs: 3000,
+    totalMs: 5000,
+    retry: true,
+    markRepeat: true,
+    // Plain-text copy: escaped characters keep their character; bare markers are dropped.
+    plain: rawText.replace(/\\([_*`[])|[*`_]/g, (m, esc) => esc || ""),
+    onSilent: () => { silent = true; },
+  });
+  // A copy without an answer may have arrived, so the slot counts as sent: a freed one would bring a third
+  // copy with the next poll. Only a clear refusal or a network error frees it (dispatchEodRadarAlert).
+  return sent || silent;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

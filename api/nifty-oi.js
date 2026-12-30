@@ -4261,9 +4261,10 @@ async function refreshLiveSnapshotCore({
         const scStore = scStoreFromCommand(redisRestCommand);
         const scMins = getISTMinutes();
         const scDate = getISTIsoDateStr();
+        // Two tries within 4.5 s: at 15:38 the carry report follows in the same poll.
         const scSend = async (text) => {
           const { sendTelegramText } = await import("./tv-webhook.js");
-          return sendTelegramText(text);
+          return sendTelegramText(text, { timeoutMs: 3000, totalMs: 4500, retry: true, markRepeat: true });
         };
         await recordReading({
           store: scStore,
@@ -4361,9 +4362,9 @@ async function refreshLiveSnapshotCore({
             env: () => process.env,
             now: () => Date.now(),
             fetchImpl: (...a) => globalThis.fetch(...a),
-            sendText: async (text) => {
+            sendText: async (text, opts) => {
               const { sendTelegramText } = await import("./tv-webhook.js");
-              return sendTelegramText(text);
+              return sendTelegramText(text, opts);
             },
             newId: newCarryId,
           },

@@ -146,8 +146,24 @@ function mdSafe(v) {
   return String(v ?? "").replace(/[*_`[\]]/g, "").slice(0, 300);
 }
 
-async function say(deps, text) {
-  try { await deps.sendText(text); } catch (e) { /* Telegram failures never change state */ }
+// What a carry message may take, both tries together. The first answer is awaited 2.5 to 4.5 s; after a
+// pause of 0.5 s (sendTelegramText) the second try gets the rest, 1 to 2 s.
+const SEND_MIN_MS = 4000;
+const SEND_MAX_MS = 7000;   // the Algo waits 10 s for the answer to its report
+const SEND_AGAIN_MS = 2500;
+const SEND_REST_MS = 3000;  // left before the poll's deadline for the snapshot write and what else follows
+
+/**
+ * Sends one Telegram message; if Telegram does not confirm it, once more. The first one may have arrived
+ * all the same, so the second says that it is a repeat and never looks like another trade.
+ * @param {number} [endAt] when the request needs its time for something else (epoch ms)
+ */
+async function say(deps, text, endAt = Infinity) {
+  const totalMs = Math.min(SEND_MAX_MS, Math.max(SEND_MIN_MS, endAt - Date.now()));
+  const timeoutMs = Math.max(SEND_AGAIN_MS, totalMs - SEND_AGAIN_MS);
+  try {
+    await deps.sendText(text, { timeoutMs, totalMs, retry: true, markRepeat: true });
+  } catch (e) { /* Telegram failures never change state */ }
 }
 
 /** Short summary of an open carry for other messages / status views. */
@@ -199,7 +215,7 @@ export async function checkCarryStuck({ store, deps, cfg }) {
       `• Carry \`${t.verdict}\` (${t.dir}) · Trade ID \`${t.id}\``,
       `• Accepted ${Math.round((nowMs - at) / 1000)}s ago (limit ${cfg.fillWaitSec}s) with no CARRY\\_FILLED / CARRY\\_FAILED.`,
       `• State unchanged. This alert is sent once.`,
-    ].join("\n"));
+    ].join("\n"), 0); // the shortest time: this poll's own checks come after it
     return true;
   } catch (e) {
     return false;
@@ -228,6 +244,8 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   if (!store) return { status: "NO_REDIS" };
 
   await checkCarryStuck({ store, deps, cfg });
+  // The messages end 3 s before the poll's deadline. Without one, the time already used is not known: 5 s from here.
+  const endAt = Number.isFinite(deadlineMs) ? deadlineMs - SEND_REST_MS : Date.now() + 5000;
 
   const nowMs = deps.now();
   const isWeekday = dayOfWeek >= 1 && dayOfWeek <= 5;
@@ -242,7 +260,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
         return { status: "REPORT_ALREADY_SENT" };
       }
       const why = block?.reason || `no poll ran inside ${minsToHHMM(cfg.windowStartMins)}–${minsToHHMM(cfg.windowEndMins)} IST`;
-      await say(deps, `🌙 *Carry: nothing sent today* (${istDateStr}) — ${mdSafe(why)}${block?.at ? ` (last check ${mdSafe(block.time)} IST)` : ""}`);
+      await say(deps, `🌙 *Carry: nothing sent today* (${istDateStr}) — ${mdSafe(why)}${block?.at ? ` (last check ${mdSafe(block.time)} IST)` : ""}`, endAt);
       return { status: "REPORT_SENT", reason: why };
     } catch (e) {
       return { status: "REPORT_ERROR", error: e?.message };
@@ -307,9 +325,9 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   }
   let timeoutMs = cfg.timeoutMs;
   // Inside the poller the refresh core has a deadline (start + 12s; function cap 15s). Keep ~4.5s
-  // after the dispatch for the outcome read and write (milliseconds when Redis is healthy), the
-  // Telegram messages (sent in parallel, 3s client timeout) and the snapshot write. If that does
-  // not fit, skip: the next poll can send.
+  // after the dispatch for the outcome read and write (milliseconds when Redis is healthy) and the
+  // Telegram messages (sent in parallel, at most 4s when the dispatch took its whole time; see say).
+  // The snapshot write follows. If that does not fit, skip: the next poll can send.
   if (Number.isFinite(deadlineMs)) timeoutMs = Math.min(timeoutMs, deadlineMs - Date.now() - 4500);
   if (timeoutMs < 1000) return block("not enough request time left to dispatch");
 
@@ -352,7 +370,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
       // If the write landed although its reply was lost, remove it (only if it is ours).
       releaseCarry(store, id).catch(() => { /* Redis down: nothing more to do */ }),
       markNotSent("could not record the carry trade in Redis"),
-      say(deps, `⚠️ *Carry NOT sent* — could not record the carry trade in Redis (${istDateStr}). Trade ID \`${id}\``),
+      say(deps, `⚠️ *Carry NOT sent* — could not record the carry trade in Redis (${istDateStr}). Trade ID \`${id}\``, endAt),
     ]);
     return { status: "NOT_SENT_STATE_WRITE_FAILED" };
   };
@@ -373,7 +391,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
       const why = `carry ${other?.id || "?"} was recorded first${other?.origin === "owner_choice" ? " (your choice on Telegram)" : ""}`;
       await Promise.all([
         markNotSent(why),
-        say(deps, `🌙 *Carry not sent* (${istDateStr}) — ${mdSafe(why)}. Trade ID \`${id}\` unused.`),
+        say(deps, `🌙 *Carry not sent* (${istDateStr}) — ${mdSafe(why)}. Trade ID \`${id}\` unused.`, endAt),
       ]);
       return { status: "NOT_SENT_CARRY_RECORDED", id, other: other?.id ?? null };
     }
@@ -443,7 +461,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
     `• The scanner keeps tracking \`${mdSafe(cur.id)}\` only. Check both at the broker.`,
   ].join("\n") : null;
   // Distinct messages, sent in parallel to bound the time spent inside the poll.
-  await Promise.all([say(deps, conditionsMsg), say(deps, outcomeMsg), displacedMsg ? say(deps, displacedMsg) : null]);
+  await Promise.all([say(deps, conditionsMsg, endAt), say(deps, outcomeMsg, endAt), displacedMsg ? say(deps, displacedMsg, endAt) : null]);
   return { status: "DISPATCHED", outcome: d.outcome, id, entry };
 }
 
