@@ -73,7 +73,7 @@ carry or Algo order.
   as a veto like the others, names itself on the card, in the 15:38 "nothing sent" message and, when the
   PCR rose, in this alert (an unchanged PCR stops the short too, but sends no alert). It never touches a
   BTST. If the reading cannot be made (no stored close for the previous session, no live PCR) a short is
-  not sent either, and the card says so. A short that already went out stays; the texts then say so. On 59 rebuilt short calls the rule stopped 20: a
+  not sent either, and the card says so. A short call that was already sent stays the day's call, also when the Algo refused it; the texts then say so. On 59 rebuilt short calls the rule stopped 20: a
   bought option lost 11.8 points a unit on those and 2.9 on the 39 that were kept. It takes out some of
   the worse nights; it does not make the score good.
 - Checked from 14:15, the first BTST/STBT message. Switch: `STBT_PCR_VETO=off`.

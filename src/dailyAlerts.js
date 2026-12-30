@@ -25,6 +25,7 @@
 
 import { isExpiryDay } from "./pcrChart.js";
 import { previousCloseRow, pcrPairText } from "./pcrDay.js";
+import { previousSessionDate } from "./carryCheck.js";
 
 export { previousCloseRow };
 
@@ -110,8 +111,9 @@ export function evaluatePcrDivergence({ date, spot, pcr, expiry, eodHistory }) {
   // Both checks: after 15:30 on an expiry day the pushed chain may already be next week's, so the
   // calendar (Tuesday, or the trading day before a Tuesday holiday) decides even when the chain does not.
   if ((exp && exp === date) || isExpiryDay(date)) return { status: "SKIP", reason: "weekly expiry day (the PCR chain changes at the close)" };
+  // Yesterday's row only: when the track record cannot be read, the rows given here can be old ones.
   const y = previousCloseRow(eodHistory, date);
-  if (!y) return { status: "SKIP", reason: "no close reading for the previous session" };
+  if (!y || y.date !== previousSessionDate(date)) return { status: "SKIP", reason: "no close reading for the previous session" };
   const movePts = s - y.close;
   const dropPct = 1 - p / y.pcr; // > 0 when PCR fell
   const out = { date, spot: s, pcr: p, expiry: exp, prev: y, movePts, movePct: (movePts / y.close) * 100, pcrChangePct: -dropPct * 100 };
@@ -141,7 +143,7 @@ export const PCR_UP_HISTORY = Object.freeze({ n: 59, higher: 34, otherPct: 52 })
 export function buildPcrUpText(d, { timeStr = "15:35", shortStopped = false, shortSentAt = null } = {}) {
   if (!d || !d.ok || !d.priceDown || !d.pcrUp) return null;
   const h = PCR_UP_HISTORY;
-  const short = shortSentAt ? ` A short already went out at ${shortSentAt}.` : shortStopped ? " The score wanted a short tonight; your rule stopped it." : "";
+  const short = shortSentAt ? ` The short call was already sent at ${shortSentAt}.` : shortStopped ? " The score wanted a short tonight; your rule stopped it." : "";
   return [
     `📈 *Price down, PCR up* — ${dayLabel(d.date)}, ${timeStr}`,
     `Nifty *${n0(d.spot)}*, ${n0(Math.abs(d.movePts))} below the ${dayLabel(d.prev.date)} close. *${pcrPairText(d)}*.`,

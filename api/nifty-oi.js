@@ -593,6 +593,7 @@ export function __resetSessionStateForTests() {
   tlPendingWrite = null;
   cache = { data: null, timestamp: 0 };
   cacheByExpiry = new Map();
+  lastEodRows = null;
 }
 
 export function getActiveExpiryDate(contractExpiry) {
@@ -959,21 +960,33 @@ export async function saveRedisSessionPayload(payload, opts = {}) {
   return r.ok;
 }
 
-export async function getRedisEodHistory() {
-  if (!REDIS_URL || !REDIS_TOKEN) return null;
+let lastEodRows = null; // the track record as this instance last read or saved it, shown when a read fails
+
+/**
+ * The stored track record: { ok, rows }. ok false: it could not be read, so nothing may be saved over
+ * it. ok true with rows null: nothing is stored yet.
+ */
+async function readRedisEodHistory() {
+  if (!REDIS_URL || !REDIS_TOKEN) return { ok: false, rows: null };
   try {
     const res = await fetch(`${REDIS_URL}/get/nifty_eod_history_v3`, {
       headers: { Authorization: `Bearer ${REDIS_TOKEN}` },
       signal: AbortSignal.timeout(2500),
     });
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
-    if (!json.result) return null;
-    return typeof json.result === "string" ? JSON.parse(json.result) : json.result;
+    if (json?.error || json?.result === undefined) throw new Error(String(json?.error || "no result in the answer"));
+    const rows = typeof json.result === "string" ? JSON.parse(json.result) : json.result;
+    if (Array.isArray(rows) && rows.length) lastEodRows = rows;
+    return { ok: true, rows };
   } catch (e) {
     console.warn("Redis EOD history fetch error:", e.message);
-    return null;
+    return { ok: false, rows: null };
   }
+}
+
+export async function getRedisEodHistory() {
+  return (await readRedisEodHistory()).rows;
 }
 
 export async function saveRedisEodHistory(historyArray) {
@@ -998,12 +1011,13 @@ export async function saveRedisEodHistory(historyArray) {
 /**
  * Sanitised + misdated-resolution-healed history; saves it back when the stored copy changed
  * (closed days and settled serves, where the live reconcile does not run). Never throws.
+ * save false: the stored copy could not be read, so these rows are for display only.
  */
-async function healAndPersistEodHistory(history) {
+async function healAndPersistEodHistory(history, { save }) {
   const healed = healMisdatedResolutions(sanitizeEodHistory(history, { limit: 60 }));
   try {
     const before = JSON.stringify(sanitizeEodHistory(history, { limit: 60 }));
-    if (REDIS_URL && REDIS_TOKEN && JSON.stringify(healed) !== before) await saveRedisEodHistory(healed);
+    if (save && JSON.stringify(healed) !== before) await saveRedisEodHistory(healed);
   } catch (e) { /* display data only */ }
   return healed;
 }
@@ -1012,10 +1026,11 @@ async function healAndPersistEodHistory(history) {
 async function withHealedEodHistory(payload) {
   if (!payload || typeof payload !== "object") return payload;
   try {
-    let history = REDIS_URL ? await getRedisEodHistory() : null;
+    const stored = await readRedisEodHistory();
+    let history = stored.rows;
     if (!Array.isArray(history) || !history.length) history = Array.isArray(payload.eodHistory) ? payload.eodHistory : null;
     if (!history) return payload;
-    return { ...payload, eodHistory: await healAndPersistEodHistory(history) };
+    return { ...payload, eodHistory: await healAndPersistEodHistory(history, { save: stored.ok }) };
   } catch (e) {
     return payload;
   }
@@ -1143,10 +1158,10 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
   const nowMins = getISTMinutes();
   const dayOfWeek = getSessionDayOfWeek(); // calendar-gated: 0 only on a Muhurat day
 
-  let history = null;
-  if (REDIS_URL) {
-    history = await getRedisEodHistory();
-  }
+  // A failed read is not an empty record: this answer then shows the rows read last (or the built-in
+  // ones) and saves nothing, so one slow read can never replace the stored record.
+  const stored = await readRedisEodHistory();
+  let history = stored.ok ? stored.rows : lastEodRows;
   if (!Array.isArray(history) || history.length === 0) {
     history = [...CANONICAL_EOD_SEED_HISTORY];
   }
@@ -1154,11 +1169,11 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
   // "today" entry (stored closed-day rows are still not served). Misdated resolutions ARE repaired and
   // saved here (24-Nov-2026: a holiday-graded 23-Nov row must not wait for the next session).
   if (dayOfWeek === 6) {
-    return healAndPersistEodHistory(history);
+    return healAndPersistEodHistory(history, { save: stored.ok });
   }
 
   const repairKeysRan = [];
-  if (REDIS_URL && REDIS_TOKEN && !eodRepairChecked) {
+  if (stored.ok && !eodRepairChecked) {
     eodRepairChecked = true;
     const repair = await runEodHistoryRepairOnce({
       history,
@@ -1177,7 +1192,7 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
       if (repair.error.startsWith("claim failed")) eodRepairChecked = false; // Redis unreachable: try again later
     }
   }
-  if (REDIS_URL && REDIS_TOKEN && !eodRepairV2Checked) {
+  if (stored.ok && !eodRepairV2Checked) {
     eodRepairV2Checked = true;
     const repair = await runEodHistoryRepairOnce({
       history,
@@ -1201,7 +1216,7 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
   // yet checked, so after one save this reads nothing). A date Redis no longer holds comes back
   // empty and the row is marked "open not recorded".
   let timelinesByDate = null;
-  if (REDIS_URL && REDIS_TOKEN) {
+  if (stored.ok) {
     const clean = sanitizeEodHistory(history);
     // Plus the day of a held-verdict row (7-Dec-2026 on) still IN_PROGRESS from an earlier session:
     // its official close is read from that day's timeline (settleStaleProvisionalRows).
@@ -1241,7 +1256,8 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
     sentCall, // the call that went to the Algo is the day's verdict
   });
 
-  if (REDIS_URL) {
+  if (stored.ok) {
+    lastEodRows = history;
     if (repairKeysRan.length) {
       const saved = await saveRedisEodHistory(history);
       if (!saved) {

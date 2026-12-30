@@ -103,6 +103,7 @@ test("price up, PCR down: the other cases", () => {
   // Monday 23-Nov-2026: the trading day before the Tuesday holiday (24-Nov) was that week's expiry.
   assert.equal(evaluatePcrDivergence({ ...base, date: "2026-11-23", expiry: "01-Dec-2026", spot: 25526, pcr: 0.5 }).status, "SKIP", "holiday-shifted expiry");
   assert.equal(evaluatePcrDivergence({ ...base, eodHistory: [], spot: 25526, pcr: 0.5 }).status, "SKIP");
+  assert.equal(evaluatePcrDivergence({ ...base, date: "2026-12-30", expiry: "05-Jan-2027", spot: 25526, pcr: 0.5 }).status, "SKIP", "yesterday's row is missing: never an older close");
   assert.equal(evaluatePcrDivergence({ ...base, spot: null, pcr: 0.5 }).status, "SKIP");
   assert.equal(evaluatePcrDivergence({ ...base, spot: 25526, pcr: null }).status, "SKIP");
 });
@@ -124,17 +125,17 @@ function fakeDeps({ failSends = 0 } = {}) {
 
 test("dispatch: once a day, retried after a failed send, quiet outside the windows", async () => {
   const f = fakeDeps({ failSends: 1 });
-  const at = (minutes) => dispatchDailyAlerts({ date: "2026-12-24", minutes, timeStr: "x", dayType: DAY_24, spot: 25526, pcr: 0.84, expiry: "29-Dec-2026", eodHistory: HIST, deps: f.deps });
+  const at = (minutes) => dispatchDailyAlerts({ date: "2026-12-23", minutes, timeStr: "x", dayType: DAY_24, spot: 25526, pcr: 0.84, expiry: "29-Dec-2026", eodHistory: HIST, deps: f.deps });
   assert.deepEqual(await at(800), { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" }, pcrUp: { status: "NOT_DUE" } });
   assert.equal(f.calls.setNx, 0);
   assert.equal((await at(885)).dayType.status, "SEND_FAILED_RELEASED");
-  assert.equal(f.kv.has(dayTypeClaimKey("2026-12-24")), false, "claim released after the failed send");
+  assert.equal(f.kv.has(dayTypeClaimKey("2026-12-23")), false, "claim released after the failed send");
   assert.equal((await at(886)).dayType.status, "SENT");
   assert.equal((await at(887)).dayType.status, "ALREADY_SENT");
   assert.equal(f.sent.length, 1);
   assert.equal((await at(935)).pcr.status, "SENT");
   assert.equal((await at(936)).pcr.status, "ALREADY_SENT");
-  assert.equal(f.kv.has(pcrClaimKey("2026-12-24")), true);
+  assert.equal(f.kv.has(pcrClaimKey("2026-12-23")), true);
   assert.equal(f.sent.length, 2);
 });
 
@@ -164,7 +165,7 @@ test("price down, PCR up: the 29-Dec text, three short lines, no disclaimer", ()
   assert.doesNotMatch(t, /advice|signal/i);
   assert.equal(markdownError(t), null);
   assert.match(buildPcrUpText(DAY_29, { shortStopped: true }), /The score wanted a short tonight; your rule stopped it\.$/);
-  assert.match(buildPcrUpText(DAY_29, { shortStopped: true, shortSentAt: "15:33 IST" }), /52%\)\. A short already went out at 15:33 IST\.$/);
+  assert.match(buildPcrUpText(DAY_29, { shortStopped: true, shortSentAt: "15:33 IST" }), /52%\)\. The short call was already sent at 15:33 IST\.$/);
 });
 
 test("price down, PCR up: any rise counts; price up, a flat or a lower PCR and a missing reading do not", () => {

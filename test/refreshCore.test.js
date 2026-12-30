@@ -31,7 +31,8 @@ function chainRows(spot) {
   return rows;
 }
 
-function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [], stored = {}, nseTime = "11-Nov-2026 10:00:00", commands = [] } = {}) {
+function makeFetch(opts = {}) {
+  const { nseFails = false, flowWriteStatus = 200, futRows = [], stored = {}, nseTime = "11-Nov-2026 10:00:00", commands = [] } = opts;
   const writes = {};
   const fn = async (url, init = {}) => {
     const u = String(url);
@@ -46,6 +47,7 @@ function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [], stor
         return json({ result: "OK" });
       }
       const g = u.match(/\/get\/([^?]+)/);
+      if (g?.[1] === "nifty_eod_history_v3" && opts.recordRead) return opts.recordRead(json); // the track record's read fails
       if (g && stored[decodeURIComponent(g[1])]) return json({ result: JSON.stringify(stored[decodeURIComponent(g[1])]) });
       if (init.method === "POST" && init.body) {
         const c = JSON.parse(init.body);
@@ -264,6 +266,48 @@ for (const [name, queryExpiry, writes] of [["the poller's chain", "near", true],
     }
   }));
 }
+
+for (const [name, recordRead] of [
+  ["HTTP 500", (json) => json({ error: "boom" }, 500)],
+  ["an error in a 200 answer", (json) => json({ error: "boom" })],
+  ["a timeout", () => { throw new Error("The operation was aborted due to timeout"); }],
+]) {
+  const env = { now: Date.UTC(2026, 10, 11, 8, 45), nseTime: "11-Nov-2026 14:15:00", stored: { nifty_eod_history_v3: [PREV_ROW] } };
+  test(`refresh core: the track record is never saved over when its read fails (${name})`, withEnv(env, async (writes) => {
+    const KEY = "nifty_eod_history_v3";
+    const days = (r) => r.payload.eodHistory.map((x) => x.isoDate);
+    // First refresh of an instance: nothing read before, so the built-in rows are shown, not saved.
+    env.recordRead = recordRead;
+    const first = await near();
+    assert.equal(first.ok, true, first.error);
+    assert.equal(days(first).includes("2026-11-09"), false);
+    assert.equal(writes[KEY], undefined);
+    // A good read: the stored row is shown and saved with today's.
+    env.recordRead = null;
+    assert.deepEqual(days(await near()), ["2026-11-11", "2026-11-09"]);
+    assert.deepEqual(JSON.parse(writes[KEY]).map((x) => x.isoDate), ["2026-11-11", "2026-11-09"]);
+    // It fails again: the rows read last are shown, nothing is saved.
+    delete writes[KEY];
+    env.recordRead = recordRead;
+    assert.deepEqual(days(await near()), ["2026-11-11", "2026-11-09"]);
+    assert.equal(writes[KEY], undefined);
+  }));
+}
+
+const at1538 = { now: Date.UTC(2026, 11, 23, 10, 8), nseTime: "23-Dec-2026 15:38:00", stored: { nifty_eod_history_v3: [{ ...PREV_ROW, id: "eod_2026-12-22", isoDate: "2026-12-22" }] } };
+test("refresh core: after a failed read the rows shown are the ones saved last (the 15:38 verdict stays)", withEnv(at1538, async (writes) => {
+  const lock = (rows) => rows.find((x) => x.isoDate === "2026-12-23").verdictLock.at;
+  await near();
+  const saved = lock(JSON.parse(writes.nifty_eod_history_v3));
+  mock.timers.setTime(Date.UTC(2026, 11, 23, 10, 12));
+  at1538.recordRead = (json) => json({ error: "boom" }, 500);
+  assert.equal(lock((await near()).payload.eodHistory), saved);
+}));
+
+test("refresh core: an empty track record starts from the built-in rows and is saved", withEnv({}, async (writes) => {
+  await near();
+  assert.ok(JSON.parse(writes.nifty_eod_history_v3).length > 5);
+}));
 
 test("refresh core: today's track-record row takes the call from the day's claim", withEnv({ now: Date.UTC(2026, 10, 11, 10, 4), nseTime: "11-Nov-2026 15:34:00", stored: { nifty_eod_history_v3: [PREV_ROW], "nifty:carry:claim:2026-11-11": claimedStbt } }, async () => {
   const r = await near();
