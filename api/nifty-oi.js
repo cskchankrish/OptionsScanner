@@ -10,6 +10,8 @@ import {
   repairEodHistoryV2,
   nseTimestampIstMinutes,
   cashCheckDatesNeeded,
+  eodVerdictFields,
+  sentCallFromClaim,
 } from "../src/eodTrackRecord.js";
 import {
   parseNseFuturesPayload,
@@ -31,7 +33,7 @@ import {
   getFusionQuadrantMode,
 } from "../src/flowCalc.js";
 import { windowCoverage, computeDataQuality, mergeTimelines, hhmm as dqHhmm, DQ_WINDOW_MAX_GAP_MIN } from "../src/dataQuality.js";
-import { getCarryConfig, readCarryAutomation, storeFromCommand as carryStoreFromCommand } from "../src/carryBridge.js";
+import { getCarryConfig, readCarryAutomation, carryClaimKey, storeFromCommand as carryStoreFromCommand } from "../src/carryBridge.js";
 import { buildEodCard, formatEodCardLines } from "../src/eodCard.js";
 import { keys as scKeys, recordReading, recordFlowPoint, completePendingEod, finaliseDay, scStoreFromCommand, settingsSnapshot, SC_CLOSE_MEASURE_MINS, timelineKeysFor } from "../src/scorecard.js";
 import { getTurnConfig } from "../src/turnTracker.js";
@@ -54,7 +56,8 @@ import { stepPositioning, positioningKey, positioningLastKey } from "../src/opti
 import { computeDayType } from "../src/dayTypeModel.js";
 import { stepFixedRange } from "../src/dayRangeFixed.js";
 import { saveSwingDay } from "../src/swingLevels.js";
-import { holdEodAfterWindow } from "../src/eodHold.js";
+import { holdEodAfterWindow, holdSentDecision } from "../src/eodHold.js";
+import { readPcrDay, stbtPcrVeto } from "../src/pcrDay.js";
 import { dailyAlertMinute, dispatchDailyAlerts, dailyAlertSwitches } from "../src/dailyAlerts.js";
 import { stepOpeningRange } from "../src/dayBias.js";
 import { computeDayPlan, planTelegramLine } from "../src/dayPlan.js";
@@ -1123,7 +1126,17 @@ function eodRepairTimelineReader(todayIso, timeline) {
   };
 }
 
-export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, eodDecision, timeline = [], spotIsReal = false, nseDataMins = null }) {
+/** The carry call sent to the Algo today (the day's claim), from the first minute an order can go out; null when none was sent or Redis cannot be read. */
+async function readSentCall(date, nowMins) {
+  if (!REDIS_URL || !REDIS_TOKEN || !(nowMins >= getCarryConfig(process.env).windowStartMins)) return null;
+  try {
+    return sentCallFromClaim(await redisRestGet(carryClaimKey(date)));
+  } catch (e) {
+    return null; // the next refresh reads it again
+  }
+}
+
+export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, eodDecision, timeline = [], spotIsReal = false, nseDataMins = null, sentCall = null }) {
   const todayIso = getISTIsoDateStr();
   const dayName = new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", weekday: "long" });
   const timeStr = `${getISTTimeStr()} IST`;
@@ -1225,6 +1238,7 @@ export async function resolveAndSyncEodHistory({ spot, floorStrike, roofStrike, 
     limit: 60,
     spotIsReal, // finalise only from NSE's real spot ...
     nseDataMins, // ... with data from after the closing-session freeze
+    sentCall, // the call that went to the Algo is the day's verdict
   });
 
   if (REDIS_URL) {
@@ -2345,6 +2359,9 @@ export function calculateEODDecision({
   muhuratTomorrow = false,
   // The session's ISO date (default today, IST): the F&O close and the closing-auction window are by date.
   sessionIsoDate = null,
+  // The owner's rule for shorts (src/pcrDay.js, 30-Dec-2026): { on, checked, reason, veto }. `veto` is the
+  // text that stops an STBT (Nifty down on the day, PCR not lower); null = the rule does not object.
+  pcrRule = null,
 }) {
   const sessionIso = sessionIsoDate || getISTIsoDateStr();
   const audit = [];
@@ -2770,6 +2787,20 @@ export function calculateEODDecision({
     });
   }
 
+  // The owner's PCR rule: a short that every other check would have carried is not carried.
+  let pcrVeto = null;
+  if (pcrRule?.on && pcrRule.veto && score <= -(isFriday ? 4 : 3)) {
+    pcrVeto = `The score says short (${score}). ${pcrRule.veto}`;
+    score = Math.max(-1, score);
+    guardAudit.push({
+      label: "Price down, PCR not lower (owner's rule)",
+      group: "GUARD",
+      status: "BULLISH_VETO",
+      detail: pcrVeto,
+      impact: "VETO STBT",
+    });
+  }
+
   const groups = {
     A: { id: "A", name: "Options positioning (PCR / ΔPCR / walls)", contribution: groupA, raw: rawA, cap: EOD_GROUP_CAPS.A },
     B: { id: "B", name: `Closing options flow (${flowAnchorStr}+)`, contribution: groupB, raw: groupB, cap: EOD_GROUP_CAPS.B, driver: closingFlow?.driver || null, unverified: groupBUnverified, pending: !closingWindowActive || closingFlowPending, coverage: closingCoverage, chainExpiry: rolloverExpiry },
@@ -2847,7 +2878,9 @@ export function calculateEODDecision({
     verdict = "EXIT TO CASH / DO NOT CARRY";
     bias = "NEUTRAL";
     sizing = "0% (Cash Only)";
-    if (fusionVetoWarning) {
+    if (pcrVeto) {
+      action = pcrVeto;
+    } else if (fusionVetoWarning) {
       action = `${fusionVetoWarning} Carry 0 overnight leverage in cash.`;
     } else if (lateVetoWarning) {
       action = `${lateVetoWarning} Conservative / Friday weekend risk: Carry 0 leverage in cash.`;
@@ -2925,7 +2958,7 @@ export function calculateEODDecision({
 
   const decisionStop = (bias === "BEARISH" || isLateCallBlitz || fusion?.eodCarryVeto === "VETO_BTST") ? slShort : (bias === "BULLISH" || isLatePutBlitz || fusion?.eodCarryVeto === "VETO_STBT") ? slLong : null;
   const card = buildEodCard({
-    bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat,
+    bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat, veto: pcrVeto,
     stop: bias === "NEUTRAL" ? null : decisionStop, targetContract, isRollover,
     a: { contribution: groupA, fullDayStatus, pcrStatus, levelStatus, levelDetail },
     b: { contribution: groupB, pending: !closingWindowActive || closingFlowPending, unverified: groupBUnverified, coverage: closingCoverage,
@@ -2937,6 +2970,8 @@ export function calculateEODDecision({
     card,
     unverifiedGroups,
     dataQualityCaveat,
+    pcrVeto,
+    pcrRule: pcrRule ? { on: Boolean(pcrRule.on), checked: Boolean(pcrRule.checked), reason: pcrRule.reason || null } : null,
     verdict,
     bias,
     conviction,
@@ -4019,6 +4054,24 @@ async function refreshLiveSnapshotCore({
       intradayHistory: timeline,
     });
 
+    // Today's PCR against yesterday's (src/pcrDay.js), from 14:30: the owner's rule for shorts below and
+    // the 15:35 Telegram. On an expiry-day afternoon both use the next expiry, like the score.
+    const pcrRuleOn = !/^(off|false|0|no)$/i.test(String(process.env.STBT_PCR_VETO || "").trim());
+    const rolled = Boolean(isAfternoonRollover && nextMetrics);
+    let pcrDay = null;
+    if (REDIS_URL && REDIS_TOKEN && targetExpiry === nearExpiry && sessionInfo.isLiveMarket && !sessionInfo.isSunday && getISTMinutes() >= 870) {
+      pcrDay = isAfternoonRollover && !nextMetrics
+        ? { ok: false, reason: "the next expiry's chain is missing" }
+        : readPcrDay({
+            date: getISTIsoDateStr(),
+            spot: Number(v3Data.records?.underlyingValue) > 0 ? spot : null, // never the display fallback
+            pcr: rolled ? nextMetrics.pcr : fullExpiryCallOI > 0 && fullExpiryPutOI > 0 ? pcr : null,
+            rows: rolled ? swingPrefetchedNextRows : records,
+            expiry: rolled ? nextExpiry : expiryDate,
+            eodHistory: await getRedisEodHistory(),
+          });
+    }
+
     const isTargetRollover = Boolean(isExpiryDay && targetExpiry === nextExpiry);
     const isEvaluatingNextExpiry = Boolean(isTargetRollover || (isAfternoonRollover && nextMetrics));
     const eodDecision = calculateEODDecision({
@@ -4045,6 +4098,7 @@ async function refreshLiveSnapshotCore({
       futuresQuadrant: fusion?.quadrantInfo || null,
       futuresMetrics,
       macroTurn: smartMoney.macroTurn,
+      pcrRule: { on: pcrRuleOn, checked: Boolean(pcrDay?.ok), reason: pcrDay ? pcrDay.reason || null : "checked from 14:30", veto: stbtPcrVeto(pcrDay) },
     });
 
     smartMoney.eodDecision = eodDecision;
@@ -4228,6 +4282,7 @@ async function refreshLiveSnapshotCore({
       // from NSE's real underlying value with a data time after the 15:15–15:30 freeze.
       spotIsReal: Number(v3Data.records?.underlyingValue) > 0,
       nseDataMins: nseTimestampIstMinutes(v3Data.records?.timestamp, getISTIsoDateStr()),
+      sentCall: await readSentCall(getISTIsoDateStr(), getISTMinutes()),
     });
 
     // A closed weekend day (Saturday or an ordinary Sunday; src/marketCalendar.js) has no session:
@@ -4263,7 +4318,8 @@ async function refreshLiveSnapshotCore({
       try {
         const { runCarryDispatch, storeFromCommand, newCarryId } = await import("../src/carryBridge.js");
         const rawSpot = Number(v3Data.records?.underlyingValue);
-        await runCarryDispatch({
+        const sentNow = await runCarryDispatch({
+          call: eodVerdictFields(eodDecision, { floor: floorStrike, roof: roofStrike }),
           istMinutes,
           istDateStr,
           dayOfWeek: getSessionDayOfWeek(), // calendar-gated: a closed weekend day is never a weekday
@@ -4284,6 +4340,10 @@ async function refreshLiveSnapshotCore({
             newId: newCarryId,
           },
         });
+        // The card keeps showing the call that was sent (src/eodHold.js), like the track record.
+        if (sentNow?.status === "DISPATCHED") {
+          await holdSentDecision({ store: scStoreFromCommand(redisRestCommand), date: istDateStr, nowMins: istMinutes, decision: eodDecision });
+        }
       } catch (err) {
         console.error("Carry dispatch error:", err?.message);
       }
@@ -4337,6 +4397,8 @@ async function refreshLiveSnapshotCore({
           pcr: fullExpiryCallOI > 0 && fullExpiryPutOI > 0 ? pcr : null,
           expiry: expiryDate,
           eodHistory,
+          pcrDay,
+          shortStopped: Boolean(eodDecision.pcrVeto),
           enabled: dailyAlertSwitches(process.env),
           deps: {
             setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
@@ -4344,8 +4406,8 @@ async function refreshLiveSnapshotCore({
             send: (t) => sendTelegramText(t),
           },
         });
-        if (daRes.dayType?.status === "SENT" || daRes.pcr?.status === "SENT" || daRes.error) {
-          console.log("Daily alerts:", JSON.stringify({ dayType: daRes.dayType?.status, pcr: daRes.pcr?.status, error: daRes.error || null }));
+        if (daRes.dayType?.status === "SENT" || daRes.pcr?.status === "SENT" || daRes.pcrUp?.status === "SENT" || daRes.error) {
+          console.log("Daily alerts:", JSON.stringify({ dayType: daRes.dayType?.status, pcr: daRes.pcr?.status, pcrUp: daRes.pcrUp?.status, error: daRes.error || null }));
         }
       } catch (e) {
         console.error("Daily alert error:", e?.message);

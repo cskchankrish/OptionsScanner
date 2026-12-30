@@ -1,7 +1,7 @@
 # Daily Telegram alerts (information only)
 
-Two once-a-day messages, added 27-Dec-2026 at the owner's request (`src/dailyAlerts.js`, called from
-`api/nifty-oi.js`). Telegram only: nothing reads them back. They feed no decision, veto, EOD score,
+Three once-a-day messages, the first two added 27-Dec-2026 and the third 30-Dec-2026 at the owner's
+request (`src/dailyAlerts.js`, called from `api/nifty-oi.js`). Telegram only: nothing reads them back. They feed no decision, veto, EOD score,
 carry or Algo order.
 
 ## 1. Trend or range? Final reading (sent 14:45 to 15:00)
@@ -38,8 +38,7 @@ carry or Algo order.
 
   The two examples that prompted the alert (16-Oct and 23-Dec-2026) were the two largest next-day
   falls among the 25 large-drop days. Across the history the pattern was followed by fewer falls than
-  an ordinary up day, not more. Every message carries these numbers and ends "Information only — not
-  advice and not a trade signal."
+  an ordinary up day, not more. Every message carries these numbers.
 - **Pairing it with futures does not turn it into a signal** (checked 28-Dec-2026). NSE bhavcopy, 2009 to
   4-Dec-2026, expiry days left out: 2,066 up days, 293 of them with the PCR down 2% or more. There are
   more days than in the table above because the first day of each new weekly expiry is included.
@@ -59,16 +58,35 @@ carry or Algo order.
   was 44%. Over the next three days the results leaned the other way, if anything. Nothing was added to
   the alert.
 
+## 3. Price down, PCR up (sent 15:35 to 15:45)
+
+- **Rule.** Nifty below the previous session's close and the PCR up, by any amount (0.95 → 0.96 counts),
+  on expiry days too. Two PCR pairs are read and either may be the one that rose (`src/pcrDay.js`):
+  - the daily PCR shown on the page, now against the previous session's stored one. Around an expiry day
+    the two come from different expiries or strike ranges;
+  - one expiry on both days, all its strikes. Yesterday's open interest is today's minus the day's change.
+- **What the data says** (179 down days, June 2025 to 24-Dec-2026): Nifty stood higher at 09:20 the next
+  morning after 34 of 59 such days (58%), after the other down days 52% of the time. At the very first
+  price it was a coin flip (49% and 51%).
+- **The same reading is also a rule** (the owner's decision, 30-Dec-2026): no short is carried overnight
+  (STBT) when Nifty is down on the day and either PCR pair is not lower. It sits in `calculateEODDecision`
+  as a veto like the others, names itself on the card, in the 15:38 "nothing sent" message and in this
+  alert, and never touches a BTST. If the reading cannot be made (no stored close for the previous
+  session, no live PCR) a short is not sent either. On 59 rebuilt short calls the rule stopped 20: a
+  bought option lost 11.8 points a unit on those and 2.9 on the 39 that were kept. It takes out some of
+  the worse nights; it does not make the score good.
+- Checked from 14:30, before the first BTST/STBT message at 14:45. Switch: `STBT_PCR_VETO=off`.
+
 ## Once a day, retries and switches
 
 - Before sending, each alert claims a Redis key with `SET NX` (`nifty:alert:daytype-final:<date>`,
-  `nifty:alert:pcr-divergence:<date>`, kept 3 days). A failed send releases the claim, so the next
+  `nifty:alert:pcr-divergence:<date>`, `nifty:alert:pcr-up-price-down:<date>`, kept 3 days). A failed send releases the claim, so the next
   minute in the window tries again. Outside the two windows the code does no I/O at all.
 - It runs inside the live refresh, on the near chain only, after everything else in the refresh. Errors
   are caught and logged. It is skipped (and retried the next minute) when the request has less than 4
   seconds left.
 - Switches (Vercel environment, then redeploy): `DAYTYPE_FINAL_ALERT=off`, `PCR_DIVERGENCE_ALERT=off`
-  (`false`, `0` and `no` also work).
+  (both PCR messages; `false`, `0` and `no` also work).
 
 ## Known limits
 

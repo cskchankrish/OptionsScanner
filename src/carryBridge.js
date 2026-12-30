@@ -216,8 +216,10 @@ export async function checkCarryStuck({ store, deps, cfg }) {
  * @param {number|null} p.spot   NSE underlyingValue of this poll (null if NSE did not send one)
  * @param {string|null} p.dataTimestamp NSE option-chain timestamp string (raw, no fallback)
  * @param {number|null} [p.deadlineMs] absolute deadline of the enclosing request, if any
+ * @param {object|null} [p.call] the verdict fields of this decision (eodVerdictFields): kept in the day's
+ *   claim, so the track record scores the call that was sent (sentCallFromClaim)
  */
-export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodDecision, spot, dataTimestamp, deadlineMs = null, store, deps }) {
+export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodDecision, spot, dataTimestamp, deadlineMs = null, call = null, store, deps }) {
   const cfg = getCarryConfig(deps.env());
   if (!cfg.enabled) return { status: "DISABLED" };
   if (!store) return { status: "NO_REDIS" };
@@ -272,7 +274,11 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   };
 
   if (!isWeekday) return block("not a regular weekday session");
-  if (category !== "BTST" && category !== "STBT") return block(`EOD verdict is ${category}`);
+  if (category !== "BTST" && category !== "STBT") return block(eodDecision?.pcrVeto || `EOD verdict is ${category}`);
+  // The owner's PCR rule must have been checked before a short is carried (src/pcrDay.js).
+  if (category === "STBT" && eodDecision?.pcrRule?.on && !eodDecision.pcrRule.checked) {
+    return block(`the PCR rule for shorts could not be checked (${eodDecision.pcrRule.reason || "no reading"})`);
+  }
   // Never carry on a verdict built on missing data (12-Nov data-quality rule).
   const unverified = Array.isArray(eodDecision?.unverifiedGroups) ? eodDecision.unverifiedGroups : [];
   if (unverified.length) {
@@ -315,7 +321,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   const id = deps.newId(nowMs);
   let claimed = false;
   try {
-    claimed = await store.setNx(carryClaimKey(istDateStr), { id, at: new Date(nowMs).toISOString() }, 3 * DAY_SEC);
+    claimed = await store.setNx(carryClaimKey(istDateStr), { id, at: new Date(nowMs).toISOString(), ...(call ? { call: { ...call, time: timeStr } } : {}) }, 3 * DAY_SEC);
   } catch (e) {
     return block("could not take the daily dispatch claim (Redis)");
   }

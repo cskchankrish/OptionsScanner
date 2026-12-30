@@ -944,6 +944,35 @@ function pickVerdict(src) {
   return o;
 }
 
+/** The verdict fields of a decision as a row stores them. */
+export function eodVerdictFields(eodDecision, { floor = null, roof = null } = {}) {
+  return {
+    verdict: eodDecision.verdict,
+    bias: eodDecision.bias,
+    score: eodDecision.score,
+    conviction: eodDecision.conviction,
+    sizing: eodDecision.sizing,
+    floor,
+    roof,
+    pcr: eodDecision.pcr,
+    deltaPcr: eodDecision.deltaPcr,
+    pcrWarning: eodDecision.pcrWarning,
+    action: eodDecision.action,
+    keyReasons: (eodDecision.audit || []).map(a => `${a.label} (${a.impact})`).join(" · "),
+  };
+}
+
+/**
+ * The carry call that went to the Algo today, from the day's claim (src/carryBridge.js keeps the call
+ * in it): { id, at, ...verdict fields }, or null when no order was sent. The order window is
+ * 15:31-15:37 and the reading can change before 15:38 (29-Dec-2026: STBT sent at 15:33, "do not
+ * carry" at 15:38), so the record keeps the call that was sent, not the later reading.
+ */
+export function sentCallFromClaim(claim) {
+  if (!claim || claim.notSent || !claim.id || !claim.call || !isCarryRow(claim.call)) return null;
+  return { id: String(claim.id), at: `${claim.call.time || "?"} IST`, ...pickVerdict(claim.call) };
+}
+
 const NSE_TS_MONTHS = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" };
 /**
  * IST minutes of an NSE option-chain timestamp ("16-Nov-2026 15:35:19"), or null when missing or
@@ -959,6 +988,8 @@ export function nseTimestampIstMinutes(s, expectIso = null) {
   if (expectIso && `${m[3]}-${mon}-${m[1].padStart(2, "0")}` !== expectIso) return null;
   return h * 60 + min;
 }
+
+const sentCallNote = (at) => `The call sent to the Algo at ${at}; entry = the official close.`;
 
 function unverifiedReason({ spotNum, nseDataMins, freshMins }) {
   if (spotNum == null) return "NSE sent no underlying value (spot)";
@@ -983,7 +1014,7 @@ function unverifiedReason({ spotNum, nseDataMins, freshMins }) {
  * carries UNRESOLVED, cash rows PRESERVED_CASH). A non-real spot is never recorded as entrySpot.
  * Both facts default to "not verified".
  */
-export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing = null, extra = null, spotIsReal = false, nseDataMins = null, closingPrint = null, staleSpot = null }) {
+export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing = null, extra = null, spotIsReal = false, nseDataMins = null, closingPrint = null, staleSpot = null, sentCall = null }) {
   if (!eodDecision || !isSessionDate(todayIso)) return null;
   const t = eodSessionTimes(todayIso);
   const prev = existing && eodRowIso(existing) === todayIso ? existing : null;
@@ -1012,27 +1043,28 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
     date: formatIsoToDisplayDate(todayIso),
     dayName,
     time: timeStr,
-    verdict: eodDecision.verdict,
-    bias: eodDecision.bias,
-    score: eodDecision.score,
-    conviction: eodDecision.conviction,
-    sizing: eodDecision.sizing,
-    floor: floorStrike,
-    roof: roofStrike,
-    pcr: eodDecision.pcr,
-    deltaPcr: eodDecision.deltaPcr,
-    pcrWarning: eodDecision.pcrWarning,
-    action: eodDecision.action,
-    keyReasons: (eodDecision.audit || []).map(a => `${a.label} (${a.impact})`).join(" · "),
+    ...eodVerdictFields(eodDecision, { floor: floorStrike, roof: roofStrike }),
     ...(extra || {}),
     source: "recorded",
   };
 
-  // From 7-Dec-2026 the verdict reached at 15:38 (what the carry window acted on) is held while
-  // the row waits for the official close; the final row keeps it.
-  const heldVerdict = t.lockVerdictAtFinal && pastFinal
+  // The call sent to the Algo is the day's verdict, whatever the reading says afterwards. Without an
+  // order, from 7-Dec-2026, the verdict reached at 15:38 is held while the row waits for the official
+  // close; the final row keeps it.
+  const sentLock = sentCall
+    ? { at: sentCall.at, sentId: sentCall.id, ...pickVerdict(sentCall) }
+    : prev?.verdictLock?.sentId ? prev.verdictLock : null;
+  const heldVerdict = sentLock || (t.lockVerdictAtFinal && pastFinal
     ? (prev?.verdictLock || { at: timeStr || hhmmOf(Number(nowMins)), ...pickVerdict(snapshot) })
-    : null;
+    : null);
+
+  // A row finalised before its order was known (the claim could not be read then) takes the call now.
+  if (prevFinal && sentLock && prev.verdictLock?.sentId !== sentLock.sentId) {
+    return {
+      ...prev, ...pickVerdict(sentLock), verdictLock: sentLock, nextDayOpen: null, gapPts: null,
+      outcome: Number(prev.entrySpot) > 0 ? "PENDING" : "UNRESOLVED", notes: sentCallNote(sentLock.at),
+    };
+  }
 
   if (!isFinal) {
     if (prevFinal) return prev; // never downgrade a final row
@@ -1057,7 +1089,9 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
   const decided = heldVerdict ? { ...snapshot, ...pickVerdict(heldVerdict), verdictLock: heldVerdict } : snapshot;
   const isCarry = decided.bias === "BULLISH" || decided.bias === "BEARISH";
   const frozenEntry = prevFinal && Number(prev.entrySpot) > 0 ? Number(prev.entrySpot) : null;
-  const finalNote = heldVerdict
+  const finalNote = sentLock
+    ? sentCallNote(sentLock.at)
+    : heldVerdict
     ? `Decision finalized at ${timeStr || hhmmOf(Number(nowMins))} (verdict as at ${heldVerdict.at} IST, final from ${hhmmOf(t.finalMins)}; entry = the official close; session close ${t.closeTimeStr} IST).`
     : `Decision finalized at ${timeStr || hhmmOf(Number(nowMins))} (verdict final from ${hhmmOf(t.finalMins)} IST; session close ${t.closeTimeStr} IST).`;
   let entrySpot;
@@ -1098,8 +1132,8 @@ export function buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, fl
  * Server step: sanitise, settle stale in-progress rows, upsert today's row, resolve every PENDING
  * row whose next session is today from today's timeline, sort newest first.
  */
-export function reconcileEodHistory({ history, todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, todayTimeline = [], timelinesByDate = null, limit = 60, spotIsReal = false, nseDataMins = null }) {
-  let rows = healMisdatedResolutions(sanitizeEodHistory(history));
+export function reconcileEodHistory({ history, todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, todayTimeline = [], timelinesByDate = null, limit = 60, spotIsReal = false, nseDataMins = null, sentCall = null }) {
+  let rows = correctKnownRows(healMisdatedResolutions(sanitizeEodHistory(history)), todayIso);
   if (!isSessionDate(todayIso)) return rows.slice(0, limit);
   rows = settleStaleProvisionalRows(rows, todayIso, timelinesByDate);
   const idx = rows.findIndex(r => r.isoDate === todayIso);
@@ -1107,7 +1141,7 @@ export function reconcileEodHistory({ history, todayIso, nowMins, timeStr, dayNa
   const lockDay = eodSessionTimes(todayIso).lockVerdictAtFinal;
   const closingPrint = lockDay ? sessionClosingPrint(todayTimeline || [], todayIso) : null;
   const staleSpot = lockDay ? frozenWindowSpot(todayTimeline || [], todayIso) : null;
-  const todayRow = buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing, spotIsReal, nseDataMins, closingPrint, staleSpot });
+  const todayRow = buildTodayEodRow({ todayIso, nowMins, timeStr, dayName, spot, floorStrike, roofStrike, eodDecision, existing, spotIsReal, nseDataMins, closingPrint, staleSpot, sentCall });
   if (todayRow && todayRow !== existing) {
     if (idx >= 0) rows[idx] = todayRow;
     else rows.push(todayRow);
@@ -1328,6 +1362,47 @@ export async function runEodHistoryRepairOnce({ history, claim, release, getTime
     try { await release(); } catch (_) {}
     return { history, ran: false, error: e?.message || String(e) };
   }
+}
+
+/**
+ * Four recorded calls the page had left out of the count (30-Dec-2026): it kept showing 9 finished
+ * calls and "too few to judge". 8-Nov, 9-Nov and 3-Dec: the next session's first reading came too late
+ * to be its open, or the next "session" was a holiday. 29-Dec: the 15:38 reading was stored although
+ * the 15:33 call had been sent. Next opens are NSE's official ones. Applied once per row (the
+ * correction marks the row), on every refresh, so a lost save repeats it.
+ */
+export const EOD_ROW_CORRECTIONS = Object.freeze([
+  { isoDate: "2026-11-08", nextDate: "2026-11-09", nextOpen: 25076.4 },
+  { isoDate: "2026-11-09", nextDate: "2026-11-11", nextOpen: 25337.8 },
+  { isoDate: "2026-12-03", nextDate: "2026-12-04", nextOpen: 25677.65 },
+  {
+    isoDate: "2026-12-29", nextDate: "2026-12-30", nextOpen: 25322.3,
+    call: {
+      verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -3, conviction: 66, sizing: "75% Normal Size",
+      action: "STBT sent to the Algo at 15:33 IST on a score of -3. The reading fell to -1 (do not carry) by 15:38.",
+      keyReasons: "Options positioning -2 · Closing flow 0 · Futures -1 (as at 15:33 IST)",
+    },
+  },
+]);
+const EOD_CORRECTION_VERSION = 3;
+
+export function correctKnownRows(rows, todayIso = null) {
+  const by = new Map(EOD_ROW_CORRECTIONS.map(c => [c.isoDate, c]));
+  return (Array.isArray(rows) ? rows : []).map((r) => {
+    const c = r ? by.get(r.isoDate) : null;
+    if (!c || r.repairVersion === EOD_CORRECTION_VERSION || isSeedRow(r) || !(Number(r.entrySpot) > 0)) return r;
+    if (todayIso && !(c.nextDate <= todayIso)) return r; // the next session has not opened yet
+    if (!c.call && (r.outcome !== "UNRESOLVED" || !isCarryRow(r))) return r;
+    const { cashCheck, openGapPts, openGapPct, entryUnverified, verdictLock, ...rest } = r;
+    void cashCheck; void openGapPts; void openGapPct; void entryUnverified; void verdictLock;
+    const scored = resolveRowFromOpenTick({ ...rest, ...(c.call || {}) }, { spot: c.nextOpen, time: "09:15", minutes: 555 }, c.nextDate);
+    if (!scored) return r;
+    return {
+      ...scored, provisional: false, repaired: true, repairVersion: EOD_CORRECTION_VERSION,
+      resolvedFrom: { date: c.nextDate, time: "09:15", source: "official-open" },
+      notes: `${scored.notes} (${c.call ? "the call sent at 15:33 IST, " : ""}scored on 30-Dec-2026 from the official open of ${formatIsoToDisplayDate(c.nextDate)}).`,
+    };
+  });
 }
 
 // ── Statistics ───────────────────────────────────────────────────────────────

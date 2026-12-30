@@ -1,6 +1,6 @@
 /**
  * Daily information alerts (src/dailyAlerts.js): the 14:45 Trend/Range final reading and the 15:35
- * "price up, PCR down" check. Windows, the comparison rules, one send a day, release on a failed send,
+ * "price up, PCR down" and "price down, PCR up" checks. Windows, the comparison rules, one send a day, release on a failed send,
  * and Telegram legacy-Markdown safety. All I/O injected.
  */
 import test from "node:test";
@@ -8,8 +8,9 @@ import assert from "node:assert/strict";
 import {
   dailyAlertMinute, inDayTypeWindow, inPcrWindow, isoOfExpiry, dayLabel, buildDayTypeFinalText,
   previousCloseRow, evaluatePcrDivergence, buildPcrDivergenceText, dispatchDailyAlerts, dailyAlertSwitches,
-  dayTypeClaimKey, pcrClaimKey,
+  dayTypeClaimKey, pcrClaimKey, pcrUpClaimKey, buildPcrUpText,
 } from "../src/dailyAlerts.js";
+import { readPcrDay } from "../src/pcrDay.js";
 
 // Telegram legacy Markdown: *, _ and ` must be paired (same checker idea as telegramMarkdown.test.js).
 function markdownError(s) {
@@ -55,7 +56,7 @@ test("Trend/Range final text: the 24-Dec reading", () => {
   assert.match(t, /−206 pts from the open 25,491, range 235 pts/);
   assert.match(t, /25,225–25,343 \(50%\) · 25,189–25,379 \(80%\)/);
   assert.match(t, /77% of the time, a reading of Range 7%/);
-  assert.match(t, /not a trade signal/);
+  assert.doesNotMatch(t, /not a trade signal|not advice/i, "owner: no disclaimer lines");
   assert.equal(markdownError(t), null);
   // Range and undecided readings have no direction; no reading → no message.
   assert.match(buildDayTypeFinalText({ ...DAY_24, type: "RANGE", trendPct: 12 }, "2026-12-24"), /Range day likely\* — trend-day odds 12%/);
@@ -82,7 +83,7 @@ test("price up, PCR down: the owner's 23-Dec example matches (large drop)", () =
   assert.match(t, /Nifty \*25,526\* at 15:35: \+61 pts \(\+0\.24%\) vs the Tue 22-Dec close 25,465/);
   assert.match(t, /PCR \*0\.84\*: -15% vs the Tue 22-Dec close reading 0\.99 \(expiry 29-Dec\)/);
   assert.match(t, /25 days like this \(price up, PCR down 10% or more\)\. The next day Nifty fell 11 times and rose 14; it fell 1% or more once/);
-  assert.match(t, /not advice and not a trade signal/);
+  assert.doesNotMatch(t, /not a trade signal|not advice/i, "owner: no disclaimer lines");
   assert.equal(markdownError(t), null);
 });
 
@@ -124,7 +125,7 @@ function fakeDeps({ failSends = 0 } = {}) {
 test("dispatch: once a day, retried after a failed send, quiet outside the windows", async () => {
   const f = fakeDeps({ failSends: 1 });
   const at = (minutes) => dispatchDailyAlerts({ date: "2026-12-24", minutes, timeStr: "x", dayType: DAY_24, spot: 25526, pcr: 0.84, expiry: "29-Dec-2026", eodHistory: HIST, deps: f.deps });
-  assert.deepEqual(await at(800), { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" } });
+  assert.deepEqual(await at(800), { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" }, pcrUp: { status: "NOT_DUE" } });
   assert.equal(f.calls.setNx, 0);
   assert.equal((await at(885)).dayType.status, "SEND_FAILED_RELEASED");
   assert.equal(f.kv.has(dayTypeClaimKey("2026-12-24")), false, "claim released after the failed send");
@@ -147,4 +148,47 @@ test("dispatch: switches, missing readings and failing stores never throw", asyn
   assert.equal(f.sent.length, 0);
   assert.deepEqual(dailyAlertSwitches({}), { dayType: true, pcr: true });
   assert.deepEqual(dailyAlertSwitches({ DAYTYPE_FINAL_ALERT: "off", PCR_DIVERGENCE_ALERT: "false" }), { dayType: false, pcr: false });
+});
+
+// 29-Dec-2026, the day the owner asked about: an expiry day, Nifty 168 points down, the page's PCR 0.95 → 0.96
+// (the second from the 5-Jan expiry), that expiry alone 0.71 on both days.
+const chainOf = (put, call, dPut, dCall) => [{ strikePrice: 25200, PE: { openInterest: put, changeinOpenInterest: dPut }, CE: { openInterest: call, changeinOpenInterest: dCall } }];
+const DAY_29 = readPcrDay({ date: "2026-12-29", spot: 25223, pcr: 0.96, rows: chainOf(710, 1000, 355, 500), expiry: "05-Jan-2027", eodHistory: [{ isoDate: "2026-12-28", entrySpot: 25390.65, pcr: 0.95, provisional: false }] });
+
+test("price down, PCR up: the 29-Dec text, three short lines, no disclaimer", () => {
+  const t = buildPcrUpText(DAY_29, { timeStr: "15:35" });
+  assert.equal(t.split("\n").length, 3);
+  assert.match(t, /^📈 \*Price down, PCR up\* — Tue 29-Dec, 15:35\n/);
+  assert.match(t, /Nifty \*25,223\*, 168 below the Mon 28-Dec close\. \*PCR 0\.96, was 0\.95 \(5-Jan expiry alone: 0\.71, was 0\.71\)\*\./);
+  assert.match(t, /34 times out of 59 \(58%; after other down days 52%\)\.$/);
+  assert.doesNotMatch(t, /advice|signal/i);
+  assert.equal(markdownError(t), null);
+  assert.match(buildPcrUpText(DAY_29, { shortStopped: true }), /The score wanted a short tonight; your rule stopped it\.$/);
+});
+
+test("price down, PCR up: any rise counts; price up, a flat or a lower PCR and a missing reading do not", () => {
+  const eodHistory = [{ isoDate: "2026-12-28", entrySpot: 25390.65, pcr: 0.95, provisional: false }];
+  const at = (o) => buildPcrUpText(readPcrDay({ date: "2026-12-29", spot: 25300, pcr: 0.96, rows: null, expiry: "05-Jan-2027", eodHistory, ...o }));
+  assert.match(at({}), /PCR 0\.96, was 0\.95\*/);
+  assert.equal(at({ spot: 25400 }), null, "price up");
+  assert.equal(at({ pcr: 0.95 }), null, "PCR flat");
+  assert.equal(at({ pcr: 0.9 }), null, "PCR down");
+  assert.match(at({ pcr: 0.9, rows: chainOf(800, 1000, 100, 0) }), /5-Jan expiry alone: 0\.80, was 0\.70/, "the same expiry rose");
+  assert.equal(at({ spot: null }), null);
+  assert.equal(at({ eodHistory: [] }), null);
+  assert.equal(buildPcrUpText(null), null);
+});
+
+test("dispatch: price down, PCR up goes out once at 15:35, on an expiry day too", async () => {
+  const f = fakeDeps({ failSends: 1 });
+  const at = (minutes) => dispatchDailyAlerts({ date: "2026-12-29", minutes, timeStr: "15:35", spot: 25223, pcr: 0.6, expiry: "29-Dec-2026", eodHistory: HIST, pcrDay: DAY_29, deps: f.deps });
+  assert.equal((await at(934)).pcrUp.status, "NOT_DUE");
+  assert.equal((await at(935)).pcrUp.status, "SEND_FAILED_RELEASED");
+  const r = await at(936);
+  assert.equal(r.pcrUp.status, "SENT");
+  assert.equal(r.pcr.status, "SKIP", "the other check still skips expiry days");
+  assert.equal((await at(937)).pcrUp.status, "ALREADY_SENT");
+  assert.equal(f.kv.has(pcrUpClaimKey("2026-12-29")), true);
+  assert.equal(f.sent.length, 1);
+  assert.equal((await dispatchDailyAlerts({ date: "2026-12-30", minutes: 935, eodHistory: HIST, pcrDay: { ok: false, reason: "x" }, deps: f.deps })).pcrUp.status, "SKIP");
 });

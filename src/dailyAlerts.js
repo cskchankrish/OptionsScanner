@@ -1,5 +1,5 @@
 /**
- * Two once-a-day information alerts (owner request, 27-Dec-2026). TELEGRAM ONLY: nothing here feeds a
+ * Three once-a-day information alerts (owner requests, 27 and 30-Dec-2026). TELEGRAM ONLY: nothing here feeds a
  * decision, a veto, the EOD score, the carry or the Algo. Pure text builders plus small dispatchers that
  * take their I/O as deps ({ setNx, del, send }) and never throw.
  *
@@ -16,9 +16,17 @@
  *    chart's daily point moves to the next expiry, so the two PCRs would be of different chains.
  *    Tested before building (2009 to 24-Dec-2026): the pattern was NOT followed by more falls than an
  *    ordinary up day. The alert says so in every message.
+ *
+ * 3. Price down, PCR up — the same minutes, any rise of the PCR (0.95 → 0.96 counts), on expiry days
+ *    too: src/pcrDay.js reads the page's daily PCR and one expiry on both days, and either may be the
+ *    one that rose. Measured on 179 down days, June 2025 to 24-Dec-2026: Nifty stood higher at 09:20 the
+ *    next morning after 34 of 59 such days (58%), after the other 120 down days 52% of the time.
  */
 
 import { isExpiryDay } from "./pcrChart.js";
+import { previousCloseRow, pcrPairText } from "./pcrDay.js";
+
+export { previousCloseRow };
 
 export const DAYTYPE_FINAL_FROM = 885; // 14:45, when the day type stops (DAY_TYPE_TO_MIN)
 export const DAYTYPE_FINAL_TO = 900; // 15:00: a reading not sent by then is not sent late
@@ -85,25 +93,11 @@ export function buildDayTypeFinalText(dayType, date) {
   lines.push(
     `• ${DAY_TYPE_ACCURACY}`,
     "• It describes the day so far; whether the move goes on was a coin flip (49–57%).",
-    "ℹ️ Information only — not a trade signal.",
   );
   return lines.join("\n");
 }
 
 /* ------------------------------------------------------------------ price up, PCR down (15:35) */
-
-/**
- * Yesterday's close reading: the newest settled EOD row before `date` with a close and a PCR (the
- * row list is newest first; the PCR chart draws the same rows).
- */
-export function previousCloseRow(eodHistory, date) {
-  for (const r of Array.isArray(eodHistory) ? eodHistory : []) {
-    if (!r || typeof r.isoDate !== "string" || !(r.isoDate < date) || r.provisional) continue;
-    const close = Number(r.entrySpot), pcr = Number(r.pcr);
-    if (close > 0 && pcr > 0) return { date: r.isoDate, close, pcr };
-  }
-  return null;
-}
 
 /**
  * @returns {{ status: "MATCH"|"NO_MATCH"|"SKIP", reason?, ... }}
@@ -136,7 +130,21 @@ export function buildPcrDivergenceText(e, timeStr = "15:35") {
     `• PCR *${n2(e.pcr)}*: ${e.pcrChangePct.toFixed(0)}% vs the ${dayLabel(e.prev.date)} close reading ${n2(e.prev.pcr)}${expTxt}`,
     `• *What followed before* (PCR chart data, Dec-2024 to Dec-2026): ${h.n} days like this (price up, PCR down ${size}). The next day Nifty fell ${h.down} times and rose ${h.up}; ${h.fell1 === 0 ? "it never fell 1% or more" : `it fell 1% or more ${h.fell1 === 1 ? "once" : `${h.fell1} times`}`}. On any up day it fell next day ${Math.round((PCR_HISTORY.allUp.down / PCR_HISTORY.allUp.n) * 100)}% of the time.`,
     `• 2009–2026 (NSE data, ${PCR_HISTORY.long.n} such days): next day down ${PCR_HISTORY.long.downPct}% of the time, against ${PCR_HISTORY.long.allUpDownPct}% after any up day. So far this pattern has not pointed to a fall.`,
-    "ℹ️ Information only — not advice and not a trade signal.",
+  ].join("\n");
+}
+
+/* ------------------------------------------------------------------ price down, PCR up (15:35) */
+
+export const PCR_UP_HISTORY = Object.freeze({ n: 59, higher: 34, otherPct: 52 });
+
+/** The Telegram text when Nifty is down on the day and the PCR is up, or null. `d` is readPcrDay's answer. */
+export function buildPcrUpText(d, { timeStr = "15:35", shortStopped = false } = {}) {
+  if (!d || !d.ok || !d.priceDown || !d.pcrUp) return null;
+  const h = PCR_UP_HISTORY;
+  return [
+    `📈 *Price down, PCR up* — ${dayLabel(d.date)}, ${timeStr}`,
+    `Nifty *${n0(d.spot)}*, ${n0(Math.abs(d.movePts))} below the ${dayLabel(d.prev.date)} close. *${pcrPairText(d)}*.`,
+    `After such days Nifty was higher at 09:20 the next morning ${h.higher} times out of ${h.n} (${Math.round((h.higher / h.n) * 100)}%; after other down days ${h.otherPct}%).${shortStopped ? " The score wanted a short tonight; your rule stopped it." : ""}`,
   ].join("\n");
 }
 
@@ -157,14 +165,16 @@ async function claimAndSend({ key, text, deps, ttlSec = 3 * 86400 }) {
 
 export const dayTypeClaimKey = (date) => `nifty:alert:daytype-final:${date}`;
 export const pcrClaimKey = (date) => `nifty:alert:pcr-divergence:${date}`;
+export const pcrUpClaimKey = (date) => `nifty:alert:pcr-up-price-down:${date}`;
 
 /**
- * Runs both checks for this minute. Each sends at most once a day (SET NX claim, released when the
+ * Runs the checks for this minute. Each sends at most once a day (SET NX claim, released when the
  * send fails so a later minute in its window retries). Never throws.
- * @param {{ date, minutes, timeStr, dayType, spot, pcr, expiry, eodHistory, enabled?: { dayType, pcr }, deps }} i
+ * @param {{ date, minutes, timeStr, dayType, spot, pcr, expiry, eodHistory, pcrDay, shortStopped, enabled?: { dayType, pcr }, deps }} i
+ *   pcrDay: readPcrDay's answer (src/pcrDay.js); shortStopped: the owner's PCR rule stopped a short today
  */
 export async function dispatchDailyAlerts(i) {
-  const res = { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" } };
+  const res = { dayType: { status: "NOT_DUE" }, pcr: { status: "NOT_DUE" }, pcrUp: { status: "NOT_DUE" } };
   try {
     const en = i.enabled || {};
     if (en.dayType !== false && inDayTypeWindow(i.minutes)) {
@@ -176,6 +186,10 @@ export async function dispatchDailyAlerts(i) {
       res.pcr = e.status === "MATCH"
         ? await claimAndSend({ key: pcrClaimKey(i.date), text: buildPcrDivergenceText(e, i.timeStr), deps: i.deps })
         : { status: e.status, reason: e.reason || null };
+      const text = buildPcrUpText(i.pcrDay, { timeStr: i.timeStr, shortStopped: i.shortStopped });
+      res.pcrUp = text
+        ? await claimAndSend({ key: pcrUpClaimKey(i.date), text, deps: i.deps })
+        : { status: i.pcrDay?.ok ? "NO_MATCH" : "SKIP", reason: i.pcrDay?.reason || null };
     }
   } catch (e) {
     res.error = e?.message || String(e);
@@ -183,7 +197,7 @@ export async function dispatchDailyAlerts(i) {
   return res;
 }
 
-/** Env switches: DAYTYPE_FINAL_ALERT=off / PCR_DIVERGENCE_ALERT=off turn one alert off. */
+/** Env switches: DAYTYPE_FINAL_ALERT=off / PCR_DIVERGENCE_ALERT=off (both PCR checks) turn an alert off. */
 export function dailyAlertSwitches(env = {}) {
   const off = (v) => /^(off|false|0|no)$/i.test(String(v || "").trim());
   return { dayType: !off(env.DAYTYPE_FINAL_ALERT), pcr: !off(env.PCR_DIVERGENCE_ALERT) };

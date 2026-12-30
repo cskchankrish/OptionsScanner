@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isPastEodFinal, holdEodAfterWindow, heldEodView, eodHoldKey } from "../src/eodHold.js";
+import { isPastEodFinal, holdEodAfterWindow, holdSentDecision, heldEodView, eodHoldKey } from "../src/eodHold.js";
 import { formatEodCardLines } from "../src/eodCard.js";
 
 const DATE = "2026-12-22";
@@ -69,4 +69,18 @@ test("Telegram card lines carry the held note and the after-window line", () => 
   const lines = formatEodCardLines(v.card);
   assert.equal(lines[1], "_Official verdict as at 15:38 IST, held after the decision window_");
   assert.ok(lines.includes("• After the window, not acted on (15:45): STBT, score -4"));
+});
+
+test("29-Dec replay: the call sent at 15:33 stays on the card although the reading is NO CARRY from 15:34", async () => {
+  const s = memStore();
+  assert.equal(await holdSentDecision({ store: s, date: "2026-12-29", nowMins: 933, decision: stbt }), true);
+  assert.equal(await holdEodAfterWindow({ store: s, date: "2026-12-29", nowMins: 936, decision: noCarry }), noCarry, "live until 15:38");
+  const v = await holdEodAfterWindow({ store: s, date: "2026-12-29", nowMins: 938, decision: noCarry });
+  assert.equal(v.verdict, "CARRY NIFTY PE (STBT)");
+  assert.equal(v.card.heldNote, "The call sent to the Algo at 15:33 IST");
+  assert.equal(v.card.afterWindow, "After the window, not acted on (15:38): No carry, score -1");
+  // Never replaced, never throws.
+  assert.equal(await holdSentDecision({ store: s, date: "2026-12-29", nowMins: 934, decision: noCarry }), false);
+  assert.equal(await holdSentDecision({ store: { setNx: async () => { throw new Error("down"); } }, date: "2026-12-29", nowMins: 933, decision: stbt }), false);
+  assert.equal(await holdSentDecision({ store: null, date: "2026-12-29", nowMins: 933, decision: stbt }), false);
 });
