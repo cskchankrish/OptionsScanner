@@ -462,6 +462,16 @@ Telegram messages:
 - at 15:38, once per weekday when the carry was enabled and nothing was sent, the condition that
   failed last, or "no poll ran inside the window".
 
+Each of these is tried twice (since 30-Dec-2026). The first answer is awaited 2.5 to 4.5 s, the second try
+gets 1 to 2 s. Both end 3 s before the poll's deadline, or take 4 s when a slow dispatch has used the time
+up; for the Algo's own reports they take 7 s at most (it waits 10 s). A missing answer does not mean that
+the message is lost, so the second copy begins with "Same message again: Telegram did not confirm the first
+one." Neither try changes any state.
+
+The BTST/STBT radar message of each slot (5 s for both tries) and the scorecard's daily and morning messages
+(4.5 s) are tried twice in the same way. A radar message that got no answer counts as sent, so there are never
+more than two copies; a refusal or a network error frees the slot for the next poll, as before.
+
 ### Intraday Telegram for Algo-owned trades
 
 When a flow signal is handed to the Algo, the entry message no longer prints the paper protocol

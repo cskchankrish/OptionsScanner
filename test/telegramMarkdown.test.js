@@ -113,6 +113,7 @@ async function withFetch(responses, fn) {
     calls.push(JSON.parse(init.body));
     const r = responses[Math.min(calls.length - 1, responses.length - 1)];
     if (r === "throw") throw new Error("network down");
+    if (r === "silent") throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); // no answer in time
     return new Response(JSON.stringify({ ok: r === 200, description: r === 400 ? "Bad Request: can't parse entities" : "" }), { status: r });
   };
   try {
@@ -207,6 +208,99 @@ test("sendTelegramText: network error or 5xx retries once only with { retry: tru
     assert.equal(await webhook.sendTelegramText("x", { retry: true }), false);
     assert.equal(calls.length, 1, "a 403 is not retried");
   });
+});
+
+const AGAIN = "🔁 Same message again: Telegram did not confirm the first one.\n";
+
+test("sendTelegramText: a second copy says so when the first may have arrived, and only then", async () => {
+  const again = { retry: true, markRepeat: true };
+  for (const first of ["throw", "silent", 502]) {
+    await withFetch([first, 200], async (calls) => {
+      assert.equal(await webhook.sendTelegramText("*x*", again), true);
+      assert.deepEqual(calls.map((c) => c.text), ["*x*", `${AGAIN}*x*`]);
+      assert.equal(calls[1].parse_mode, "Markdown");
+      assert.equal(legacyMarkdownError(calls[1].text), null);
+    });
+  }
+  await withFetch(["silent", 200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*x*", { retry: true }), true);
+    assert.deepEqual(calls.map((c) => c.text), ["*x*", "*x*"], "no mark unless it is asked for");
+  });
+  await withFetch([429, 200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*x*", again), true);
+    assert.deepEqual(calls.map((c) => c.text), ["*x*", "*x*"], "refused: the first copy did not arrive");
+  });
+  await withFetch([400, 200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*x*", again), true);
+    assert.deepEqual(calls.map((c) => c.text), ["*x*", "*x*"], "the plain-text copy is not a repeat");
+  });
+  await withFetch([200], async (calls) => {
+    assert.equal(await webhook.sendTelegramText("*x*", again), true);
+    assert.equal(calls.length, 1);
+  });
+});
+
+test("sendTelegramText: totalMs caps both requests; without useful time the second is not started", async () => {
+  const prev = { fetch: globalThis.fetch, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+  process.env.TELEGRAM_BOT_TOKEN = "t"; process.env.TELEGRAM_CHAT_ID = "1";
+  const waits = [];
+  // Telegram never answers: each request ends when its own time is over.
+  globalThis.fetch = (u, init) => new Promise((_, no) => {
+    const from = Date.now();
+    init.signal.addEventListener("abort", () => { waits.push(Date.now() - from); no(init.signal.reason); });
+  });
+  try {
+    let from = Date.now();
+    assert.equal(await webhook.sendTelegramText("x", { retry: true, timeoutMs: 100, totalMs: 1000 }), false);
+    assert.equal(waits.length, 1, "0.4 s would be left after the pause: too short for a second try");
+    assert.ok(Date.now() - from < 400, `and no pause for nothing: ${Date.now() - from}`);
+    waits.length = 0;
+    from = Date.now();
+    assert.equal(await webhook.sendTelegramText("x", { retry: true, timeoutMs: 1500, totalMs: 3300 }), false);
+    assert.equal(waits.length, 2);
+    assert.ok(waits[0] >= 1450 && waits[0] < 1900, `first ${waits[0]}`);
+    assert.ok(waits[1] >= 1000 && waits[1] <= 1350, `second only gets what is left: ${waits[1]}`);
+    assert.ok(Date.now() - from < 3700, `both together ${Date.now() - from}`);
+  } finally {
+    globalThis.fetch = prev.fetch;
+    for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("the BTST/STBT radar message: a second try that says it is a repeat, and never a third copy of a message that may have arrived", async () => {
+  const eod = { verdict: "EXIT TO CASH / DO NOT CARRY", bias: "NEUTRAL", score: 2, sizing: "0%", action: "Stay in cash" };
+  const send = () => webhook.sendTelegramEODAlert(eod, 25570.6, 25500, 25600, "15:35");
+  const run = (answers, want, copies, marked) => withFetch(answers, async (calls) => {
+    assert.equal(await send(), want, answers.join());
+    assert.equal(calls.length, copies, answers.join());
+    if (copies === 2) assert.equal(calls[1].text, (marked ? AGAIN : "") + calls[0].text, answers.join());
+  });
+  await run([200], true, 1);
+  await run(["silent", 200], true, 2, true);
+  // true = the slot counts as sent (dispatchEodRadarAlert); false = it is free again for the next poll.
+  await run(["silent", "silent"], true, 2, true);
+  await run([502, "silent"], true, 2, true);
+  await run([502, 502], false, 2, true);
+  await run(["throw", "throw"], false, 2, true);
+  await run([429, 429], false, 2, false);
+  await run([403], false, 1);
+});
+
+test("the BTST/STBT radar message: a Telegram that never answers holds the poll 5 s at most", async () => {
+  const prev = { fetch: globalThis.fetch, timeout: AbortSignal.timeout, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+  process.env.TELEGRAM_BOT_TOKEN = "t"; process.env.TELEGRAM_CHAT_ID = "1";
+  const limits = [];
+  AbortSignal.timeout = (ms) => { limits.push(ms); return prev.timeout.call(AbortSignal, 1); }; // the limit asked for, without waiting for it
+  globalThis.fetch = (u, init) => new Promise((_, no) => init.signal.addEventListener("abort", () => no(init.signal.reason)));
+  try {
+    assert.equal(await webhook.sendTelegramEODAlert({ verdict: "X", bias: "NEUTRAL", score: 0 }, 25570, 25500, 25600, "15:35"), true);
+    assert.equal(limits.length, 2);
+    assert.equal(limits[0], 3000);
+    assert.ok(limits[1] <= 3000 && limits[1] > 800, `second ${limits[1]}`);
+  } finally {
+    globalThis.fetch = prev.fetch; AbortSignal.timeout = prev.timeout;
+    for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
 
 test("EOD carry radar: free text with _ * [ (22-Dec 15:35 'NO_CARRY') is escaped and accepted", async () => {
