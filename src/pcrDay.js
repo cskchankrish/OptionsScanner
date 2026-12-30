@@ -80,5 +80,5 @@ export function pcrPairText(d) {
  */
 export function stbtPcrVeto(d, { sentAt = null } = {}) {
   if (!d || !d.ok || !d.priceDown || !d.pcrNotLower) return null;
-  return `${sentAt ? `A short already went out at ${sentAt}; your rule would stop it now` : "Stopped by your rule"}: Nifty is ${Math.round(Math.abs(d.movePts))} points down but the PCR is not lower. ${pcrPairText(d)}.`;
+  return `${sentAt ? `The short call was already sent at ${sentAt}; your rule would stop it now` : "Stopped by your rule"}: Nifty is ${Math.round(Math.abs(d.movePts))} points down but the PCR is not lower. ${pcrPairText(d)}.`;
 }
