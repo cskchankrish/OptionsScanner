@@ -34,7 +34,8 @@ const goodName = (x, side) => Boolean(x) && isName(x.sym) && isPrice(x.price) &&
   && isLot(x.lot) && isWords(x.why, 6) && isWords(x.more, 12) && orNull(x.watched, isDate) && orNull(x.against, isDate);
 
 const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") && isName(x.sym) && isOption(x.option, x.side)
-  && isLot(x.lot) && isPrice(x.was) && orNull(x.now, isPrice) && orNull(x.broke, isTime);
+  && isLot(x.lot) && isPrice(x.was) && orNull(x.now, isPrice) && orNull(x.broke, isTime)
+  && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"));
 
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
 export function picksFromPush(raw, nowMs) {
@@ -61,7 +62,7 @@ export function picksFromPush(raw, nowMs) {
       day: raw.day, at: raw.at, next: raw.next,
       nifty: pick(nifty, ["close", "change", "word", "against"]),
       ...names,
-      last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, ["side", "sym", "option", "lot", "was", "now", "broke"])) } : null,
+      last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, ["side", "sym", "option", "lot", "was", "now", "broke", "unread"])) } : null,
       result: Object.keys(totals).length ? totals : null,
     };
   } catch (e) {

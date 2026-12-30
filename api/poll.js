@@ -356,12 +356,12 @@ export function createPollHandler(overrides = {}) {
     // VM pushes that are only shown: Brent round the clock (live/brent_feed.py) and the stock names of the 15:15 list
     // (live/stock_shortlist.py). They never refresh, alert or decide anything — header secret only, like the pushes above.
     const shown = secretAuth.ok && parsedBody
-      ? [["brent", "BRENT", deps.ingestBrent], ["stockPicks", "PICKS", deps.ingestStockPicks]].find(([key]) => key in parsedBody)
+      ? [["brent", "BRENT", "Brent", deps.ingestBrent], ["stockPicks", "PICKS", "stock list", deps.ingestStockPicks]].find(([key]) => key in parsedBody)
       : null;
     if (shown) {
-      const [key, name, ingest] = shown;
+      const [key, name, called, ingest] = shown;
       if (!authorizeRequest({ headers: { "x-webhook-secret": readHeader(req.headers, "x-webhook-secret") }, query: {} }, null).ok) {
-        return res.status(401).json({ ok: false, error: `a ${key} push must send the secret in the x-webhook-secret header` });
+        return res.status(401).json({ ok: false, error: `a ${called} push must send the secret in the x-webhook-secret header` });
       }
       let out;
       try {

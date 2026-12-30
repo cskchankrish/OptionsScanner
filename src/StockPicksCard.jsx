@@ -77,12 +77,13 @@ function LastList({ last, result, t }) {
           <b style={{ color: t.text }}>The list of {dayMonth(last.day)}, a day later</b>
           {last.rows.map((x) => {
             const made = x.now === null ? null : (x.now - x.was) * x.lot;
+            const unread = x.unread || []; // what the server could not read: say so, not "no trade" or "no break"
             return (
               <div key={`${x.side}${x.sym}`} style={{ display: "flex", gap: "0 8px", flexWrap: "wrap" }}>
                 <span style={{ color: SIDES[x.side].color, fontWeight: 700 }}>{x.sym} {x.option.split(" ").slice(2).join(" ")}</span>
-                <span>{premium(x.was)} → {made === null ? "no trade" : premium(x.now)}</span>
+                <span>{premium(x.was)} → {made !== null ? premium(x.now) : unread.includes("option") ? "not read" : "no trade"}</span>
                 {made !== null && <b style={{ color: made > 0 ? "#16a34a" : made < 0 ? "#ef4444" : t.textSub }}>{gain(made)}</b>}
-                <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : "no break"}</span>
+                <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : unread.includes("stock") ? "" : "no break"}</span>
               </div>
             );
           })}
@@ -120,7 +121,7 @@ export function StockPicksView({ picks, nowMs, t }) {
   );
 }
 
-/** Reads the list while the tab is open: once a minute when a new one is due, otherwise every quarter of an hour. */
+/** Reads the list while the tab is open: once a minute when there is none yet or a new one is due, otherwise every quarter of an hour. */
 export function StockPicksCard({ active, t }) {
   const [picks, setPicks] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -142,7 +143,7 @@ export function StockPicksCard({ active, t }) {
     const id = setInterval(() => {
       const at = Date.now();
       setNowMs(at);
-      if (document.visibilityState !== "hidden" && at - askedAt >= (newListExpected(latest, at) ? 55000 : 900000)) load();
+      if (document.visibilityState !== "hidden" && at - askedAt >= (!latest || newListExpected(latest, at) ? 55000 : 900000)) load();
     }, 20000);
     return () => { alive = false; clearInterval(id); };
   }, [active]);

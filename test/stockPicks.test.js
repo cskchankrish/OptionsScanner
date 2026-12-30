@@ -18,7 +18,7 @@ const push = (change = {}) => ({
   v: 1, day: "2026-12-30", at: "15:15", next: "2026-12-31",
   nifty: { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] },
   CE: [call], PE: [put],
-  last: { day: "2026-12-29", rows: [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", then: 55 }] },
+  last: { day: "2026-12-29", rows: [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", then: 55, unread: [] }] },
   result: { PE: [1, 1, 2013] },
   ...change,
 });
@@ -28,7 +28,7 @@ test("a good push is kept with the fields the page shows, and no others", () => 
   assert.deepEqual(p.CE, [call]);
   assert.deepEqual(p.PE, [put]);
   assert.deepEqual(p.nifty, { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] });
-  assert.deepEqual(p.last.rows, [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20" }]);
+  assert.deepEqual(p.last.rows, [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [] }]);
   assert.deepEqual(p.result, { PE: { n: 1, won: 1, rupees: 2013 } });
   const first = picksFromPush(push({ last: null, result: null, CE: [] }), NOW);
   assert.deepEqual([first.CE, first.last, first.result], [[], null, null], "the first list has nothing before it; a side may be empty");
@@ -43,6 +43,7 @@ test("anything that is not right refuses the whole list", () => {
     "a call among the puts": { PE: [{ ...put, option: "25 Jan 3000 CE" }] }, "no price": { CE: [{ ...call, premium: 0 }] },
     "price as text": { CE: [{ ...call, premium: "5.22" }] }, "half a lot": { CE: [{ ...call, lot: 0.5 }] },
     "markup as a name": { CE: [{ ...call, sym: "<b>PNB" }] }, "a very long reason": { CE: [{ ...call, more: ["x".repeat(81)] }] },
+    "an unknown gap": { last: { day: "2026-12-29", rows: [{ ...push().last.rows[0], unread: ["all"] }] } },
     "more winners than trades": { result: { CE: [1, 2, 5] } }, "a broken last row": { last: { day: "2026-12-29", rows: [{ side: "PE" }] } },
   };
   for (const [what, change] of Object.entries(bad)) assert.equal(picksFromPush(push(change), NOW), null, what);
