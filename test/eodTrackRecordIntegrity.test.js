@@ -401,19 +401,18 @@ test("resolution: EVERY pending row is resolved from its own next session (not o
     row("2026-11-13", CE, "PENDING", 25100),
     row("2026-11-12", CE, "PENDING", 25200),
     row("2026-11-11", PE, "PENDING", 25255.05),
-    row("2026-11-10", CASH, "PRESERVED_CASH", 25000),
     row("2026-11-09", CE, "PENDING", 25000),
   ];
   const out = resolvePendingEodRows(history, {
     todayIso: "2026-11-16",
     todayTimeline: [tick("09:15", 25150)],
-    timelinesByDate: { "2026-11-13": TIMELINES["2026-11-13"], "2026-11-12": TIMELINES["2026-11-12"], "2026-11-10": [tick("09:15", 25050)] },
+    timelinesByDate: { "2026-11-13": TIMELINES["2026-11-13"], "2026-11-12": TIMELINES["2026-11-12"], "2026-11-11": [tick("09:15", 25050)] },
   });
   const by = Object.fromEntries(out.map(r => [r.isoDate, r]));
   assert.equal(by["2026-11-13"].outcome, "WIN"); // 25150 vs 25100
   assert.equal(by["2026-11-12"].outcome, "WIN"); // 25209.85 vs 25200
   assert.equal(by["2026-11-11"].outcome, "WIN"); // 25213.5 vs 25255.05 (STBT)
-  assert.equal(by["2026-11-09"].outcome, "WIN"); // 25050 vs 25000
+  assert.equal(by["2026-11-09"].outcome, "WIN"); // 25050 vs 25000: its next session is 11-Nov (10-Nov was a market holiday)
   // Next session already over and its timeline not supplied → UNRESOLVED.
   const noTl = resolvePendingEodRows([row("2026-11-11", PE, "PENDING", 25255.05)], { todayIso: "2026-11-16", todayTimeline: [] });
   assert.equal(noTl[0].outcome, "UNRESOLVED");
@@ -462,12 +461,12 @@ test("closing-print picker: only freeze-window ticks → null; synthetic / isLiv
 
 // ── Repair ───────────────────────────────────────────────────────────────────
 
-test("repair on the production rows: weekend rows gone, 11/12-Nov scored, 08/09-Nov UNRESOLVED, seed rows untouched", async () => {
+test("repair on the production rows: closed days gone, 09/11/12-Nov scored, 08-Nov UNRESOLVED, seed rows untouched", async () => {
   const input = productionFixture();
   const inputCopy = JSON.parse(JSON.stringify(input));
   const { history, changes, dropped } = await repairEodHistory({ history: input, getTimelineForDate, todayIso: "2026-11-16" });
   assert.deepEqual(input, inputCopy, "input not mutated");
-  assert.deepEqual(dropped.sort(), ["2026-11-07", "2026-11-15"]);
+  assert.deepEqual(dropped.sort(), ["2026-11-07", "2026-11-10", "2026-11-15"], "10-Nov: market holiday");
   const by = Object.fromEntries(history.map(r => [r.isoDate, r]));
   assert.equal(by["2026-11-07"], undefined);
   assert.equal(by["2026-11-15"], undefined);
@@ -488,14 +487,13 @@ test("repair on the production rows: weekend rows gone, 11/12-Nov scored, 08/09-
   assert.equal(r12.gapPts, -89.5);
   assert.equal(r12.repaired, true);
 
-  for (const d of ["2026-11-08", "2026-11-09"]) {
+  assert.deepEqual([by["2026-11-09"].outcome, by["2026-11-09"].resolvedFrom.date], ["WIN", "2026-11-11"], "9-Nov is scored on 11-Nov");
+  for (const d of ["2026-11-08"]) {
     assert.equal(by[d].outcome, "UNRESOLVED", d);
     assert.equal(by[d].repaired, true, d);
     assert.equal(eodUnresolvedLabel(by[d]), "Open not recorded");
   }
-  // No timeline for 10-Nov: its entry is left as stored. 13-Nov's entry equals its close.
-  assert.equal(by["2026-11-10"].entrySpot, 25044.65);
-  assert.equal(by["2026-11-10"].repaired, undefined);
+  // 13-Nov's entry equals its close.
   assert.equal(by["2026-11-13"].repaired, undefined);
   // Today's row is not the repair's business.
   assert.equal(by["2026-11-16"].notes, "Intraday monitoring snapshot.");
@@ -517,15 +515,15 @@ test("repair on the production rows: weekend rows gone, 11/12-Nov scored, 08/09-
 });
 
 test("repair: NEUTRAL row whose entry differs from that day's close by > 1 pt is corrected; ≤ 1 pt is left", async () => {
-  const history = [row("2026-11-10", CASH, "PRESERVED_CASH", 25044.65), row("2026-11-13", CASH, "PRESERVED_CASH", 25144.9)];
-  const tls = { "2026-11-10": [tick("09:15", 25000), tick("15:30", 25120.4)], "2026-11-13": TIMELINES["2026-11-13"] };
+  const history = [row("2026-11-12", CASH, "PRESERVED_CASH", 25044.65), row("2026-11-13", CASH, "PRESERVED_CASH", 25144.9)];
+  const tls = { "2026-11-12": [tick("09:15", 25000), tick("15:30", 25120.4)], "2026-11-13": TIMELINES["2026-11-13"] };
   const { history: out, changes } = await repairEodHistory({ history, getTimelineForDate: async d => tls[d] || [] });
   const by = Object.fromEntries(out.map(r => [r.isoDate, r]));
-  assert.equal(by["2026-11-10"].entrySpot, 25120.4);
-  assert.equal(by["2026-11-10"].repaired, true);
-  assert.match(by["2026-11-10"].notes, /entry 25120\.4 = that day's closing print \(15:30 tick/);
-  assert.match(by["2026-11-10"].notes, /stored entry 25044\.65 was not/);
-  assert.equal(by["2026-11-10"].repairVersion, 2);
+  assert.equal(by["2026-11-12"].entrySpot, 25120.4);
+  assert.equal(by["2026-11-12"].repaired, true);
+  assert.match(by["2026-11-12"].notes, /entry 25120\.4 = that day's closing print \(15:30 tick/);
+  assert.match(by["2026-11-12"].notes, /stored entry 25044\.65 was not/);
+  assert.equal(by["2026-11-12"].repairVersion, 2);
   assert.equal(by["2026-11-13"].entrySpot, 25144.9, "0.6 pt difference left alone");
   assert.equal(changes.length, 1);
   const again = await repairEodHistory({ history: out, getTimelineForDate: async d => tls[d] || [] });
@@ -534,7 +532,7 @@ test("repair: NEUTRAL row whose entry differs from that day's close by > 1 pt is
 
 test("repair: carry stored as cash whose entry differs from that day's close gets the close as entry", async () => {
   const history = [row("2026-11-09", CE, "PRESERVED_CASH", 25044.65)];
-  const tls = { "2026-11-09": [tick("09:15", 24990), tick("15:30", 25010.2)], "2026-11-10": [tick("09:15", 25060.2)] };
+  const tls = { "2026-11-09": [tick("09:15", 24990), tick("15:30", 25010.2)], "2026-11-11": [tick("09:15", 25060.2)] };
   const { history: out } = await repairEodHistory({ history, getTimelineForDate: async d => tls[d] || [] });
   assert.equal(out[0].entrySpot, 25010.2);
   assert.equal(out[0].outcome, "WIN");
@@ -683,9 +681,9 @@ test("fresh database (rows as before v1): current repair then v2 ends in the sam
   const pick = r => ({ entrySpot: r.entrySpot, nextDayOpen: r.nextDayOpen, gapPts: r.gapPts, outcome: r.outcome });
   assert.deepEqual(pick(fresh["2026-11-12"]), { entrySpot: 25299.35, nextDayOpen: 25209.85, gapPts: -89.5, outcome: "LOSS" });
   assert.deepEqual(pick(fresh["2026-11-11"]), { entrySpot: 25255.05, nextDayOpen: 25213.5, gapPts: 41.55, outcome: "WIN" });
-  assert.deepEqual(pick(fresh["2026-11-09"]), { entrySpot: 25044.65, nextDayOpen: null, gapPts: null, outcome: "UNRESOLVED" });
+  assert.deepEqual(pick(fresh["2026-11-09"]), { entrySpot: 25044.65, nextDayOpen: 25180, gapPts: 135.35, outcome: "WIN" }, "10-Nov is a holiday: scored on 11-Nov");
   assert.deepEqual(pick(fresh["2026-11-08"]), { entrySpot: 24986.4, nextDayOpen: null, gapPts: null, outcome: "UNRESOLVED" });
-  for (const d of ["2026-11-12", "2026-11-11", "2026-11-09", "2026-11-08"]) {
+  for (const d of ["2026-11-12", "2026-11-11", "2026-11-08"]) {
     assert.deepEqual(pick(fresh[d]), pick(prod[d]), d);
     assert.equal(fresh[d].repairVersion, 2, d);
   }
@@ -697,18 +695,18 @@ test("stats: recorded-live vs hand-entered tallies; IN_PROGRESS / UNRESOLVED exc
   const { history } = await repairEodHistory({ history: productionFixture(), getTimelineForDate, todayIso: "2026-11-16" });
   const today = reconcileEodHistory({ history, todayIso: "2026-11-16", nowMins: 700, timeStr: "11:40 IST", dayName: "Monday", spot: 25283.9, eodDecision: NEUTRAL, todayTimeline: [tick("09:15", 25200)] });
   const { live, seed } = computeEodTrackStats(today);
-  // Recorded live: 13 cash, 12 LOSS, 11 WIN, 10 cash, 09/08 UNRESOLVED, 16 in progress.
-  assert.equal(live.wins, 1);
-  assert.equal(live.losses, 1);
-  assert.equal(live.resolved, 2);
+  // Recorded live: 13 cash, 12 LOSS, 11 WIN, 09 WIN, 08 LOSS (known-row correction), 16 in progress.
+  assert.equal(live.wins, 2);
+  assert.equal(live.losses, 2);
+  assert.equal(live.resolved, 4);
   assert.equal(live.winRatePct, 50);
   assert.equal(live.tooFew, true);
-  assert.equal(live.cashDays, 2);
-  assert.equal(live.unresolved, 2);
+  assert.equal(live.cashDays, 1);
+  assert.equal(live.unresolved, 0);
   assert.equal(live.inProgress, 1);
-  assert.equal(live.sessions, 6);
-  assert.equal(live.netPts, round(41.55 - 89.5));
-  assert.equal(formatEodWinRate(live), "1/2 (50.0%) — too few to judge");
+  assert.equal(live.sessions, 5);
+  assert.equal(live.netPts, round(41.55 - 89.5 + 135.35 - 90));
+  assert.equal(formatEodWinRate(live), "2/4 (50.0%) — too few to judge");
   // Hand-entered: 11 carries (10 WIN + the 06-Nov LOSS), 6 cash days.
   assert.equal(seed.wins, 10);
   assert.equal(seed.losses, 1);

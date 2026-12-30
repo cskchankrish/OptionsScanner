@@ -93,6 +93,9 @@ export function carryCategory(eodDecision) {
   return "NO_CARRY";
 }
 
+/** The owner's PCR rule for shorts (src/pcrDay.js) is on but had no reading: such a short is not carried. */
+const isUncheckedShort = (d) => carryCategory(d) === "STBT" && Boolean(d?.pcrRule?.on) && !d.pcrRule.checked;
+
 export function agreementValue(eodDecision) {
   const v = eodDecision?.agreement?.value ?? eodDecision?.conviction;
   return Number.isFinite(Number(v)) ? Number(v) : null;
@@ -115,7 +118,7 @@ export function parseNseTimestamp(s) {
  */
 export function buildCarryRead(eodDecision, { snapshotAt } = {}) {
   if (!eodDecision || typeof eodDecision !== "object") return null;
-  const category = carryCategory(eodDecision);
+  const category = isUncheckedShort(eodDecision) ? "NO_CARRY" : carryCategory(eodDecision);
   const num = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null);
   const ms = Number(snapshotAt);
   const ok = Number.isFinite(ms) && ms > 0;
@@ -216,8 +219,10 @@ export async function checkCarryStuck({ store, deps, cfg }) {
  * @param {number|null} p.spot   NSE underlyingValue of this poll (null if NSE did not send one)
  * @param {string|null} p.dataTimestamp NSE option-chain timestamp string (raw, no fallback)
  * @param {number|null} [p.deadlineMs] absolute deadline of the enclosing request, if any
+ * @param {object|null} [p.call] the verdict fields of this decision (eodVerdictFields): kept in the day's
+ *   claim, so the track record scores the call that was sent (sentCallFromClaim)
  */
-export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodDecision, spot, dataTimestamp, deadlineMs = null, store, deps }) {
+export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodDecision, spot, dataTimestamp, deadlineMs = null, call = null, store, deps }) {
   const cfg = getCarryConfig(deps.env());
   if (!cfg.enabled) return { status: "DISABLED" };
   if (!store) return { status: "NO_REDIS" };
@@ -247,6 +252,7 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   if (istMinutes < cfg.windowStartMins || istMinutes > cfg.windowEndMins) return { status: "OUTSIDE_WINDOW" };
 
   const category = carryCategory(eodDecision);
+  const uncheckedShort = isUncheckedShort(eodDecision);
   const agreement = agreementValue(eodDecision);
   const score = Number.isFinite(Number(eodDecision?.score)) ? Number(eodDecision.score) : null;
   const timeStr = minsToHHMM(Math.floor(istMinutes));
@@ -256,7 +262,8 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
     // Rolling record of this date's in-window polls (polls closer than minPollGapSec replace the last one).
     polls = (await store.get(carryPollsKey(istDateStr))) || [];
     if (!Array.isArray(polls)) polls = [];
-    const obs = { at: new Date(nowMs).toISOString(), time: timeStr, category, score, agreement };
+    // A short that could not be checked never counts towards the "same call on the last polls".
+    const obs = { at: new Date(nowMs).toISOString(), time: timeStr, category: uncheckedShort ? "NO_CARRY" : category, score, agreement };
     const last = polls[polls.length - 1];
     if (last && nowMs - Date.parse(last.at) < cfg.minPollGapSec * 1000) polls[polls.length - 1] = { ...obs, at: last.at };
     else polls.push(obs);
@@ -272,7 +279,10 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
   };
 
   if (!isWeekday) return block("not a regular weekday session");
-  if (category !== "BTST" && category !== "STBT") return block(`EOD verdict is ${category}`);
+  if (category !== "BTST" && category !== "STBT") return block(eodDecision?.pcrVeto || `EOD verdict is ${category}`);
+  if (uncheckedShort) {
+    return block(`the PCR rule for shorts could not be checked (${eodDecision.pcrRule.reason || "no reading"})`);
+  }
   // Never carry on a verdict built on missing data (12-Nov data-quality rule).
   const unverified = Array.isArray(eodDecision?.unverifiedGroups) ? eodDecision.unverifiedGroups : [];
   if (unverified.length) {
@@ -368,6 +378,14 @@ export async function runCarryDispatch({ istMinutes, istDateStr, dayOfWeek, eodD
       return { status: "NOT_SENT_CARRY_RECORDED", id, other: other?.id ?? null };
     }
     // Our own write, answered "not set" by a client retry after a lost reply: it is recorded.
+  }
+
+  // From here the order surely goes out: the claim keeps the call for the track record
+  // (src/eodTrackRecord.js sentCallFromClaim). Without this write the record keeps the 15:38 reading.
+  if (call) {
+    try {
+      await store.set(carryClaimKey(istDateStr), { id, at: new Date(nowMs).toISOString(), call: { ...call, time: timeStr } }, 3 * DAY_SEC);
+    } catch (e) { /* the claim from above stays */ }
   }
 
   const d = await dispatchFlowEntry({ config: { url: cfg.url, secret: cfg.secret }, entry, fetchImpl: deps.fetchImpl, timeoutMs });

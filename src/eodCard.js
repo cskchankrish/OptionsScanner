@@ -24,7 +24,7 @@ const signedNum = (v) => (v > 0 ? `+${v}` : v < 0 ? `−${Math.abs(v)}` : "0");
  * Telegram header. Built from values calculateEODDecision already computed — no scoring here.
  * automation / dataLine / turnTracker are filled in by the refresh core.
  */
-export function buildEodCard({ bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat, stop, targetContract, isRollover, a, b, c }) {
+export function buildEodCard({ bias, score, thresh, conviction, thresholdDistance, dataQualityCaveat, veto = null, stop, targetContract, isRollover, a, b, c }) {
   const headline = bias === "BULLISH" ? "BTST · BUY CE" : bias === "BEARISH" ? "STBT · BUY PE" : "NO CARRY";
   const color = bias === "BULLISH" ? "#16a34a" : bias === "BEARISH" ? "#ef4444" : "#d97706";
   const scoreLine = bias === "BULLISH"
@@ -72,7 +72,7 @@ export function buildEodCard({ bias, score, thresh, conviction, thresholdDistanc
     ],
     stop: stop ?? null,
     contract: targetContract ? `${targetContract}${isRollover ? " (expiry-day rollover)" : ""}` : null,
-    caveat: dataQualityCaveat,
+    caveat: [veto, dataQualityCaveat].filter(Boolean).join(" ") || null,
     automation: null,
     dataLine: null,
     turnTracker: null,

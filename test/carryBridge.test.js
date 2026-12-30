@@ -65,9 +65,9 @@ function harness({ env = ENV_ON, algo } = {}) {
     sendText: async (t) => { sent.push(t); return true; },
     newId: (ms) => `ct-${ms}-${String(++seq).padStart(8, "0")}`,
   };
-  const poll = (m, { decision = stbt(), spot = 24000, ts = TS_FRESH, dow = THU, sec = 0, deadline = null } = {}) => {
+  const poll = (m, { decision = stbt(), spot = 24000, ts = TS_FRESH, dow = THU, sec = 0, deadline = null, call = null } = {}) => {
     nowMs = at(m, sec);
-    return carry.runCarryDispatch({ istMinutes: m, istDateStr: DATE, dayOfWeek: dow, eodDecision: decision, spot, dataTimestamp: ts, deadlineMs: deadline, store, deps });
+    return carry.runCarryDispatch({ istMinutes: m, istDateStr: DATE, dayOfWeek: dow, eodDecision: decision, spot, dataTimestamp: ts, deadlineMs: deadline, call, store, deps });
   };
   return { store, sent, calls, deps, poll, setNow: (ms) => { nowMs = ms; } };
 }
@@ -148,6 +148,8 @@ test("happy path BTST: dir LONG, stop below the reference", async () => {
 const failCases = [
   ["not a weekday", { dow: 6 }, /not a regular weekday session/],
   ["NO_CARRY verdict", { decision: stbt({ bias: "NEUTRAL" }) }, /EOD verdict is NO_CARRY/],
+  ["the owner's PCR rule stopped the short", { decision: stbt({ bias: "NEUTRAL", pcrVeto: "The score says short (-3). Stopped by your rule: Nifty is 168 points down but the PCR is not lower." }) }, /^The score says short \(-3\)\. Stopped by your rule/],
+  ["the PCR rule for shorts could not be checked", { decision: stbt({ pcrRule: { on: true, checked: false, reason: "no close reading for the previous session" } }) }, /PCR rule for shorts could not be checked \(no close reading for the previous session\)/],
   ["agreement below minimum", { decision: stbt({ agreement: { value: 60 } }) }, /agreement 60 < 65/],
   ["no real NSE spot", { spot: null }, /no real NSE spot/],
   ["option-chain timestamp missing", { ts: null }, /timestamp unreadable/],
@@ -208,6 +210,56 @@ test("outside the 15:31–15:37 window nothing is recorded or sent", async () =>
   assert.equal((await h.poll(930)).status, "OUTSIDE_WINDOW");
   assert.equal((await h.poll(941)).status, "OUTSIDE_WINDOW");
   assert.deepEqual(h.store.data, {});
+});
+
+test("the PCR rule stops only shorts, and only while it is on", async () => {
+  for (const decision of [btst({ pcrRule: { on: true, checked: false } }), stbt({ pcrRule: { on: false, checked: false } }), stbt({ pcrRule: { on: true, checked: true } })]) {
+    const h = harness();
+    for (const m of [931, 932]) await h.poll(m, { decision });
+    assert.equal((await h.poll(933, { decision })).status, "DISPATCHED");
+  }
+});
+
+test("a short whose PCR rule could not be checked counts for nothing: not for the last polls, not for the VM's carry choice", async () => {
+  const unchecked = stbt({ pcrRule: { on: true, checked: false, reason: "no reading" } });
+  const h = harness();
+  for (const m of [931, 932]) assert.equal((await h.poll(m, { decision: unchecked })).status, "BLOCKED");
+  assert.deepEqual(h.store.data[carry.carryPollsKey(DATE)].map((p) => p.category), ["NO_CARRY", "NO_CARRY"]);
+  for (const m of [933, 934]) assert.match((await h.poll(m)).reason, /not stable on the last 3 polls/);
+  assert.equal((await h.poll(935)).status, "DISPATCHED", "three checked readings in a row");
+  assert.equal(carry.buildCarryRead(unchecked, { snapshotAt: at(931) }).category, "NO_CARRY");
+  assert.equal(carry.buildCarryRead(stbt({ pcrRule: { on: true, checked: true } }), { snapshotAt: at(931) }).category, "STBT");
+  assert.equal(carry.buildCarryRead(stbt({ pcrRule: { on: false, checked: false } }), { snapshotAt: at(931) }).category, "STBT");
+  assert.equal(carry.buildCarryRead(btst({ pcrRule: { on: true, checked: false } }), { snapshotAt: at(931) }).category, "BTST");
+});
+
+test("the day's claim keeps the call that was sent, for the track record; a call that was not sent leaves none", async () => {
+  const call = { verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -5 };
+  const h = harness();
+  for (const m of [931, 932, 933]) await h.poll(m, { call });
+  const claim = h.store.data[carry.carryClaimKey(DATE)];
+  assert.deepEqual(claim.call, { ...call, time: "15:33" });
+  assert.equal(claim.id, JSON.parse(h.calls[0].init.body).id);
+  assert.equal(JSON.parse(h.calls[0].init.body).call, undefined, "the order itself is unchanged");
+
+  const g = harness();
+  const setNx = g.store.setNx;
+  g.store.setNx = async (k, v, t) => { if (k === carry.CARRY_ACTIVE_KEY) throw new Error("down"); return setNx(k, v, t); };
+  for (const m of [931, 932]) await g.poll(m, { call });
+  assert.equal((await g.poll(933, { call })).status, "NOT_SENT_STATE_WRITE_FAILED");
+  const c2 = g.store.data[carry.carryClaimKey(DATE)];
+  assert.deepEqual([c2.notSent, c2.call], [true, undefined]);
+
+  // Another refresh reading the claim before the trade is recorded sees no call; and an order never
+  // waits on that note: when it cannot be written, the order still goes out.
+  const k = harness();
+  const seen = [];
+  const [setNx3, set3] = [k.store.setNx, k.store.set];
+  k.store.setNx = async (key, v, t) => { if (key === carry.CARRY_ACTIVE_KEY) seen.push(k.store.data[carry.carryClaimKey(DATE)].call); return setNx3(key, v, t); };
+  k.store.set = async (key, v, t) => { if (key === carry.carryClaimKey(DATE)) throw new Error("down"); return set3(key, v, t); };
+  for (const m of [931, 932]) await k.poll(m, { call });
+  assert.equal((await k.poll(933, { call })).status, "DISPATCHED");
+  assert.deepEqual([seen, k.calls.length], [[undefined], 1]);
 });
 
 // ── One dispatch per day ──

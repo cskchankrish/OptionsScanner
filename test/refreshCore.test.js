@@ -31,7 +31,7 @@ function chainRows(spot) {
   return rows;
 }
 
-function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [] } = {}) {
+function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [], stored = {}, nseTime = "11-Nov-2026 10:00:00", commands = [] } = {}) {
   const writes = {};
   const fn = async (url, init = {}) => {
     const u = String(url);
@@ -45,14 +45,21 @@ function makeFetch({ nseFails = false, flowWriteStatus = 200, futRows = [] } = {
         writes[key] = init.body;
         return json({ result: "OK" });
       }
-      return json({ result: null }); // every GET / command: empty
+      const g = u.match(/\/get\/([^?]+)/);
+      if (g && stored[decodeURIComponent(g[1])]) return json({ result: JSON.stringify(stored[decodeURIComponent(g[1])]) });
+      if (init.method === "POST" && init.body) {
+        const c = JSON.parse(init.body);
+        commands.push(c);
+        if (c[0] === "GET" && stored[c[1]]) return json({ result: JSON.stringify(stored[c[1]]) });
+      }
+      return json({ result: null }); // every other GET / command: empty
     }
     if (u === "https://www.nseindia.in/option-chain") return new Response("ok", { status: 200, headers: { "set-cookie": "nsit=abc; Path=/" } });
     if (u.includes("option-chain-contract-info")) return json({ expiryDates: ["17-Nov-2026", "24-Nov-2026", "01-Dec-2026", "29-Dec-2026"] });
     if (u.includes("option-chain-v3")) {
       if (nseFails) return json({}, 403);
       const data = chainRows(25000);
-      return json({ records: { underlyingValue: 25000, timestamp: "11-Nov-2026 10:00:00", data }, filtered: { data } });
+      return json({ records: { underlyingValue: 25000, timestamp: nseTime, data }, filtered: { data } });
     }
     if (u.includes("liveEquity-derivatives")) return json({ data: futRows });
     return json({ result: null });
@@ -65,7 +72,7 @@ function withEnv(opts, body) {
     const realFetch = globalThis.fetch;
     const f = makeFetch(opts);
     globalThis.fetch = f.fn;
-    mock.timers.enable({ apis: ["Date"], now: LIVE_10AM });
+    mock.timers.enable({ apis: ["Date"], now: opts?.now || LIVE_10AM });
     mod.__resetSessionStateForTests();
     try {
       await body(f.writes);
@@ -154,7 +161,7 @@ const FUT_ROWS = [
 ];
 test("refresh core: whole-day OI is measured against the previous session's recorded close", withEnv({ futRows: FUT_ROWS }, async () => {
   const asked = [];
-  mod.__setPrevCloseLoaderForTests(async (d) => { asked.push(d); return { date: "2026-11-10", fut: { close: 25250, oiClose: 211756, expiry: "29-Dec-2026" } }; });
+  mod.__setPrevCloseLoaderForTests(async (d) => { asked.push(d); return { date: "2026-11-09", fut: { close: 25250, oiClose: 211756, expiry: "29-Dec-2026" } }; });
   try {
     const r = await mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
     assert.equal(r.ok, true, r.error);
@@ -164,7 +171,7 @@ test("refresh core: whole-day OI is measured against the previous session's reco
     assert.equal(fut.combinedOI, 207512);
     assert.equal(fut.oiChangeBase, "PREV_CLOSE");
     assert.equal(fut.combinedOiChangePct, -2);
-    assert.equal(fut.prevOiDate, "2026-11-10");
+    assert.equal(fut.prevOiDate, "2026-11-09");
     assert.equal(fut.quadrantDay.quadrant, "LONG_UNWINDING");
     assert.equal(fut.quadrantDay.oiBase, "previous close");
     assert.equal(r.payload.fusion.quadrantInfo.quadrant, "LONG_UNWINDING");
@@ -205,4 +212,63 @@ test("refresh core: a failing or slow previous-close load is named as such, and 
   } finally {
     mod.__setPrevCloseLoaderForTests(null);
   }
+}));
+
+// The owner's PCR rule and the 15:35 Telegram through the real refresh (src/pcrDay.js). The fake chain has a
+// PCR of 1.00 and Nifty at 25,000; the previous session (9-Nov) closed at 25,100 with a PCR of 0.98.
+const PREV_ROW = { id: "eod_2026-11-09", isoDate: "2026-11-09", source: "recorded", provisional: false, verdict: "EXIT TO CASH / DO NOT CARRY", bias: "NEUTRAL", entrySpot: 25100, pcr: 0.98, outcome: "PRESERVED_CASH", nextDayOpen: 25050 };
+const near = () => mod.refreshLiveSnapshot({ queryExpiry: "near", awaitPersist: true, source: "poller", deadlineMs: Date.now() + 12000 });
+const alertKeys = (commands) => commands.filter((c) => c[0] === "SET" && String(c[1]).startsWith("nifty:alert:pcr")).map((c) => c[1]);
+
+for (const [name, now, checked, keys] of [
+  ["10:00: not checked yet", LIVE_10AM, false, []],
+  ["14:15: checked before the first BTST/STBT message", Date.UTC(2026, 10, 11, 8, 45), true, []],
+  ["15:35: checked, and the price-down message is due", Date.UTC(2026, 10, 11, 10, 5), true, ["nifty:alert:pcr-up-price-down:2026-11-11"]],
+]) {
+  const commands = [];
+  test(`refresh core, PCR rule ${name}`, withEnv({ now, stored: { nifty_eod_history_v3: [PREV_ROW] }, commands }, async () => {
+    const r = await near();
+    assert.equal(r.ok, true, r.error);
+    assert.deepEqual(r.payload.eodDecision.pcrRule, { on: true, checked, reason: checked ? null : "checked from 14:15" });
+    assert.deepEqual(alertKeys(commands), keys);
+  }));
+}
+
+test("refresh core, PCR rule without yesterday's row: not checked, with the reason", withEnv({ now: Date.UTC(2026, 10, 11, 9, 15) }, async () => {
+  const r = await near();
+  assert.deepEqual(r.payload.eodDecision.pcrRule, { on: true, checked: false, reason: "no close reading for the previous session" });
+}));
+
+test("refresh core, PCR rule on an expiry-day afternoon: read from the next expiry's chain", withEnv({ now: Date.UTC(2026, 10, 17, 9, 15), nseTime: "17-Nov-2026 14:45:00", stored: { nifty_eod_history_v3: [{ ...PREV_ROW, id: "eod_2026-11-16", isoDate: "2026-11-16" }] } }, async () => {
+  const r = await near();
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(r.payload.eodDecision.pcrRule, { on: true, checked: true, reason: null });
+}));
+
+const claimedStbt = { id: "ct-1", at: "2026-11-11T10:03:00.000Z", call: { verdict: "CARRY NIFTY PE (STBT)", bias: "BEARISH", score: -3, time: "15:33" } };
+for (const [name, queryExpiry, writes] of [["the poller's chain", "near", true], ["another expiry opened on the website", "monthly", false]]) {
+  const commands = [];
+  const env = { now: Date.UTC(2026, 10, 11, 10, 2), nseTime: "11-Nov-2026 15:32:00", stored: { nifty_eod_history_v3: [PREV_ROW] }, commands };
+  test(`refresh core, 15:32: ${name} ${writes ? "writes" : "leaves"} the day's row, the BTST/STBT messages and the order check${writes ? "" : " alone"}`, withEnv(env, async () => {
+    const on = { CARRY_BRIDGE_ENABLED: "true", FLOW_BRIDGE_URL: "https://algo.invalid/x", FLOW_BRIDGE_SECRET: "s" };
+    Object.assign(process.env, on);
+    try {
+      const r = await mod.refreshLiveSnapshot({ queryExpiry, awaitPersist: true, source: "browser", deadlineMs: Date.now() + 12000 });
+      assert.equal(r.ok, true, r.error);
+      assert.equal(r.payload.eodHistory.some((x) => x.isoDate === "2026-11-11"), writes);
+      assert.equal(r.payload.eodHistory.some((x) => x.isoDate === "2026-11-09"), true, "the record is still shown");
+      const touched = (p) => commands.some((c) => c.some((x) => String(x).startsWith(p)));
+      assert.deepEqual([touched("nifty:carry:polls:"), touched("nifty:eod_slot_dispatched:")], [writes, writes]);
+    } finally {
+      for (const k of Object.keys(on)) delete process.env[k];
+    }
+  }));
+}
+
+test("refresh core: today's track-record row takes the call from the day's claim", withEnv({ now: Date.UTC(2026, 10, 11, 10, 4), nseTime: "11-Nov-2026 15:34:00", stored: { nifty_eod_history_v3: [PREV_ROW], "nifty:carry:claim:2026-11-11": claimedStbt } }, async () => {
+  const r = await near();
+  const row = r.payload.eodHistory.find((x) => x.isoDate === "2026-11-11");
+  assert.deepEqual([row.verdict, row.score, row.provisional, row.verdictLock.sentId, row.verdictLock.at], ["CARRY NIFTY PE (STBT)", -3, true, "ct-1", "15:33 IST"]);
+  assert.notEqual(r.payload.eodDecision.bias, "BEARISH", "the live reading itself is not changed");
+  assert.equal(r.payload.eodHistory.some((x) => x.isoDate === "2026-11-10"), false);
 }));
