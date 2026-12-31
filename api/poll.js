@@ -52,7 +52,7 @@ import { fetchArgonSessionsLive, getCachedArgonSessions } from "./argon.js";
 import { ingestOfficialEod, OFFICIAL_SEND_OPTS } from "../src/officialOi.js";
 import { loadSwingHistory } from "../src/swingSummary.js";
 import { ingestBrent } from "../src/brentQuote.js";
-import { ingestStockPicks } from "../src/stockPicks.js";
+import { ingestStockLive, ingestStockPicks } from "../src/stockPicks.js";
 import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 import { buildCarryRead } from "../src/carryBridge.js";
 import { buildTurnRead } from "../src/turnRead.js";
@@ -239,6 +239,7 @@ function defaultDeps() {
     ingestBrent: (raw, { nowMs }) => ingestBrent(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
     // The first stock names of the 15:15 list for the Top tab (nifty-algo live/stock_shortlist.py). Display only.
     ingestStockPicks: (raw, { nowMs }) => ingestStockPicks(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
+    ingestStockLive: (raw, { nowMs }) => ingestStockLive(raw, { nowMs, set: redisRestSet }),
     // Official end-of-day futures data (NSE bhavcopy) pushed by the VM after ~18:00 IST.
     ingestOfficial: (raw, { nowMs }) => {
       const store = scStoreFromCommand(redisRestCommand);
@@ -354,9 +355,10 @@ export function createPollHandler(overrides = {}) {
     }
 
     // VM pushes that are only shown: Brent round the clock (live/brent_feed.py) and the stock names of the 15:15 list
-    // (live/stock_shortlist.py). They never refresh, alert or decide anything — header secret only, like the pushes above.
+    // (live/stock_shortlist.py) with their prices every 5 minutes (live/stock_live.py). They never refresh, alert or decide anything — header secret only, like the pushes above.
     const shown = secretAuth.ok && parsedBody
-      ? [["brent", "BRENT", "Brent", deps.ingestBrent], ["stockPicks", "PICKS", "stock list", deps.ingestStockPicks]].find(([key]) => key in parsedBody)
+      ? [["brent", "BRENT", "Brent", deps.ingestBrent], ["stockPicks", "PICKS", "stock list", deps.ingestStockPicks],
+        ["stockLive", "PRICES", "stock price", deps.ingestStockLive]].find(([key]) => key in parsedBody)
       : null;
     if (shown) {
       const [key, name, called, ingest] = shown;

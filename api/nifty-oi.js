@@ -51,7 +51,7 @@ import { rebaseOiOnPrevClose, liveDataSessionDate, prevCloseCandidateDates } fro
 import { summariseAtmIv } from "../src/ivShadow.js";
 import { macroTickFields, buildMacroView } from "../src/macroPanel.js";
 import { BRENT_KEY } from "../src/brentQuote.js";
-import { STOCK_PICKS_KEY } from "../src/stockPicks.js";
+import { STOCK_LIVE_KEY, STOCK_PICKS_KEY } from "../src/stockPicks.js";
 import { longPctOf } from "../src/holdShadow.js";
 import { stepPositioning, positioningKey, positioningLastKey } from "../src/optionPositioning.js";
 import { computeDayType } from "../src/dayTypeModel.js";
@@ -3203,10 +3203,10 @@ export default async function handler(req, res) {
     return res.status(200).json(view ? { success: true, ...view } : { success: false, reason: "NO_MACRO_DATA" });
   }
 
-  // The stock names of the 15:15 list for the Top tab: one stored read (pushed by the VM), never NSE.
+  // The stock names of the 15:15 list for the Top tab and how they stand now: two stored reads (pushed by the VM), never NSE.
   if (req.query?.stockPicks === "1") {
-    const kept = REDIS_URL ? await redisRestGet(STOCK_PICKS_KEY) : null;
-    return res.status(200).json(kept?.picks ? { success: true, picks: kept.picks } : { success: false, reason: "NO_PICKS" });
+    const [kept, now] = REDIS_URL ? await Promise.all([redisRestGet(STOCK_PICKS_KEY), redisRestGet(STOCK_LIVE_KEY)]) : [];
+    return res.status(200).json(kept?.picks ? { success: true, picks: kept.picks, live: now?.live || null } : { success: false, reason: "NO_PICKS" });
   }
 
   // `force=true` (bypass market-hours/caches) and `test=eod_alert` (sends Telegram) require the secret.

@@ -3,7 +3,7 @@
  * third in reserve on each side, and how the last list did. Data and checks: src/stockPicks.js. Display only.
  */
 import { useEffect, useState } from "react";
-import { newListExpected, picksState } from "./stockPicks.js";
+import { liveFor, minutesOf, newListExpected, picksState, pricesExpected } from "./stockPicks.js";
 
 const SIDES = {
   CE: { icon: "📈", plan: "if it breaks out", level: "Buy Above", color: "#16a34a", daily: "down", fits: "good", ours: "above", wrong: "below" },
@@ -22,18 +22,53 @@ const rupees = (v) => `₹${Math.round(Math.abs(v)).toLocaleString("en-IN")}`;
 const gain = (v) => `${v < 0 ? "−" : v > 0 ? "+" : ""}${rupees(v)}`;
 
 /** How long to hold, and where the idea is wrong. Lists from before 31-Dec-2026 have neither. */
-function Plan({ x, side, next, t }) {
+function Plan({ x: listed, now, side, next, t }) {
+  const x = { ...listed, negation: now?.negation ?? listed.negation, until: listed.until ?? now?.until };
   if (!x.until || !x.negation) return null;
   const s = SIDES[side];
   return (
     <div style={{ fontSize: 12, color: t.text, marginTop: 4, lineHeight: 1.5 }}>
-      <div>⛔ Negation: stock {s.wrong} <b>{exact(x.negation)}</b></div>
-      <div>⏳ Hold until <b>{weekday(next)}, 15:15</b>. If the stock is {s.ours} {exact(x.price)} then, it can stay, at most until {weekday(x.until)}</div>
+      <div>⛔ Negation: stock {s.wrong} <b>{exact(x.negation)}</b>{now?.own ? " (your level)" : ""}</div>
+      {now?.stay === "wrong" ? null : now?.own ? <div>⏳ Hold until it closes {s.wrong} that</div> : <div>⏳ Hold until <b>{weekday(next)}, 15:15</b>. If the stock is {s.ours} {exact(x.price)} then, it can stay, at most until {weekday(x.until)}</div>}
     </div>
   );
 }
 
-function Name({ x, side, place, next, t }) {
+const GOOD = "#16a34a", BAD = "#ef4444", CARE = "#d97706";
+const made = (x) => (x.now === null ? null : (x.now - x.was) * x.lot);
+const tone = (v) => (v > 0 ? GOOD : v < 0 ? BAD : undefined);
+
+/** How a name stands during the session: the same rules as at 15:15, said for now. */
+export function nowWords(x) {
+  const s = SIDES[x.side];
+  const own = x.own ? "your level" : "negation";
+  if (x.stay === "wrong") return { text: `${own} ${exact(x.negation)} crossed${x.crossed ? ` at ${x.crossed}` : ""}: out`, color: BAD };
+  if (x.stay === "out") return { text: `against you: out at 15:15 unless the stock is ${s.ours} ${exact(x.price)}`, color: CARE };
+  if (x.own && x.stay === "over") return { text: "the option ends today: out", color: CARE };
+  if (x.own && x.stay) return { text: `hold: the stock has not closed ${s.wrong} ${exact(x.negation)} (your level)`, color: GOOD };
+  if (x.stay === "over") return { text: "on your side, last day: out at 15:15", color: GOOD };
+  if (x.stay === "run") return { text: `on your side: can stay if it is ${s.ours} ${exact(x.price)} at 15:15`, color: GOOD };
+  return { text: "price not read", color: CARE };
+}
+
+function Now({ x, at, late, t }) {
+  const words = nowWords(x);
+  const rs = made(x);
+  return (
+    <div style={{ margin: "6px 0 2px", padding: "6px 9px", borderLeft: `3px solid ${words.color}`, borderRadius: 6, background: t.surface, fontSize: 12, color: t.text, lineHeight: 1.5 }}>
+      <div>
+        <b>{at}</b>{late ? <span style={{ color: CARE }}> (late)</span> : null}
+        {x.stock !== null && <> · stock <b>{exact(x.stock)}</b></>}
+        {" · "}{x.side} {x.now === null ? ((x.unread || []).includes("option") ? "not read" : "no trade yet") : <b>{premium(x.now)}</b>}
+        {x.traded && minutesOf(at) - minutesOf(x.traded) > 15 ? <span style={{ color: CARE }}> (last traded {x.traded})</span> : null}
+        {rs !== null && <b style={{ color: tone(rs) }}> {gain(rs)} a lot</b>}
+      </div>
+      <b style={{ color: words.color }}>{words.text}</b>
+    </div>
+  );
+}
+
+function Name({ x, side, place, next, now, live, t }) {
   const s = SIDES[side];
   const reserve = place >= RESERVE;
   const [expiryDay, expiryMonth, strike] = x.option.split(" ");
@@ -52,7 +87,8 @@ function Name({ x, side, place, next, t }) {
         <span><b>{strike} {side}</b> <span style={{ color: t.textSub }}>{Number(expiryDay)} {expiryMonth}</span> at <b>{premium(x.premium)}</b></span>
         <span style={{ whiteSpace: "nowrap" }}>a lot <b>{rupees(x.premium * x.lot)}</b></span>
       </div>
-      <Plan x={x} side={side} next={next} t={t} />
+      {now && <Now x={now} at={live.at} late={live.late} t={t} />}
+      <Plan x={x} now={now} side={side} next={next} t={t} />
       {!reserve && (
         <div style={{ fontSize: 11, color: t.textSub, marginTop: 3, lineHeight: 1.45 }}>
           <b>{x.why.join(" + ")}</b>{why ? `: ${why}` : ""}
@@ -65,7 +101,7 @@ function Name({ x, side, place, next, t }) {
   );
 }
 
-function Side({ side, names, word, next, t }) {
+function Side({ side, names, word, day: listed, next, live, t }) {
   const s = SIDES[side];
   return (
     <div style={{ border: `1px solid ${t.border}`, borderTop: `3px solid ${s.color}`, borderRadius: 10, padding: "9px 12px 6px", background: t.surface2, minWidth: 0 }}>
@@ -74,7 +110,7 @@ function Side({ side, names, word, next, t }) {
         <span style={{ color: t.textSub, fontSize: 11 }}>{s.plan}</span>
         {word === s.fits && <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 700, color: t.textSub }}>with NIFTY</span>}
       </div>
-      {names.length ? names.map((x, i) => <Name key={x.sym} x={x} side={side} place={i} next={next} t={t} />)
+      {names.length ? names.map((x, i) => <Name key={x.sym} x={x} side={side} place={i} next={next} live={live} now={live?.of(listed, side, x.sym)} t={t} />)
         : <div style={{ borderTop: `1px solid ${t.border}`, padding: "10px 0", fontSize: 12, color: t.textSub }}>No stock passed for {side}.</div>}
     </div>
   );
@@ -86,27 +122,31 @@ function stayWords(x) {
   const s = SIDES[x.side];
   if (x.stay === "out") return { text: `out: stock not ${s.ours} ${exact(x.price)}`, color: "#ef4444" };
   if (x.stay === "wrong") return { text: `out: went ${s.wrong} its negation ${exact(x.negation)}`, color: "#ef4444" };
+  if (x.own && x.stay === "run") return { text: `hold until the stock closes ${s.wrong} ${exact(x.negation)} (your level)`, color: "#16a34a" };
   if (x.stay === "over") return { text: "out: its time is up", color: "#d97706" };
   return { text: `can stay until ${weekday(x.until)} while the stock is ${s.ours} ${exact(x.price)}${x.negation ? `, negation ${exact(x.negation)}` : ""}`, color: "#16a34a" };
 }
 
-function Followed({ x, withDay, t }) {
-  const made = x.now === null ? null : (x.now - x.was) * x.lot;
+function Followed({ x: kept, withDay, live, t }) {
+  const now = live?.of(kept.day, kept.side, kept.sym);
+  const x = now || kept;
+  const rs = made(x);
   const unread = x.unread || []; // what the server could not read: say so, not "no trade" or "no break"
-  const stay = stayWords(x);
+  const stay = now ? nowWords(now) : stayWords(x);
   return (
     <div style={{ display: "flex", gap: "0 8px", flexWrap: "wrap" }}>
       <span style={{ color: SIDES[x.side].color, fontWeight: 700 }}>{x.sym} {x.option.split(" ").slice(2).join(" ")}</span>
       {withDay && <span>of {dayMonth(x.day)}</span>}
-      <span>{premium(x.was)} → {made !== null ? premium(x.now) : unread.includes("option") ? "not read" : "no trade"}</span>
-      {made !== null && <b style={{ color: made > 0 ? "#16a34a" : made < 0 ? "#ef4444" : t.textSub }}>{gain(made)}</b>}
-      {!withDay && <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : unread.includes("stock") ? "" : "no break"}</span>}
+      <span>{premium(x.was)} → {rs !== null ? premium(x.now) : unread.includes("option") ? "not read" : "no trade"}</span>
+      {rs !== null && <b style={{ color: tone(rs) || t.textSub }}>{gain(rs)}</b>}
+      {now && <span>{live.at}{now.stock !== null ? `, stock ${exact(now.stock)}` : ""}</span>}
+      {!withDay && !now && <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : unread.includes("stock") ? "" : "no break"}</span>}
       {stay && <b style={{ color: stay.color }}>{stay.text}</b>}
     </div>
   );
 }
 
-function LastList({ last, runs, result, t }) {
+function LastList({ last, runs, result, live, t }) {
   const totals = ["CE", "PE"].filter((side) => result?.[side]?.n)
     .map((side) => `${side} ${result[side].won} of ${result[side].n} gained, ${gain(result[side].rupees)}`).join(" · ");
   if (!last?.rows.length && !runs?.length && !totals) return null;
@@ -115,13 +155,13 @@ function LastList({ last, runs, result, t }) {
       {last?.rows.length ? (
         <>
           <b style={{ color: t.text }}>The list of {dayMonth(last.day)}, a day later</b>
-          {last.rows.map((x) => <Followed key={`${x.side}${x.sym}`} x={x} t={t} />)}
+          {last.rows.map((x) => <Followed key={`${x.side}${x.sym}`} x={x} live={live} t={t} />)}
         </>
       ) : null}
       {runs?.length ? (
         <>
           <b style={{ color: t.text }}>Older names that were still running</b>
-          {runs.map((x) => <Followed key={`${x.day}${x.side}${x.sym}`} x={x} withDay t={t} />)}
+          {runs.map((x) => <Followed key={`${x.day}${x.side}${x.sym}`} x={x} withDay live={live} t={t} />)}
         </>
       ) : null}
       {totals ? <div><b style={{ color: t.text }}>First two of every list so far:</b> {totals} <span style={{ color: t.textSub }}>(one lot each from 15:15 to 15:15 the next day, before charges)</span></div> : null}
@@ -129,7 +169,8 @@ function LastList({ last, runs, result, t }) {
   );
 }
 
-export function StockPicksView({ picks, nowMs, t }) {
+export function StockPicksView({ picks, live: prices = null, nowMs, t }) {
+  const live = liveFor(picks, prices, nowMs);
   const state = picksState(picks, nowMs);
   const { nifty } = picks;
   const order = nifty.word === "caution" ? ["PE", "CE"] : ["CE", "PE"];
@@ -149,16 +190,18 @@ export function StockPicksView({ picks, nowMs, t }) {
         {nifty.against.length ? `: ${nifty.against.join(" · ")}` : ""}
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(300px,100%),1fr))", gap: 10, alignItems: "start" }}>
-        {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} next={picks.next} t={t} />)}
+        {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} day={picks.day} next={picks.next} live={live} t={t} />)}
       </div>
-      <LastList last={picks.last} runs={picks.runs} result={picks.result} t={t} />
+      <LastList last={picks.last} runs={picks.runs} result={picks.result} live={live} t={t} />
     </section>
   );
 }
 
-/** Reads the list while the tab is open: once a minute when there is none yet or a new one is due, otherwise every quarter of an hour. */
+/** Reads the list while the tab is open: once a minute when there is none yet, a new one is due or its prices change, otherwise every
+ *  quarter of an hour. */
 export function StockPicksCard({ active, t }) {
   const [picks, setPicks] = useState(null);
+  const [live, setLive] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!active) return undefined;
@@ -170,7 +213,7 @@ export function StockPicksCard({ active, t }) {
       try {
         const res = await fetch("/api/nifty-oi?stockPicks=1");
         const body = await res.json();
-        if (alive && body?.success && body.picks) { latest = body.picks; setPicks(body.picks); }
+        if (alive && body?.success && body.picks) { latest = body.picks; setPicks(body.picks); setLive(body.live || null); }
       } catch (e) { /* the list shown stays */ }
     };
     setNowMs(Date.now());
@@ -178,9 +221,9 @@ export function StockPicksCard({ active, t }) {
     const id = setInterval(() => {
       const at = Date.now();
       setNowMs(at);
-      if (document.visibilityState !== "hidden" && at - askedAt >= (!latest || newListExpected(latest, at) ? 55000 : 900000)) load();
+      if (document.visibilityState !== "hidden" && at - askedAt >= (!latest || newListExpected(latest, at) || pricesExpected(at) ? 55000 : 900000)) load();
     }, 20000);
     return () => { alive = false; clearInterval(id); };
   }, [active]);
-  return picks ? <StockPicksView picks={picks} nowMs={nowMs} t={t} /> : null;
+  return picks ? <StockPicksView picks={picks} live={live} nowMs={nowMs} t={t} /> : null;
 }
