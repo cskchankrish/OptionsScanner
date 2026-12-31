@@ -68,10 +68,42 @@ function Now({ x, at, late, t }) {
   );
 }
 
+const DEARER = { CE: "calls", PE: "puts" };
+const share = (v) => `${v.toFixed(1)}%`;
+
+/** On a pick: the calls or the puts of this stock are clearly dearer. */
+export function dearWords(dear, side) {
+  if (!dear) return null;
+  const what = `${DEARER[dear.side]} ${share(dear.pct)} dearer (₹${premium(dear.rs)} a share)`;
+  return dear.side === side ? { text: `⚖️ ${what}: on its side`, color: GOOD } : { text: `⚖️ ${what}: against it`, color: CARE };
+}
+
+/** Which of all F&O stocks had clearly dearer calls or puts when the list was made; the new ones first. */
+function Dearer({ dear, day: listed, t }) {
+  if (!dear) return null;
+  return (
+    <div style={{ marginTop: 10, fontSize: 12, color: t.textSub, lineHeight: 1.6 }}>
+      <b style={{ color: t.text }}>⚖️ Calls or puts dearer</b> ({dear.of} F&O stocks, {dayMonth(listed)}, {dear.at})
+      {["PE", "CE"].map((side) => (
+        <div key={side} style={{ display: "flex", gap: "0 10px", flexWrap: "wrap" }}>
+          <b style={{ color: SIDES[side].color }}>{SIDES[side].icon} {side === "PE" ? "Puts" : "Calls"}</b>
+          {dear[side].length ? dear[side].map((x) => (
+            <span key={x.sym} title={`₹${premium(x.rs)} a share${x.since ? `, since ${dayMonth(x.since)}` : ""}`}>
+              {x.since === listed ? "🆕 " : ""}<b style={{ color: t.text }}>{x.sym}</b> {share(x.pct)}
+            </span>
+          )) : <span>none</span>}
+        </div>
+      ))}
+      <div style={{ fontSize: 11 }}>In % of the share price. 🆕 not there the day before. A coming dividend also makes puts dearer.</div>
+    </div>
+  );
+}
+
 function Name({ x, side, place, next, now, live, t }) {
   const s = SIDES[side];
   const reserve = place >= RESERVE;
   const [expiryDay, expiryMonth, strike] = x.option.split(" ");
+  const dear = dearWords(x.dear, side);
   const why = [...x.more, x.watched ? `on watch ${dayMonth(x.watched)}` : null].filter(Boolean).join(", ");
   return (
     <div style={{ borderTop: `1px solid ${t.border}`, padding: reserve ? "7px 0 2px" : "9px 0", opacity: reserve ? 0.8 : 1 }}>
@@ -87,6 +119,7 @@ function Name({ x, side, place, next, now, live, t }) {
         <span><b>{strike} {side}</b> <span style={{ color: t.textSub }}>{Number(expiryDay)} {expiryMonth}</span> at <b>{premium(x.premium)}</b></span>
         <span style={{ whiteSpace: "nowrap" }}>a lot <b>{rupees(x.premium * x.lot)}</b></span>
       </div>
+      {dear && <div style={{ fontSize: 12, fontWeight: 700, color: dear.color, marginTop: 3 }}>{dear.text}</div>}
       {now && <Now x={now} at={live.at} late={live.late} t={t} />}
       <Plan x={x} now={now} side={side} next={next} t={t} />
       {!reserve && (
@@ -192,6 +225,7 @@ export function StockPicksView({ picks, live: prices = null, nowMs, t }) {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(300px,100%),1fr))", gap: 10, alignItems: "start" }}>
         {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} day={picks.day} next={picks.next} live={live} t={t} />)}
       </div>
+      <Dearer dear={picks.dear} day={picks.day} t={t} />
       <LastList last={picks.last} runs={picks.runs} result={picks.result} live={live} t={t} />
     </section>
   );
