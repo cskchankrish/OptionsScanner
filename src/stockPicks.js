@@ -5,6 +5,7 @@
  * The VM pushes them to POST /api/poll as { stockPicks: {...} } (header secret only). This module checks the push, keeps the
  * newest list and says for which day it is meant. The page reads it at GET /api/nifty-oi?stockPicks=1.
  * Every 5 minutes of the session it also pushes { stockLive: {...} }: how the names stand now (nifty-algo live/stock_live.py).
+ * With the list comes which of all F&O stocks have clearly dearer calls or puts (31-Dec-2026, nifty-algo live/stock_dear.py).
  *
  * DISPLAY ONLY: nothing here feeds a signal, an alert or an order.
  */
@@ -21,6 +22,7 @@ export const LIST_AT = 915;
 export const LIST_DUE = 920;
 const MAX_NAMES = 3;
 const MAX_LIVE = 24;
+const MAX_DEAR = 12; // stocks a side with dearer options
 const MAX_RUNS = 18; // names of the two lists before the last one that may still run
 const DAY_MS = 86400000;
 
@@ -49,6 +51,20 @@ const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") &
   && orNull(x.stock, isPrice) && orNull(x.crossed, isTime) && orNull(x.traded, isTime) && orNull(x.own, (v) => typeof v === "boolean" && (!v || isPrice(x.negation)));
 const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay", "own", "crossed", "stock", "traded"];
 
+/** A stock whose calls or puts are clearly dearer: by how much of its price (%, and rupees a share), and since which list. */
+const goodDear = (x) => Boolean(x) && isPrice(x.pct) && x.pct < 100 && isPrice(x.rs) && orNull(x.since, isDate);
+const DEAR = ["pct", "rs", "since"];
+
+/** An extra: when it is not right it is left out, and the list stays. */
+function dearFromPush(raw) {
+  if (!raw || !isTime(raw.at) || !isLot(raw.of)) return null;
+  const good = (rows) => Array.isArray(rows) && rows.length <= MAX_DEAR && rows.every((x) => goodDear(x) && isName(x.sym));
+  if (!good(raw.CE) || !good(raw.PE)) return null;
+  const rows = (side) => raw[side].map((x) => pick(x, ["sym", ...DEAR]));
+  const more = (side) => (isCount(raw.more?.[side]) ? raw.more[side] : 0);
+  return { at: raw.at, of: raw.of, CE: rows("CE"), PE: rows("PE"), more: { CE: more("CE"), PE: more("PE") } };
+}
+
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
 export function picksFromPush(raw, nowMs) {
   try {
@@ -60,7 +76,11 @@ export function picksFromPush(raw, nowMs) {
     const names = {};
     for (const side of ["CE", "PE"]) {
       if (!Array.isArray(raw[side]) || raw[side].length > MAX_NAMES || !raw[side].every((x) => goodName(x, side))) return null;
-      names[side] = raw[side].map((x) => pick(x, ["sym", "price", "level", "option", "premium", "lot", "why", "more", "watched", "against", "negation", "until"]));
+      names[side] = raw[side].map((x) => pick(x, ["sym", "price", "level", "option", "premium", "lot", "why", "more", "watched", "against", "negation", "until"]))
+        .map((x, i) => {
+          const { dear } = raw[side][i];
+          return { ...x, dear: goodDear(dear) && ["CE", "PE"].includes(dear.side) ? pick(dear, ["side", ...DEAR]) : null };
+        });
     }
     if (last && (!isDate(last.day) || !Array.isArray(last.rows) || last.rows.length > 2 * MAX_NAMES || !last.rows.every(goodFollowUp))) return null;
     if (runs && (!Array.isArray(runs) || runs.length > MAX_RUNS || !runs.every((x) => goodFollowUp(x) && isDate(x.day)))) return null;
@@ -78,6 +98,7 @@ export function picksFromPush(raw, nowMs) {
       last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, FOLLOWED)) } : null,
       runs: (runs || []).map((x) => pick(x, FOLLOWED)),
       result: Object.keys(totals).length ? totals : null,
+      dear: dearFromPush(raw.dear),
     };
   } catch (e) {
     return null;

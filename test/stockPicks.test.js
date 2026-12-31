@@ -11,9 +11,9 @@ const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICK
 const IST = (s) => Date.parse(`${s}:00+05:30`);
 const NOW = IST("2026-12-30T15:16");
 const call = { sym: "PNB", price: 142.76, level: 143.98, option: "25 Jan 143 CE", premium: 5.22, lot: 8000, why: ["Confluence", "Inside Day"],
-  more: ["small green", "fresh MACD cross"], watched: "2026-12-23", against: "2026-12-02", negation: 141.6, until: "2027-01-04" };
+  more: ["small green", "fresh MACD cross"], watched: "2026-12-23", against: "2026-12-02", negation: 141.6, until: "2027-01-04", dear: { side: "PE", pct: 1.6, rs: 2.3, since: "2026-12-30" } };
 const put = { sym: "M&M", price: 3000, level: 2970.5, option: "25 Jan 3000 PE", premium: 70, lot: 200, why: ["Inside Value"], more: ["small red"],
-  watched: null, against: null, negation: 3021, until: "2027-01-04" };
+  watched: null, against: null, negation: 3021, until: "2027-01-04", dear: null };
 const row = { day: "2026-12-29", side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [],
   price: 2501, negation: 2520, until: "2027-01-01", stay: "run", own: false, crossed: null, stock: 2490, traded: "15:10" };
 const push = (change = {}) => ({
@@ -36,6 +36,18 @@ test("a good push is kept with the fields the page shows, and no others", () => 
   assert.deepEqual(p.result, { PE: { n: 1, won: 1, rupees: 2013 } });
   const first = picksFromPush(push({ last: null, result: null, CE: [] }), NOW);
   assert.deepEqual([first.CE, first.last, first.result], [[], null, null], "the first list has nothing before it; a side may be empty");
+});
+
+test("which stocks have dearer calls or puts is an extra: a broken one is left out, the list stays", () => {
+  const tcs = { sym: "TCS", pct: 1.8, rs: 44.9, since: null }, idea = { sym: "IDEA", pct: 0.6, rs: 0.1, since: "2026-12-30" };
+  const dear = { at: "15:16", of: 212, CE: [idea], PE: [tcs], more: { CE: 0, PE: 3 } };
+  assert.deepEqual(picksFromPush(push({ dear: { ...dear, bar: 1, PE: [{ ...tcs, key: "x" }] } }), NOW).dear, dear);
+  assert.equal(picksFromPush(push(), NOW).dear, null, "lists without it");
+  for (const change of [{ at: "x" }, { of: 0 }, { CE: null }, { PE: [{ ...tcs, pct: -1 }] }, { PE: [{ ...tcs, sym: "<b>" }] }, { PE: [{ ...tcs, since: "today" }] }, { PE: Array(13).fill(tcs) }]) {
+    const p = picksFromPush(push({ dear: { ...dear, ...change } }), NOW);
+    assert.deepEqual([p.dear, p.CE], [null, [call]], JSON.stringify(change));
+  }
+  for (const flag of [{ ...call.dear, side: "XX" }, { ...call.dear, pct: "1" }, 5]) assert.equal(picksFromPush(push({ CE: [{ ...call, dear: flag }] }), NOW).CE[0].dear, null);
 });
 
 test("a list from before 31 Dec 2026, without the holding plan, is still taken", () => {
