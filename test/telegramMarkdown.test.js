@@ -18,6 +18,12 @@ const webhook = await import("../api/tv-webhook.js");
 const { tvSignalTone } = await import("../src/tvSignalTone.js");
 
 /**
+ * A time limit of AbortSignal.timeout does not keep Node running. With a Telegram that never answers nothing else does either:
+ * on Node 20 (GitHub's check) the process then ends in the middle of the test. → the function that lets it go again.
+ */
+const stayAwake = () => { const t = setInterval(() => {}, 1000); return () => clearInterval(t); };
+
+/**
  * Telegram legacy-Markdown acceptance (parse_mode "Markdown"): `\` escapes _ * ` [ outside an
  * entity; *bold*, _italic_, `code`, ```pre``` and [text](url) must each be closed; entities do not
  * nest, so everything up to the closing marker is literal. Returns null when accepted, else why.
@@ -243,7 +249,7 @@ test("sendTelegramText: a second copy says so when the first may have arrived, a
 test("sendTelegramText: totalMs caps both requests; without useful time the second is not started", async () => {
   const prev = { fetch: globalThis.fetch, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
   process.env.TELEGRAM_BOT_TOKEN = "t"; process.env.TELEGRAM_CHAT_ID = "1";
-  const waits = [];
+  const waits = [], sleep = stayAwake();
   // Telegram never answers: each request ends when its own time is over.
   globalThis.fetch = (u, init) => new Promise((_, no) => {
     const from = Date.now();
@@ -262,6 +268,7 @@ test("sendTelegramText: totalMs caps both requests; without useful time the seco
     assert.ok(waits[1] < 2100, `second only gets what is left: ${waits[1]}`);
     assert.ok(Date.now() - from < 5350, `both together ${Date.now() - from}`);
   } finally {
+    sleep();
     globalThis.fetch = prev.fetch;
     for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
@@ -290,7 +297,7 @@ test("the BTST/STBT radar message: a second try that says it is a repeat, and ne
 test("the BTST/STBT radar message: a Telegram that never answers holds the poll 5 s at most", async () => {
   const prev = { fetch: globalThis.fetch, timeout: AbortSignal.timeout, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
   process.env.TELEGRAM_BOT_TOKEN = "t"; process.env.TELEGRAM_CHAT_ID = "1";
-  const limits = [];
+  const limits = [], sleep = stayAwake();
   AbortSignal.timeout = (ms) => { limits.push(ms); return prev.timeout.call(AbortSignal, 1); }; // the limit asked for, without waiting for it
   globalThis.fetch = (u, init) => new Promise((_, no) => init.signal.addEventListener("abort", () => no(init.signal.reason)));
   try {
@@ -299,7 +306,7 @@ test("the BTST/STBT radar message: a Telegram that never answers holds the poll 
     assert.equal(limits[0], 3000);
     assert.ok(limits[1] <= 3000 && limits[1] > 800, `second ${limits[1]}`);
   } finally {
-    globalThis.fetch = prev.fetch; AbortSignal.timeout = prev.timeout;
+    sleep(); globalThis.fetch = prev.fetch; AbortSignal.timeout = prev.timeout;
     for (const [k, v] of [["TELEGRAM_BOT_TOKEN", prev.token], ["TELEGRAM_CHAT_ID", prev.chat]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
