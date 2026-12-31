@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 process.env.UPSTASH_REDIS_REST_URL ||= "https://redis.test.invalid";
 process.env.UPSTASH_REDIS_REST_TOKEN ||= "test-token";
-const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY } = await import("../src/stockPicks.js");
+const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY, STOCK_LIVE_KEY, liveFromPush, liveFor, ingestStockLive, pricesExpected } = await import("../src/stockPicks.js");
 
 const IST = (s) => Date.parse(`${s}:00+05:30`);
 const NOW = IST("2026-12-30T15:16");
@@ -15,7 +15,7 @@ const call = { sym: "PNB", price: 142.76, level: 143.98, option: "25 Jan 143 CE"
 const put = { sym: "M&M", price: 3000, level: 2970.5, option: "25 Jan 3000 PE", premium: 70, lot: 200, why: ["Inside Value"], more: ["small red"],
   watched: null, against: null, negation: 3021, until: "2027-01-04" };
 const row = { day: "2026-12-29", side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [],
-  price: 2501, negation: 2520, until: "2027-01-01", stay: "run" };
+  price: 2501, negation: 2520, until: "2027-01-01", stay: "run", own: false, crossed: null, stock: 2490, traded: "15:10" };
 const push = (change = {}) => ({
   v: 1, day: "2026-12-30", at: "15:15", next: "2026-12-31",
   nifty: { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] },
@@ -40,7 +40,7 @@ test("a good push is kept with the fields the page shows, and no others", () => 
 
 test("a list from before 31 Dec 2026, without the holding plan, is still taken", () => {
   const old = ({ negation, until, ...x }) => x;
-  const { price, negation, until, stay, day, ...oldRow } = row;
+  const { price, negation, until, stay, day, own, crossed, stock, traded, ...oldRow } = row;
   const p = picksFromPush(push({ CE: [old(call)], PE: [old(put)], last: { day: "2026-12-29", rows: [oldRow] }, runs: undefined }), NOW);
   assert.deepEqual([p.CE[0].negation, p.CE[0].until, p.last.rows[0].stay, p.runs], [null, null, null, []]);
 });
@@ -58,7 +58,7 @@ test("anything that is not right refuses the whole list", () => {
     "a call's negation above the price": { CE: [{ ...call, negation: 143 }] }, "a put's negation below the price": { PE: [{ ...put, negation: 2990 }] },
     "a last day that is no date": { CE: [{ ...call, until: "Monday" }] }, "an unknown state": { runs: [{ ...row, stay: "maybe" }] },
     "a state without its price": { runs: [{ ...row, price: null }] }, "a run without its list": { runs: [{ ...row, day: null }] },
-    "too many runs": { runs: Array(13).fill(row) }, "runs that are no list": { runs: "x" },
+    "too many runs": { runs: Array(19).fill(row) }, "runs that are no list": { runs: "x" },
     "more winners than trades": { result: { CE: [1, 2, 5] } }, "a broken last row": { last: { day: "2026-12-29", rows: [{ side: "PE" }] } },
   };
   for (const [what, change] of Object.entries(bad)) assert.equal(picksFromPush(push(change), NOW), null, what);
@@ -89,6 +89,25 @@ test("the page knows when a list is current, late or over", () => {
   assert.equal(newListExpected(null, NOW), true);
 });
 
+test("the prices of the session belong to the names of the list before, and only today", () => {
+  const at = IST("2026-12-31T13:22");
+  const pushed = { v: 1, day: "2026-12-31", at: "13:20", rows: [{ ...row, day: "2026-12-30", key: "x", own: true, stay: "wrong", crossed: "13:05" }] };
+  const live = liveFromPush(pushed, at);
+  assert.deepEqual(live.rows, [{ ...row, day: "2026-12-30", own: true, stay: "wrong", crossed: "13:05" }]);
+  const bad = [{ v: 2 }, { day: "2026-12-30" }, { at: "1320" }, { rows: [] }, { rows: "x" }, { rows: Array(25).fill(pushed.rows[0]) }, { rows: [{ ...row, day: null }] },
+    { rows: [{ ...pushed.rows[0], own: "yes" }] }, { rows: [{ ...pushed.rows[0], stock: 0 }] }, { rows: [{ ...pushed.rows[0], negation: null }] }];
+  for (const change of bad) assert.equal(liveFromPush({ ...pushed, ...change }, at), null, JSON.stringify(change).slice(0, 60));
+  const p = picksFromPush(push(), NOW);
+  const shown = liveFor(p, live, at);
+  assert.deepEqual([shown.at, shown.late, shown.of("2026-12-30", "PE", "TCS").crossed, shown.of("2026-12-30", "CE", "TCS")], ["13:20", false, "13:05", null]);
+  assert.equal(liveFor(p, live, IST("2026-12-31T13:40")).late, true);
+  assert.equal(liveFor(p, live, IST("2027-01-01T09:21")), null, "yesterday's prices are never shown as today's");
+  assert.equal(liveFor({ ...p, day: "2026-12-31" }, live, at), null, "the new list has its own lines");
+  assert.equal(liveFor(p, null, at), null);
+  assert.deepEqual(["2026-12-31T09:19", "2026-12-31T09:20", "2026-12-31T15:14", "2026-12-31T15:15", "2027-01-02T11:00"].map((w) => pricesExpected(IST(w))),
+    [false, true, true, false, false]);
+});
+
 test("POST /api/poll takes the list with the header secret only and starts no refresh; GET /api/nifty-oi?stockPicks=1 gives it back", async () => {
   const { createPollHandler } = await import("../api/poll.js");
   const before = process.env.TV_WEBHOOK_SECRET;
@@ -114,20 +133,29 @@ test("POST /api/poll takes the list with the header secret only and starts no re
     assert.equal((await send({ stockPicks: null })).code, 422);
     assert.equal((await send({ stockPicks: push() }, {})).code, 401);
     assert.equal((await send({ stockPicks: push() }, {}, { key: "test-secret" })).code, 401, "header secret only");
+    const prices = await (async () => {
+      const r = answer();
+      await createPollHandler({ now: () => NOW, refresh: async () => { refreshes += 1; return { ok: false }; },
+        ingestStockLive: (raw, o) => ingestStockLive(raw, { ...o, set: async (k, v) => { store[k] = v; return true; } }) })(
+        { method: "POST", headers: { "x-webhook-secret": "test-secret" }, query: {}, body: { stockLive: { v: 1, day: "2026-12-30", at: "15:10", rows: [row] } } }, r);
+      return r;
+    })();
+    assert.deepEqual([prices.code, prices.body.status], [200, "PRICES_STORED"]);
     assert.equal(refreshes, 0);
 
     const { default: niftyOi } = await import("../api/nifty-oi.js");
     let asked = [];
     let stored = store[STOCK_PICKS_KEY];
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, { body }) => {
       asked.push(String(url));
-      return { ok: true, status: 200, json: async () => ({ result: stored ? JSON.stringify(stored) : null }), text: async () => "" };
+      const of = JSON.parse(body)[1] === STOCK_LIVE_KEY ? store[STOCK_LIVE_KEY] : stored;
+      return { ok: true, status: 200, json: async () => ({ result: of ? JSON.stringify(of) : null }), text: async () => "" };
     };
     const read = async () => { const r = answer(); await niftyOi({ method: "GET", headers: {}, query: { stockPicks: "1" } }, r); return r; };
     const got = await read();
     assert.equal(got.code, 200);
-    assert.deepEqual(got.body, { success: true, picks: JSON.parse(JSON.stringify(stored.picks)) });
-    assert.ok(asked.length === 1 && asked.every((u) => u.startsWith("https://redis.test.invalid")), `one stored read, nothing else: ${asked}`);
+    assert.deepEqual(got.body, JSON.parse(JSON.stringify({ success: true, picks: stored.picks, live: store[STOCK_LIVE_KEY].live })));
+    assert.ok(asked.length === 2 && asked.every((u) => u.startsWith("https://redis.test.invalid")), `two stored reads, nothing else: ${asked}`);
     stored = null;
     assert.deepEqual((await read()).body, { success: false, reason: "NO_PICKS" });
   } finally {

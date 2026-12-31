@@ -4,6 +4,7 @@
  *
  * The VM pushes them to POST /api/poll as { stockPicks: {...} } (header secret only). This module checks the push, keeps the
  * newest list and says for which day it is meant. The page reads it at GET /api/nifty-oi?stockPicks=1.
+ * Every 5 minutes of the session it also pushes { stockLive: {...} }: how the names stand now (nifty-algo live/stock_live.py).
  *
  * DISPLAY ONLY: nothing here feeds a signal, an alert or an order.
  */
@@ -11,11 +12,16 @@ import { istParts } from "./marketCalendar.js";
 
 export const STOCK_PICKS_KEY = "stocks:picks:latest";
 export const STOCK_PICKS_TTL_SEC = 14 * 86400;
+export const STOCK_LIVE_KEY = "stocks:picks:live";
+export const STOCK_LIVE_TTL_SEC = 86400;
+/** Minutes after which the prices of the session are called late: they come every 5 minutes. */
+const LIVE_LATE = 12;
 /** Minutes of the day (IST): the list is made at 15:15 and is on the website a minute later; by 15:20 something is wrong. */
 export const LIST_AT = 915;
 export const LIST_DUE = 920;
 const MAX_NAMES = 3;
-const MAX_RUNS = 12; // names of the two lists before the last one that may still run
+const MAX_LIVE = 24;
+const MAX_RUNS = 18; // names of the two lists before the last one that may still run
 const DAY_MS = 86400000;
 
 const isDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
@@ -39,8 +45,9 @@ const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") &
   && isLot(x.lot) && isPrice(x.was) && orNull(x.now, isPrice) && orNull(x.broke, isTime)
   && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"))
   && orNull(x.day, isDate) && orNull(x.price, isPrice) && orNull(x.negation, isPrice) && orNull(x.until, isDate)
-  && orNull(x.stay, (v) => ["run", "out", "over", "wrong"].includes(v) && isPrice(x.price) && isDate(x.until) && (v !== "wrong" || isPrice(x.negation)));
-const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay"];
+  && orNull(x.stay, (v) => ["run", "out", "over", "wrong"].includes(v) && isPrice(x.price) && isDate(x.until) && (v !== "wrong" || isPrice(x.negation)))
+  && orNull(x.stock, isPrice) && orNull(x.crossed, isTime) && orNull(x.traded, isTime) && orNull(x.own, (v) => typeof v === "boolean" && (!v || isPrice(x.negation)));
+const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay", "own", "crossed", "stock", "traded"];
 
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
 export function picksFromPush(raw, nowMs) {
@@ -87,6 +94,43 @@ export async function ingestStockPicks(raw, { nowMs, get, set }) {
     return { ok: false, status: "PICKS_FAILED", error: "Redis SET failed" };
   }
   return { ok: true, status: "PICKS_STORED", day: picks.day };
+}
+
+/** The VM's prices of the running session → what is stored, or null when any part of it is not right. Never throws. */
+export function liveFromPush(raw, nowMs) {
+  try {
+    if (!raw || raw.v !== 1 || raw.day !== istParts(nowMs).date || !isTime(raw.at) || !Array.isArray(raw.rows) || !raw.rows.length
+      || raw.rows.length > MAX_LIVE || !raw.rows.every((x) => goodFollowUp(x) && isDate(x.day))) return null;
+    return { day: raw.day, at: raw.at, rows: raw.rows.map((x) => pick(x, FOLLOWED)) };
+  } catch (e) {
+    return null;
+  }
+}
+
+export async function ingestStockLive(raw, { nowMs, set }) {
+  const live = liveFromPush(raw, nowMs);
+  if (!live) return { ok: false, status: "PRICES_REJECTED", error: "not usable stock prices" };
+  if (!(await set(STOCK_LIVE_KEY, { at: nowMs, live }, STOCK_LIVE_TTL_SEC))) return { ok: false, status: "PRICES_FAILED", error: "Redis SET failed" };
+  return { ok: true, status: "PRICES_STORED", at: live.at };
+}
+
+export const minutesOf = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3));
+
+/**
+ * The prices that belong to the list on the page: { at, late, of(day, side, sym) }, or null when there are none of today or a
+ * list of today is already here (its own lines are newer).
+ */
+export function liveFor(picks, live, nowMs) {
+  const { date, minutes } = istParts(nowMs);
+  if (!live || live.day !== date || picks.day >= live.day) return null;
+  const rows = new Map(live.rows.map((x) => [`${x.day}|${x.side}|${x.sym}`, x]));
+  return { at: live.at, late: minutes - minutesOf(live.at) > LIVE_LATE, of: (day, side, sym) => rows.get(`${day}|${side}|${sym}`) || null };
+}
+
+/** True while the prices change every few minutes. */
+export function pricesExpected(nowMs) {
+  const { minutes, dow } = istParts(nowMs);
+  return dow >= 1 && dow <= 5 && minutes >= 560 && minutes < LIST_AT;
 }
 
 /**
