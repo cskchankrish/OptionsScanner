@@ -237,7 +237,7 @@ function defaultDeps() {
     ingestBackfill: (raw, opts) => ingestUpstoxBackfill(raw, opts),
     // Brent for the header tile, pushed by the VM (nifty-algo live/brent_feed.py). Display only.
     ingestBrent: (raw, { nowMs }) => ingestBrent(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
-    // The first stock names of the 15:15 list for the Top tab (nifty-algo live/stock_shortlist.py). Display only.
+    // The first stock names of the 14:45 list for the Top tab (nifty-algo live/stock_shortlist.py). Display only.
     ingestStockPicks: (raw, { nowMs }) => ingestStockPicks(raw, { nowMs, get: redisRestGet, set: redisRestSet }),
     ingestStockLive: (raw, { nowMs }) => ingestStockLive(raw, { nowMs, set: redisRestSet }),
     // Official end-of-day futures data (NSE bhavcopy) pushed by the VM after ~18:00 IST.
