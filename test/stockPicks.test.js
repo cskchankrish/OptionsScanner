@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 process.env.UPSTASH_REDIS_REST_URL ||= "https://redis.test.invalid";
 process.env.UPSTASH_REDIS_REST_TOKEN ||= "test-token";
-const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY, STOCK_LIVE_KEY, liveFromPush, liveFor, ingestStockLive, pricesExpected, isSettled } = await import("../src/stockPicks.js");
+const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY, STOCK_LIVE_KEY, liveFromPush, liveFor, ingestStockLive, pricesExpected, settling } = await import("../src/stockPicks.js");
 
 const IST = (s) => Date.parse(`${s}:00+05:30`);
 const NOW = IST("2026-12-30T15:16");
@@ -15,7 +15,7 @@ const call = { sym: "PNB", price: 142.76, level: 143.98, option: "25 Jan 143 CE"
 const put = { sym: "M&M", price: 3000, level: 2970.5, option: "25 Jan 3000 PE", premium: 70, lot: 200, why: ["Inside Value"], more: ["small red"],
   watched: null, against: null, negation: 3021, until: "2027-01-04", dear: null };
 const row = { day: "2026-12-29", side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [],
-  price: 2501, negation: 2520, until: "2027-01-01", stay: "run", own: false, crossed: null, stock: 2490, traded: "15:10" };
+  price: 2501, negation: 2520, until: "2027-01-01", stay: "run", own: false, crossed: null, stock: 2490, traded: "15:10", broke_on: null, crossed_on: null };
 const push = (change = {}) => ({
   v: 1, day: "2026-12-30", at: "15:15", next: "2026-12-31",
   nifty: { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] },
@@ -128,9 +128,10 @@ test("the prices of the session belong to the names of the list before, and only
 test("the check of 15:15 is an extra about the names of this list", () => {
   const check = { at: "15:15", CE: [{ sym: call.sym, ok: true, why: "" }], PE: [{ sym: push().PE[0].sym, ok: false, why: "green candle" }] };
   const p = picksFromPush(push({ at: "14:45", check, settled: "15:15" }), NOW);
-  assert.deepEqual([p.check, p.settled, isSettled(p)], [check, "15:15", true]);
+  assert.deepEqual([p.check, p.settled, settling(p, NOW)], [check, "15:15", "DONE"]);
   const early = picksFromPush(push({ at: "14:45" }), NOW);
-  assert.deepEqual([early.check, early.settled, isSettled(early), isSettled(picksFromPush(push(), NOW))], [null, null, false, true]);
+  assert.deepEqual([early.check, early.settled, settling(picksFromPush(push(), NOW), NOW)], [null, null, "DONE"]);
+  assert.deepEqual(["2026-12-30T14:47", "2026-12-30T15:29", "2026-12-30T15:30", "2026-12-31T08:00"].map((w) => settling(early, IST(w))), ["OPEN", "OPEN", "MISSED", "MISSED"]);
   for (const change of [{ at: "x" }, { CE: [] }, { CE: [{ sym: "OTHER", ok: true, why: "" }] }, { PE: [{ ...check.PE[0], ok: "no" }] }, { PE: [{ ...check.PE[0], why: 5 }] }]) {
     const q = picksFromPush(push({ at: "14:45", check: { ...check, ...change } }), NOW);
     assert.deepEqual([q.check, q.CE], [null, [call]], JSON.stringify(change));

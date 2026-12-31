@@ -51,8 +51,8 @@ const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") &
   && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"))
   && orNull(x.day, isDate) && orNull(x.price, isPrice) && orNull(x.negation, isPrice) && orNull(x.until, isDate)
   && orNull(x.stay, (v) => ["run", "out", "over", "wrong"].includes(v) && isPrice(x.price) && isDate(x.until) && (v !== "wrong" || isPrice(x.negation)))
-  && orNull(x.stock, isPrice) && orNull(x.crossed, isTime) && orNull(x.traded, isTime) && orNull(x.own, (v) => typeof v === "boolean" && (!v || isPrice(x.negation)));
-const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay", "own", "crossed", "stock", "traded"];
+  && orNull(x.stock, isPrice) && orNull(x.crossed, isTime) && orNull(x.traded, isTime) && orNull(x.broke_on, isDate) && orNull(x.crossed_on, isDate) && orNull(x.own, (v) => typeof v === "boolean" && (!v || isPrice(x.negation)));
+const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay", "own", "crossed", "stock", "traded", "broke_on", "crossed_on"]; // _on: the date, when it was not that day
 
 /** A stock whose calls or puts are clearly dearer: by how much of its price (%, and rupees a share), since which list, and
  *  the price whose break to watch (below it for puts, above it for calls). */
@@ -165,8 +165,15 @@ export function liveFor(picks, live, nowMs) {
   return { at: live.at, late: minutes - minutesOf(live.at) > LIVE_LATE, of: (day, side, sym) => rows.get(`${day}|${side}|${sym}`) || null };
 }
 
-/** False from the list of 14:45 on until 15:15: what became of the names before it is not final yet. */
-export const isSettled = (picks) => Boolean(picks.settled) || picks.at >= SETTLED_AT;
+/**
+ * What became of the names of the list before. DONE: said with the prices of 15:15. OPEN: from the list of 14:45 on until then.
+ * MISSED: 15:15 is over and nothing came, so the prices are those of the list.
+ */
+export function settling(picks, nowMs) {
+  if (picks.settled || picks.at >= SETTLED_AT) return "DONE";
+  const { date, minutes } = istParts(nowMs);
+  return date > picks.day || minutes >= SETTLED_BY ? "MISSED" : "OPEN";
+}
 
 /** True while the prices change every few minutes. */
 export function pricesExpected(nowMs) {
