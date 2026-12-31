@@ -11,14 +11,17 @@ const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICK
 const IST = (s) => Date.parse(`${s}:00+05:30`);
 const NOW = IST("2026-12-30T15:16");
 const call = { sym: "PNB", price: 142.76, level: 143.98, option: "25 Jan 143 CE", premium: 5.22, lot: 8000, why: ["Confluence", "Inside Day"],
-  more: ["small green", "fresh MACD cross"], watched: "2026-12-23", against: "2026-12-02" };
+  more: ["small green", "fresh MACD cross"], watched: "2026-12-23", against: "2026-12-02", negation: 141.6, until: "2027-01-04" };
 const put = { sym: "M&M", price: 3000, level: 2970.5, option: "25 Jan 3000 PE", premium: 70, lot: 200, why: ["Inside Value"], more: ["small red"],
-  watched: null, against: null };
+  watched: null, against: null, negation: 3021, until: "2027-01-04" };
+const row = { day: "2026-12-29", side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [],
+  price: 2501, negation: 2520, until: "2027-01-01", stay: "run" };
 const push = (change = {}) => ({
   v: 1, day: "2026-12-30", at: "15:15", next: "2026-12-31",
   nifty: { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] },
   CE: [call], PE: [put],
-  last: { day: "2026-12-29", rows: [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", then: 55, unread: [] }] },
+  last: { day: "2026-12-29", rows: [{ ...row, then: 55, level: 2490 }] },
+  runs: [{ ...row, day: "2026-12-28", stay: "over", until: "2026-12-30", then: null }],
   result: { PE: [1, 1, 2013] },
   ...change,
 });
@@ -28,10 +31,18 @@ test("a good push is kept with the fields the page shows, and no others", () => 
   assert.deepEqual(p.CE, [call]);
   assert.deepEqual(p.PE, [put]);
   assert.deepEqual(p.nifty, { close: 25052.3, change: -0.9, word: "caution", against: ["125m MACD falling"] });
-  assert.deepEqual(p.last.rows, [{ side: "PE", sym: "TCS", option: "25 Jan 2500 PE", lot: 175, was: 50, now: 61.5, broke: "10:20", unread: [] }]);
+  assert.deepEqual(p.last.rows, [row]);
+  assert.deepEqual(p.runs, [{ ...row, day: "2026-12-28", stay: "over", until: "2026-12-30" }]);
   assert.deepEqual(p.result, { PE: { n: 1, won: 1, rupees: 2013 } });
   const first = picksFromPush(push({ last: null, result: null, CE: [] }), NOW);
   assert.deepEqual([first.CE, first.last, first.result], [[], null, null], "the first list has nothing before it; a side may be empty");
+});
+
+test("a list from before 31 Dec 2026, without the holding plan, is still taken", () => {
+  const old = ({ negation, until, ...x }) => x;
+  const { price, negation, until, stay, day, ...oldRow } = row;
+  const p = picksFromPush(push({ CE: [old(call)], PE: [old(put)], last: { day: "2026-12-29", rows: [oldRow] }, runs: undefined }), NOW);
+  assert.deepEqual([p.CE[0].negation, p.CE[0].until, p.last.rows[0].stay, p.runs], [null, null, null, []]);
 });
 
 test("anything that is not right refuses the whole list", () => {
@@ -44,6 +55,10 @@ test("anything that is not right refuses the whole list", () => {
     "price as text": { CE: [{ ...call, premium: "5.22" }] }, "half a lot": { CE: [{ ...call, lot: 0.5 }] },
     "markup as a name": { CE: [{ ...call, sym: "<b>PNB" }] }, "a very long reason": { CE: [{ ...call, more: ["x".repeat(81)] }] },
     "an unknown gap": { last: { day: "2026-12-29", rows: [{ ...push().last.rows[0], unread: ["all"] }] } },
+    "a call's negation above the price": { CE: [{ ...call, negation: 143 }] }, "a put's negation below the price": { PE: [{ ...put, negation: 2990 }] },
+    "a last day that is no date": { CE: [{ ...call, until: "Monday" }] }, "an unknown state": { runs: [{ ...row, stay: "maybe" }] },
+    "a state without its price": { runs: [{ ...row, price: null }] }, "a run without its list": { runs: [{ ...row, day: null }] },
+    "too many runs": { runs: Array(13).fill(row) }, "runs that are no list": { runs: "x" },
     "more winners than trades": { result: { CE: [1, 2, 5] } }, "a broken last row": { last: { day: "2026-12-29", rows: [{ side: "PE" }] } },
   };
   for (const [what, change] of Object.entries(bad)) assert.equal(picksFromPush(push(change), NOW), null, what);

@@ -15,6 +15,7 @@ export const STOCK_PICKS_TTL_SEC = 14 * 86400;
 export const LIST_AT = 915;
 export const LIST_DUE = 920;
 const MAX_NAMES = 3;
+const MAX_RUNS = 12; // names of the two lists before the last one that may still run
 const DAY_MS = 86400000;
 
 const isDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
@@ -31,26 +32,31 @@ const pick = (from, keys) => Object.fromEntries(keys.map((k) => [k, from[k] ?? n
 
 const goodName = (x, side) => Boolean(x) && isName(x.sym) && isPrice(x.price) && isPrice(x.level)
   && (side === "CE" ? x.level >= x.price : x.level <= x.price) && isOption(x.option, side) && isPrice(x.premium)
-  && isLot(x.lot) && isWords(x.why, 6) && isWords(x.more, 12) && orNull(x.watched, isDate) && orNull(x.against, isDate);
+  && isLot(x.lot) && isWords(x.why, 6) && isWords(x.more, 12) && orNull(x.watched, isDate) && orNull(x.against, isDate)
+  && orNull(x.until, isDate) && orNull(x.negation, (v) => isPrice(v) && (side === "CE" ? v <= x.price : v >= x.price));
 
 const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") && isName(x.sym) && isOption(x.option, x.side)
   && isLot(x.lot) && isPrice(x.was) && orNull(x.now, isPrice) && orNull(x.broke, isTime)
-  && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"));
+  && orNull(x.unread, (v) => Array.isArray(v) && v.every((what) => what === "stock" || what === "option"))
+  && orNull(x.day, isDate) && orNull(x.price, isPrice) && orNull(x.negation, isPrice) && orNull(x.until, isDate)
+  && orNull(x.stay, (v) => ["run", "out", "over", "wrong"].includes(v) && isPrice(x.price) && isDate(x.until) && (v !== "wrong" || isPrice(x.negation)));
+const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay"];
 
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
 export function picksFromPush(raw, nowMs) {
   try {
     if (!raw || raw.v !== 1 || !isDate(raw.day) || !isDate(raw.next) || raw.next <= raw.day || !isTime(raw.at)) return null;
     if (raw.day > istParts(nowMs).date || Date.parse(raw.day) < nowMs - 10 * DAY_MS) return null;
-    const { nifty, last, result } = raw;
+    const { nifty, last, runs, result } = raw;
     if (!nifty || !isPrice(nifty.close) || !isNum(nifty.change) || !["good", "mixed", "caution"].includes(nifty.word)
       || !isWords(nifty.against, 5)) return null;
     const names = {};
     for (const side of ["CE", "PE"]) {
       if (!Array.isArray(raw[side]) || raw[side].length > MAX_NAMES || !raw[side].every((x) => goodName(x, side))) return null;
-      names[side] = raw[side].map((x) => pick(x, ["sym", "price", "level", "option", "premium", "lot", "why", "more", "watched", "against"]));
+      names[side] = raw[side].map((x) => pick(x, ["sym", "price", "level", "option", "premium", "lot", "why", "more", "watched", "against", "negation", "until"]));
     }
     if (last && (!isDate(last.day) || !Array.isArray(last.rows) || last.rows.length > 2 * MAX_NAMES || !last.rows.every(goodFollowUp))) return null;
+    if (runs && (!Array.isArray(runs) || runs.length > MAX_RUNS || !runs.every((x) => goodFollowUp(x) && isDate(x.day)))) return null;
     const totals = {};
     for (const side of ["CE", "PE"]) {
       const r = result?.[side];
@@ -62,7 +68,8 @@ export function picksFromPush(raw, nowMs) {
       day: raw.day, at: raw.at, next: raw.next,
       nifty: pick(nifty, ["close", "change", "word", "against"]),
       ...names,
-      last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, ["side", "sym", "option", "lot", "was", "now", "broke", "unread"])) } : null,
+      last: last ? { day: last.day, rows: last.rows.map((x) => pick(x, FOLLOWED)) } : null,
+      runs: (runs || []).map((x) => pick(x, FOLLOWED)),
       result: Object.keys(totals).length ? totals : null,
     };
   } catch (e) {

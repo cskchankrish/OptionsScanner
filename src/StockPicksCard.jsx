@@ -6,8 +6,8 @@ import { useEffect, useState } from "react";
 import { newListExpected, picksState } from "./stockPicks.js";
 
 const SIDES = {
-  CE: { icon: "📈", plan: "if it breaks out", level: "Buy Above", color: "#16a34a", daily: "down", fits: "good" },
-  PE: { icon: "📉", plan: "if it breaks down", level: "Sell Below", color: "#ef4444", daily: "up", fits: "caution" },
+  CE: { icon: "📈", plan: "if it breaks out", level: "Buy Above", color: "#16a34a", daily: "down", fits: "good", ours: "above", wrong: "below" },
+  PE: { icon: "📉", plan: "if it breaks down", level: "Sell Below", color: "#ef4444", daily: "up", fits: "caution", ours: "below", wrong: "above" },
 };
 const NIFTY_WORD = { good: "strong", mixed: "mixed", caution: "weak" };
 const RESERVE = 2; // names from this place on are the reserve
@@ -16,11 +16,24 @@ const day = (iso, opts) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-G
 const dayMonth = (iso) => day(iso, { day: "numeric", month: "short" });
 const weekday = (iso) => day(iso, { weekday: "short", day: "numeric", month: "short" });
 const price = (v) => v.toLocaleString("en-IN", v >= 1000 ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const exact = (v) => v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); // levels to act on
 const premium = (v) => v.toLocaleString("en-IN", { maximumFractionDigits: 2 });
 const rupees = (v) => `₹${Math.round(Math.abs(v)).toLocaleString("en-IN")}`;
 const gain = (v) => `${v < 0 ? "−" : v > 0 ? "+" : ""}${rupees(v)}`;
 
-function Name({ x, side, place, t }) {
+/** How long to hold, and where the idea is wrong. Lists from before 31-Dec-2026 have neither. */
+function Plan({ x, side, next, t }) {
+  if (!x.until || !x.negation) return null;
+  const s = SIDES[side];
+  return (
+    <div style={{ fontSize: 12, color: t.text, marginTop: 4, lineHeight: 1.5 }}>
+      <div>⛔ Negation: stock {s.wrong} <b>{exact(x.negation)}</b></div>
+      <div>⏳ Hold until <b>{weekday(next)}, 15:15</b>. If the stock is {s.ours} {exact(x.price)} then, it can stay, at most until {weekday(x.until)}</div>
+    </div>
+  );
+}
+
+function Name({ x, side, place, next, t }) {
   const s = SIDES[side];
   const reserve = place >= RESERVE;
   const [expiryDay, expiryMonth, strike] = x.option.split(" ");
@@ -39,6 +52,7 @@ function Name({ x, side, place, t }) {
         <span><b>{strike} {side}</b> <span style={{ color: t.textSub }}>{Number(expiryDay)} {expiryMonth}</span> at <b>{premium(x.premium)}</b></span>
         <span style={{ whiteSpace: "nowrap" }}>a lot <b>{rupees(x.premium * x.lot)}</b></span>
       </div>
+      <Plan x={x} side={side} next={next} t={t} />
       {!reserve && (
         <div style={{ fontSize: 11, color: t.textSub, marginTop: 3, lineHeight: 1.45 }}>
           <b>{x.why.join(" + ")}</b>{why ? `: ${why}` : ""}
@@ -51,7 +65,7 @@ function Name({ x, side, place, t }) {
   );
 }
 
-function Side({ side, names, word, t }) {
+function Side({ side, names, word, next, t }) {
   const s = SIDES[side];
   return (
     <div style={{ border: `1px solid ${t.border}`, borderTop: `3px solid ${s.color}`, borderRadius: 10, padding: "9px 12px 6px", background: t.surface2, minWidth: 0 }}>
@@ -60,33 +74,54 @@ function Side({ side, names, word, t }) {
         <span style={{ color: t.textSub, fontSize: 11 }}>{s.plan}</span>
         {word === s.fits && <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 700, color: t.textSub }}>with NIFTY</span>}
       </div>
-      {names.length ? names.map((x, i) => <Name key={x.sym} x={x} side={side} place={i} t={t} />)
+      {names.length ? names.map((x, i) => <Name key={x.sym} x={x} side={side} place={i} next={next} t={t} />)
         : <div style={{ borderTop: `1px solid ${t.border}`, padding: "10px 0", fontSize: 12, color: t.textSub }}>No stock passed for {side}.</div>}
     </div>
   );
 }
 
-function LastList({ last, result, t }) {
+/** What to do with a name of an earlier list now. */
+function stayWords(x) {
+  if (!x.stay) return null;
+  const s = SIDES[x.side];
+  if (x.stay === "out") return { text: `out: stock not ${s.ours} ${exact(x.price)}`, color: "#ef4444" };
+  if (x.stay === "wrong") return { text: `out: went ${s.wrong} its negation ${exact(x.negation)}`, color: "#ef4444" };
+  if (x.stay === "over") return { text: "out: its time is up", color: "#d97706" };
+  return { text: `can stay until ${weekday(x.until)} while the stock is ${s.ours} ${exact(x.price)}${x.negation ? `, negation ${exact(x.negation)}` : ""}`, color: "#16a34a" };
+}
+
+function Followed({ x, withDay, t }) {
+  const made = x.now === null ? null : (x.now - x.was) * x.lot;
+  const unread = x.unread || []; // what the server could not read: say so, not "no trade" or "no break"
+  const stay = stayWords(x);
+  return (
+    <div style={{ display: "flex", gap: "0 8px", flexWrap: "wrap" }}>
+      <span style={{ color: SIDES[x.side].color, fontWeight: 700 }}>{x.sym} {x.option.split(" ").slice(2).join(" ")}</span>
+      {withDay && <span>of {dayMonth(x.day)}</span>}
+      <span>{premium(x.was)} → {made !== null ? premium(x.now) : unread.includes("option") ? "not read" : "no trade"}</span>
+      {made !== null && <b style={{ color: made > 0 ? "#16a34a" : made < 0 ? "#ef4444" : t.textSub }}>{gain(made)}</b>}
+      {!withDay && <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : unread.includes("stock") ? "" : "no break"}</span>}
+      {stay && <b style={{ color: stay.color }}>{stay.text}</b>}
+    </div>
+  );
+}
+
+function LastList({ last, runs, result, t }) {
   const totals = ["CE", "PE"].filter((side) => result?.[side]?.n)
     .map((side) => `${side} ${result[side].won} of ${result[side].n} gained, ${gain(result[side].rupees)}`).join(" · ");
-  if (!last?.rows.length && !totals) return null;
+  if (!last?.rows.length && !runs?.length && !totals) return null;
   return (
     <div style={{ marginTop: 10, fontSize: 12, color: t.textSub, lineHeight: 1.6 }}>
       {last?.rows.length ? (
         <>
           <b style={{ color: t.text }}>The list of {dayMonth(last.day)}, a day later</b>
-          {last.rows.map((x) => {
-            const made = x.now === null ? null : (x.now - x.was) * x.lot;
-            const unread = x.unread || []; // what the server could not read: say so, not "no trade" or "no break"
-            return (
-              <div key={`${x.side}${x.sym}`} style={{ display: "flex", gap: "0 8px", flexWrap: "wrap" }}>
-                <span style={{ color: SIDES[x.side].color, fontWeight: 700 }}>{x.sym} {x.option.split(" ").slice(2).join(" ")}</span>
-                <span>{premium(x.was)} → {made !== null ? premium(x.now) : unread.includes("option") ? "not read" : "no trade"}</span>
-                {made !== null && <b style={{ color: made > 0 ? "#16a34a" : made < 0 ? "#ef4444" : t.textSub }}>{gain(made)}</b>}
-                <span style={{ color: t.textSub }}>{x.broke ? `broke at ${x.broke}` : unread.includes("stock") ? "" : "no break"}</span>
-              </div>
-            );
-          })}
+          {last.rows.map((x) => <Followed key={`${x.side}${x.sym}`} x={x} t={t} />)}
+        </>
+      ) : null}
+      {runs?.length ? (
+        <>
+          <b style={{ color: t.text }}>Older names that were still running</b>
+          {runs.map((x) => <Followed key={`${x.day}${x.side}${x.sym}`} x={x} withDay t={t} />)}
         </>
       ) : null}
       {totals ? <div><b style={{ color: t.text }}>First two of every list so far:</b> {totals} <span style={{ color: t.textSub }}>(one lot each from 15:15 to 15:15 the next day, before charges)</span></div> : null}
@@ -114,9 +149,9 @@ export function StockPicksView({ picks, nowMs, t }) {
         {nifty.against.length ? `: ${nifty.against.join(" · ")}` : ""}
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(300px,100%),1fr))", gap: 10, alignItems: "start" }}>
-        {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} t={t} />)}
+        {order.map((side) => <Side key={side} side={side} names={picks[side]} word={nifty.word} next={picks.next} t={t} />)}
       </div>
-      <LastList last={picks.last} result={picks.result} t={t} />
+      <LastList last={picks.last} runs={picks.runs} result={picks.result} t={t} />
     </section>
   );
 }
