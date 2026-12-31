@@ -219,8 +219,8 @@ test("Telegram on entering LIKELY TURN and again on CONFIRMED, once each per ext
   const conf = tt.computeTurnTracker({ timeline: tl, nowMins: 640 });
   assert.equal((await tt.dispatchTurnAlert({ tracker: conf, istDateStr: "2026-11-12", deps: s.deps })).sent, true);
   assert.equal(s.sent.length, 2);
-  assert.match(s.sent[0], /TURN TRACKER · LIKELY TURN BEARISH/);
-  assert.match(s.sent[1], /TURN TRACKER · CONFIRMED BEARISH/);
+  assert.match(s.sent[0], /^🔴▼ \*TURN TRACKER · LIKELY TURN BEARISH/);
+  assert.match(s.sent[1], /^🔴▼ \*TURN TRACKER · CONFIRMED BEARISH/);
   for (const text of s.sent) {
     assert.match(text, /Since:\* 10:00 high at `25000`/);
     assert.match(text, /Futures leg:\*/);
