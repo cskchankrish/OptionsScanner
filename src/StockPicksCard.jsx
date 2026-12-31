@@ -74,28 +74,32 @@ const share = (v) => `${v.toFixed(1)}%`;
 /** On a pick: the calls or the puts of this stock are clearly dearer. */
 export function dearWords(dear, side) {
   if (!dear) return null;
-  const what = `${DEARER[dear.side]} ${share(dear.pct)} dearer (₹${premium(dear.rs)} a share)`;
+  const what = `${DEARER[dear.side]} ${share(dear.pct)} dearer (₹${premium(dear.rs)} a share)${dear.since ? ` since ${dayMonth(dear.since)}` : ""}`;
   return dear.side === side ? { text: `⚖️ ${what}: on its side`, color: GOOD } : { text: `⚖️ ${what}: against it`, color: CARE };
 }
 
-/** Which of all F&O stocks had clearly dearer calls or puts when the list was made; the new ones first. */
+/** Which of all F&O stocks had clearly dearer calls or puts when the list was made, since when, and the level to watch; new ones first. */
 function Dearer({ dear, day: listed, t }) {
   if (!dear) return null;
   return (
     <div style={{ marginTop: 10, fontSize: 12, color: t.textSub, lineHeight: 1.6 }}>
       <b style={{ color: t.text }}>⚖️ Calls or puts dearer</b> ({dear.of} F&O stocks, {dayMonth(listed)}, {dear.at})
       {["PE", "CE"].map((side) => (
-        <div key={side} style={{ display: "flex", gap: "0 10px", flexWrap: "wrap" }}>
-          <b style={{ color: SIDES[side].color }}>{SIDES[side].icon} {side === "PE" ? "Puts" : "Calls"}</b>
-          {dear[side].length ? dear[side].map((x) => (
-            <span key={x.sym} title={`₹${premium(x.rs)} a share${x.since ? `, since ${dayMonth(x.since)}` : ""}`}>
-              {x.since === listed ? "🆕 " : ""}<b style={{ color: t.text }}>{x.sym}</b> {share(x.pct)}
-            </span>
-          )) : <span>none</span>}
-          {dear.more[side] ? <span>and {dear.more[side]} more</span> : null}
+        <div key={side}>
+          <b style={{ color: SIDES[side].color }}>{SIDES[side].icon} {side === "PE" ? "Puts" : "Calls"}</b>{dear[side].length ? "" : " none"}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(290px,100%),1fr))", gap: "0 14px" }}>
+            {dear[side].map((x) => (
+              <span key={x.sym} title={`₹${premium(x.rs)} a share`}>
+                {x.since === listed ? "🆕 " : ""}<b style={{ color: t.text }}>{x.sym}</b> {share(x.pct)}
+                {x.since && x.since !== listed ? `, since ${dayMonth(x.since)}` : ""}
+                {x.level ? <> · {side === "PE" ? "breakdown below" : "breakout above"} <b style={{ color: t.text }}>{exact(x.level)}</b></> : null}
+              </span>
+            ))}
+            {dear.more[side] ? <span>and {dear.more[side]} more</span> : null}
+          </div>
         </div>
       ))}
-      <div style={{ fontSize: 11 }}>In % of the share price. 🆕 not there the day before. A coming dividend also makes puts dearer.</div>
+      <div style={{ fontSize: 11 }}>In % of the share price. 🆕 not there the day before. Level: lowest or highest price of 20 days. A coming dividend also makes puts dearer.</div>
     </div>
   );
 }

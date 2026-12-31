@@ -51,9 +51,10 @@ const goodFollowUp = (x) => Boolean(x) && (x.side === "CE" || x.side === "PE") &
   && orNull(x.stock, isPrice) && orNull(x.crossed, isTime) && orNull(x.traded, isTime) && orNull(x.own, (v) => typeof v === "boolean" && (!v || isPrice(x.negation)));
 const FOLLOWED = ["day", "side", "sym", "option", "lot", "was", "now", "broke", "unread", "price", "negation", "until", "stay", "own", "crossed", "stock", "traded"];
 
-/** A stock whose calls or puts are clearly dearer: by how much of its price (%, and rupees a share), and since which list. */
-const goodDear = (x) => Boolean(x) && isPrice(x.pct) && x.pct < 100 && isPrice(x.rs) && orNull(x.since, isDate);
-const DEAR = ["pct", "rs", "since"];
+/** A stock whose calls or puts are clearly dearer: by how much of its price (%, and rupees a share), since which list, and
+ *  the price whose break to watch (below it for puts, above it for calls). */
+const goodDear = (x) => Boolean(x) && isPrice(x.pct) && x.pct < 100 && isPrice(x.rs) && orNull(x.since, isDate) && orNull(x.level, isPrice);
+const DEAR = ["pct", "rs", "since", "level"];
 
 /** An extra: when it is not right it is left out, and the list stays. */
 function dearFromPush(raw) {
