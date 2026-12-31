@@ -195,7 +195,7 @@ test("Turn Tracker Telegram: the day view and 10:00 plan are added, and a failur
   const ok = await dispatchTurnAlert({ tracker, istDateStr: "2026-12-24", deps, dayView: async () => line });
   assert.equal(ok.status, "SENT");
   assert.ok(sent[0].includes(line));
-  assert.ok(sent[0].startsWith("🔺 *TURN TRACKER"));
+  assert.ok(sent[0].startsWith("🟢▲ *TURN TRACKER"));
   const failed = await dispatchTurnAlert({ tracker: { ...tracker, reference: { ...tracker.reference, minutes: 646 } }, istDateStr: "2026-12-24", deps, dayView: async () => { throw new Error("redis"); } });
   assert.equal(failed.status, "SENT");
   assert.ok(!sent[1].includes("Day view"));
