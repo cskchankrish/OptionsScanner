@@ -325,7 +325,7 @@ export async function dispatchTurnAlert({ tracker, istDateStr, config = getTurnC
     let dayLines = null;
     try { dayLines = typeof dayView === "function" ? await dayView() : dayView; } catch (e) { dayLines = null; }
     const text = [
-      `${dir === "BEARISH" ? "🔻" : "🔺"} *TURN TRACKER · ${tracker.stageLabel} ${dir}* — ${dir === "BEARISH" ? "short build-up from the high" : "long build-up from the low"}`,
+      `${dir === "BEARISH" ? "🔻" : "🟢▲"} *TURN TRACKER · ${tracker.stageLabel} ${dir}* — ${dir === "BEARISH" ? "short build-up from the high" : "long build-up from the low"}`,
       ...(dayLines ? [dayLines] : []),
       `• *Since:* ${tracker.reference.time} ${tracker.reference.kind} at \`${tracker.reference.price}\` (NIFTY futures) → now \`${tracker.current.price}\` at ${tracker.current.time}`,
       `• *Futures leg:* \`${sgn(f.movePts, 1)} pts (${sgn(f.movePct, 2)}%)\` · OI \`${sgn(f.oiPct, 2)}%\` (${f.oiFrom} → ${f.oiTo}) · ${f.quadrant.replace(/_/g, " ")}`,
