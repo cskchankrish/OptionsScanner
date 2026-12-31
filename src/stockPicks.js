@@ -1,5 +1,5 @@
 /**
- * The stock names of the 15:15 list for the Top tab (owner, 30-Dec-2026): the first two for calls and the first two for
+ * The stock names of the 14:45 list (until 31-Dec-2026: 15:15) for the Top tab (owner, 30-Dec-2026): the first two for calls and the first two for
  * puts, each side with a third in reserve.
  *
  * The VM pushes them to POST /api/poll as { stockPicks: {...} } (header secret only). This module checks the push, keeps the
@@ -17,9 +17,12 @@ export const STOCK_LIVE_KEY = "stocks:picks:live";
 export const STOCK_LIVE_TTL_SEC = 86400;
 /** Minutes after which the prices of the session are called late: they come every 5 minutes. */
 const LIVE_LATE = 12;
-/** Minutes of the day (IST): the list is made at 15:15 and is on the website a minute later; by 15:20 something is wrong. */
-export const LIST_AT = 915;
-export const LIST_DUE = 920;
+/** Minutes of the day (IST): the list is made at 14:45 and is on the website a minute later; by 14:50 something is wrong. */
+export const LIST_AT = 885;
+export const LIST_DUE = 890;
+/** At 15:15 the names of the list before are sold or stay, and today's are looked at once more; that is here a minute later. */
+export const SETTLED_AT = "15:15";
+const SETTLED_BY = 930;
 const MAX_NAMES = 3;
 const MAX_LIVE = 24;
 const MAX_DEAR = 12; // stocks a side with dearer options
@@ -66,6 +69,16 @@ function dearFromPush(raw) {
   return { at: raw.at, of: raw.of, CE: rows("CE"), PE: rows("PE"), more: { CE: more("CE"), PE: more("PE") } };
 }
 
+/** An extra too: whether the names still pass at 15:15. Only when it is about the names of this list. */
+function checkFromPush(raw, names) {
+  if (!raw || !isTime(raw.at)) return null;
+  const good = (side) => Array.isArray(raw[side]) && raw[side].length === names[side].length && raw[side].every((x, i) => Boolean(x)
+    && x.sym === names[side][i].sym && orNull(x.ok, (v) => typeof v === "boolean") && typeof x.why === "string" && x.why.length <= 200);
+  if (!good("CE") || !good("PE")) return null;
+  const rows = (side) => raw[side].map((x) => pick(x, ["sym", "ok", "why"]));
+  return { at: raw.at, CE: rows("CE"), PE: rows("PE") };
+}
+
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */
 export function picksFromPush(raw, nowMs) {
   try {
@@ -100,6 +113,8 @@ export function picksFromPush(raw, nowMs) {
       runs: (runs || []).map((x) => pick(x, FOLLOWED)),
       result: Object.keys(totals).length ? totals : null,
       dear: dearFromPush(raw.dear),
+      check: checkFromPush(raw.check, names),
+      settled: isTime(raw.settled) ? raw.settled : null,
     };
   } catch (e) {
     return null;
@@ -140,19 +155,23 @@ export const minutesOf = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.s
 
 /**
  * The prices that belong to the list on the page: { at, late, of(day, side, sym) }, or null when there are none of today or a
- * list of today is already here (its own lines are newer).
+ * list of today is already here whose own lines are newer.
  */
 export function liveFor(picks, live, nowMs) {
   const { date, minutes } = istParts(nowMs);
-  if (!live || live.day !== date || picks.day >= live.day) return null;
+  if (!live || live.day !== date || picks.day > live.day) return null;
+  if (picks.day === live.day && live.at <= (picks.settled || picks.at)) return null;
   const rows = new Map(live.rows.map((x) => [`${x.day}|${x.side}|${x.sym}`, x]));
   return { at: live.at, late: minutes - minutesOf(live.at) > LIVE_LATE, of: (day, side, sym) => rows.get(`${day}|${side}|${sym}`) || null };
 }
 
+/** False from the list of 14:45 on until 15:15: what became of the names before it is not final yet. */
+export const isSettled = (picks) => Boolean(picks.settled) || picks.at >= SETTLED_AT;
+
 /** True while the prices change every few minutes. */
 export function pricesExpected(nowMs) {
   const { minutes, dow } = istParts(nowMs);
-  return dow >= 1 && dow <= 5 && minutes >= 560 && minutes < LIST_AT;
+  return dow >= 1 && dow <= 5 && minutes >= 560 && minutes < SETTLED_BY;
 }
 
 /**

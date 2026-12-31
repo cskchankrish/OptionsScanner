@@ -1,12 +1,12 @@
 /**
- * The stock names of the 15:15 list on the Top tab: what is accepted, what is kept, when it is over, and the way in and out.
+ * The stock names of the 14:45 list on the Top tab: what is accepted, what is kept, when it is over, and the way in and out.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
 process.env.UPSTASH_REDIS_REST_URL ||= "https://redis.test.invalid";
 process.env.UPSTASH_REDIS_REST_TOKEN ||= "test-token";
-const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY, STOCK_LIVE_KEY, liveFromPush, liveFor, ingestStockLive, pricesExpected } = await import("../src/stockPicks.js");
+const { picksFromPush, ingestStockPicks, picksState, newListExpected, STOCK_PICKS_KEY, STOCK_LIVE_KEY, liveFromPush, liveFor, ingestStockLive, pricesExpected, isSettled } = await import("../src/stockPicks.js");
 
 const IST = (s) => Date.parse(`${s}:00+05:30`);
 const NOW = IST("2026-12-30T15:16");
@@ -93,11 +93,11 @@ test("the newest list stays: the same day may be sent again, an earlier day chan
 
 test("the page knows when a list is current, late or over", () => {
   const p = picksFromPush(push(), NOW);
-  for (const [when, state] of [["2026-12-30T15:16", "CURRENT"], ["2026-12-31T09:20", "CURRENT"], ["2026-12-31T15:19", "CURRENT"],
-    ["2026-12-31T15:20", "WAITING"], ["2027-01-01T09:00", "OLD"]]) assert.equal(picksState(p, IST(when)), state, when);
+  for (const [when, state] of [["2026-12-30T15:16", "CURRENT"], ["2026-12-31T09:20", "CURRENT"], ["2026-12-31T14:49", "CURRENT"],
+    ["2026-12-31T14:50", "WAITING"], ["2027-01-01T09:00", "OLD"]]) assert.equal(picksState(p, IST(when)), state, when);
   const friday = { ...p, day: "2027-01-01", next: "2027-01-04" };
   assert.equal(picksState(friday, IST("2027-01-03T12:00")), "CURRENT", "over the weekend it is still the list for Monday");
-  for (const [when, due] of [["2026-12-31T15:14", false], ["2026-12-31T15:15", true], ["2026-12-31T15:44", true], ["2026-12-31T15:45", false],
+  for (const [when, due] of [["2026-12-31T14:44", false], ["2026-12-31T14:45", true], ["2026-12-31T15:44", true], ["2026-12-31T15:45", false],
     ["2027-01-02T15:20", false]]) assert.equal(newListExpected(p, IST(when)), due, when);
   assert.equal(newListExpected(p, NOW), false, "today's list is already here");
   assert.equal(newListExpected(null, NOW), true);
@@ -116,10 +116,25 @@ test("the prices of the session belong to the names of the list before, and only
   assert.deepEqual([shown.at, shown.late, shown.of("2026-12-30", "PE", "TCS").crossed, shown.of("2026-12-30", "CE", "TCS")], ["13:20", false, "13:05", null]);
   assert.equal(liveFor(p, live, IST("2026-12-31T13:40")).late, true);
   assert.equal(liveFor(p, live, IST("2027-01-01T09:21")), null, "yesterday's prices are never shown as today's");
-  assert.equal(liveFor({ ...p, day: "2026-12-31" }, live, at), null, "the new list has its own lines");
+  const today = { ...p, day: "2026-12-31", at: "13:20" };
+  assert.equal(liveFor(today, live, at), null, "the new list has its own lines");
+  assert.equal(liveFor({ ...today, at: "13:15" }, live, at).at, "13:20", "until newer prices come");
+  assert.equal(liveFor({ ...today, at: "13:15", settled: "13:20" }, live, at), null);
   assert.equal(liveFor(p, null, at), null);
-  assert.deepEqual(["2026-12-31T09:19", "2026-12-31T09:20", "2026-12-31T15:14", "2026-12-31T15:15", "2027-01-02T11:00"].map((w) => pricesExpected(IST(w))),
+  assert.deepEqual(["2026-12-31T09:19", "2026-12-31T09:20", "2026-12-31T15:29", "2026-12-31T15:30", "2027-01-02T11:00"].map((w) => pricesExpected(IST(w))),
     [false, true, true, false, false]);
+});
+
+test("the check of 15:15 is an extra about the names of this list", () => {
+  const check = { at: "15:15", CE: [{ sym: call.sym, ok: true, why: "" }], PE: [{ sym: push().PE[0].sym, ok: false, why: "green candle" }] };
+  const p = picksFromPush(push({ at: "14:45", check, settled: "15:15" }), NOW);
+  assert.deepEqual([p.check, p.settled, isSettled(p)], [check, "15:15", true]);
+  const early = picksFromPush(push({ at: "14:45" }), NOW);
+  assert.deepEqual([early.check, early.settled, isSettled(early), isSettled(picksFromPush(push(), NOW))], [null, null, false, true]);
+  for (const change of [{ at: "x" }, { CE: [] }, { CE: [{ sym: "OTHER", ok: true, why: "" }] }, { PE: [{ ...check.PE[0], ok: "no" }] }, { PE: [{ ...check.PE[0], why: 5 }] }]) {
+    const q = picksFromPush(push({ at: "14:45", check: { ...check, ...change } }), NOW);
+    assert.deepEqual([q.check, q.CE], [null, [call]], JSON.stringify(change));
+  }
 });
 
 test("POST /api/poll takes the list with the header secret only and starts no refresh; GET /api/nifty-oi?stockPicks=1 gives it back", async () => {
