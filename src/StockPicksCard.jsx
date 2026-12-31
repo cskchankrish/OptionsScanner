@@ -92,6 +92,7 @@ function Dearer({ dear, day: listed, t }) {
               {x.since === listed ? "🆕 " : ""}<b style={{ color: t.text }}>{x.sym}</b> {share(x.pct)}
             </span>
           )) : <span>none</span>}
+          {dear.more[side] ? <span>and {dear.more[side]} more</span> : null}
         </div>
       ))}
       <div style={{ fontSize: 11 }}>In % of the share price. 🆕 not there the day before. A coming dividend also makes puts dearer.</div>

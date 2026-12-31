@@ -61,7 +61,8 @@ function dearFromPush(raw) {
   const good = (rows) => Array.isArray(rows) && rows.length <= MAX_DEAR && rows.every((x) => goodDear(x) && isName(x.sym));
   if (!good(raw.CE) || !good(raw.PE)) return null;
   const rows = (side) => raw[side].map((x) => pick(x, ["sym", ...DEAR]));
-  return { at: raw.at, of: raw.of, CE: rows("CE"), PE: rows("PE") };
+  const more = (side) => (isCount(raw.more?.[side]) ? raw.more[side] : 0);
+  return { at: raw.at, of: raw.of, CE: rows("CE"), PE: rows("PE"), more: { CE: more("CE"), PE: more("PE") } };
 }
 
 /** The VM's push → what is stored, or null when any part of it is not right: half a list would mislead. Never throws. */

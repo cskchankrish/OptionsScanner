@@ -40,7 +40,7 @@ test("a good push is kept with the fields the page shows, and no others", () => 
 
 test("which stocks have dearer calls or puts is an extra: a broken one is left out, the list stays", () => {
   const tcs = { sym: "TCS", pct: 1.8, rs: 44.9, since: null }, idea = { sym: "IDEA", pct: 0.6, rs: 0.1, since: "2026-12-30" };
-  const dear = { at: "15:16", of: 212, CE: [idea], PE: [tcs] };
+  const dear = { at: "15:16", of: 212, CE: [idea], PE: [tcs], more: { CE: 0, PE: 3 } };
   assert.deepEqual(picksFromPush(push({ dear: { ...dear, bar: 1, PE: [{ ...tcs, key: "x" }] } }), NOW).dear, dear);
   assert.equal(picksFromPush(push(), NOW).dear, null, "lists without it");
   for (const change of [{ at: "x" }, { of: 0 }, { CE: null }, { PE: [{ ...tcs, pct: -1 }] }, { PE: [{ ...tcs, sym: "<b>" }] }, { PE: [{ ...tcs, since: "today" }] }, { PE: Array(13).fill(tcs) }]) {
