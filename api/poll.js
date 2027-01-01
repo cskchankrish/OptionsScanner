@@ -56,6 +56,7 @@ import { ingestStockLive, ingestStockPicks } from "../src/stockPicks.js";
 import { STREAM_HEADER, wantsStreamPayload, buildStreamPayload } from "../src/streamPayload.js";
 import { buildCarryRead } from "../src/carryBridge.js";
 import { buildTurnRead } from "../src/turnRead.js";
+import { SIGNAL_KEY, SIGNAL_TTL_SEC, buildSignalRead, signalKeyOk, signalKeys } from "../src/signalFeed.js";
 import { buildDayViewRead } from "../src/dayViewRead.js";
 import { positioningKey } from "../src/optionPositioning.js";
 
@@ -124,6 +125,8 @@ async function runPlanStep(fn, ms) {
 
 // A synergy that waits for its dip and turn (src/waitForTurn.js): the time by which its step must be done.
 const WAIT_STEP_DEADLINE_FROM_START_MS = 13000;
+
+const SIGNAL_SAVE_MAX_MS = 1500;
 
 export const HEARTBEAT_KEY = "nifty:poller:last_ok";
 const HEARTBEAT_TTL_SEC = 7 * 86400;
@@ -213,6 +216,9 @@ function defaultDeps() {
       const doc = snapshot?.expiryDate ? await redisRestGet(positioningKey(istParts(nowMs).date, snapshot.expiryDate)) : null;
       return buildDayViewRead({ snapshot, doc, nowMs });
     },
+    // The signal feed for a friend's own server (src/signalFeed.js).
+    saveSignal: (value) => redisRestSet(SIGNAL_KEY, value, SIGNAL_TTL_SEC),
+    readSignal: () => redisRestGet(SIGNAL_KEY),
     setHeartbeat: (value) => redisRestSet(HEARTBEAT_KEY, value, HEARTBEAT_TTL_SEC),
     setNx: (k, v, ttl) => redisRestSetNx(k, v, ttl),
     del: async (k) => Number(await redisRestCommand(["DEL", k])) || 0,
@@ -276,6 +282,29 @@ export function createPollHandler(overrides = {}) {
     res.setHeader("Cache-Control", "no-store");
     if (req.method !== "GET" && req.method !== "POST") {
       return res.status(405).json({ ok: false, error: "Method Not Allowed. Use GET or POST." });
+    }
+
+    // ── A friend's own server (src/signalFeed.js): two stored readings, with a key that opens nothing else. ──
+    // `read=signal` is answered here in every case, so that it can never start a poll.
+    const wants = req.query?.read;
+    if (wants === "signal" || (wants === "dayView" && req.method === "GET")) {
+      const key = readHeader(req.headers, "x-webhook-secret");
+      const friend = signalKeyOk(key, deps.env || process.env);
+      if (wants === "signal") {
+        if (!friend && !authorizeRequest({ headers: { "x-webhook-secret": key }, query: {} }, null).ok) {
+          return res.status(401).json({ ok: false, error: "the signal needs a read key in the x-webhook-secret header" });
+        }
+        const nowMs = deps.now();
+        const live = deps.getMarketSessionInfo(nowMs).isLiveMarket;
+        return res.status(200).json({ ok: true, signal: buildSignalRead(live ? await deps.readSignal() : null, { nowMs, live }) });
+      }
+      if (friend) {
+        try {
+          return res.status(200).json({ ok: true, dayView: await deps.readDayView(deps.now()) });
+        } catch (e) {
+          return res.status(502).json({ ok: false, status: "DAY_VIEW_FAILED" });
+        }
+      }
     }
 
     // ── Auth: webhook secret, or a valid QStash signature ──
@@ -522,6 +551,14 @@ export function createPollHandler(overrides = {}) {
     }
 
     const snapshotAt = result.snapshotAt;
+    // The same reading the VM gets in this answer, kept for a friend's own server. It runs beside the work below, so it
+    // costs the VM no time. No read key set: no work at all.
+    const turn = pushMeta ? withTurnRead(result.payload, snapshotAt) : {};
+    const signalSaved = pushMeta && signalKeys(deps.env || process.env).length
+      ? runPlanStep(() => deps.saveSignal({
+        at: new Date(Number(nseBundle?.fetchedAt) || snapshotAt).toISOString(), status: "LIVE_POLL_SUCCESS", turn: turn.turn ?? null,
+      }), SIGNAL_SAVE_MAX_MS)
+      : null;
     const nowIso = new Date(deps.now()).toISOString();
     let heartbeat = false;
     try {
@@ -554,6 +591,7 @@ export function createPollHandler(overrides = {}) {
       if (PLAN_REPORTED.includes(plan?.status)) planEvents = plan.status;
     }
 
+    await signalSaved;
     return res.status(200).json({
       ok: true,
       status: "LIVE_POLL_SUCCESS",
@@ -570,7 +608,7 @@ export function createPollHandler(overrides = {}) {
       ...withCarryRead(result.payload?.smartMoney?.eodDecision, snapshotAt),
       ...(planEvents ? { planEvents } : {}),
       ...(forcedForMinute ? { forcedForMinute: true } : {}),
-      ...(pushMeta ? { pushed: pushMeta, ...withTurnRead(result.payload, snapshotAt) } : {}),
+      ...(pushMeta ? { pushed: pushMeta, ...turn } : {}),
       ...(waiting && waiting.status !== "OFF" ? { waitForTurn: waiting } : {}),
       // Live stream (phase 2): only a VM push that asks for it gets the slim snapshot back.
       ...(pushMeta && wantsStreamPayload(readHeader(req.headers, STREAM_HEADER))
