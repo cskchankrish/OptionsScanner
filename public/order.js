@@ -158,9 +158,11 @@ function start(app) {
       !KITE_KEY ? el("p", { className: "sub", textContent: "Zerodha's order screen is not set up yet. Place the two orders in the Kite app, one after the other." }) : "",
       el("h2", { textContent: t.closing ? "1. Buy back the sold option" : "1. Buy the protection" }),
       t.closing && !sent[0] ? tick("have", "I opened this trade in Zerodha and still hold both options", have, (on) => { have = on; }) : "",
+      !old.stop ? el("p", { className: "sub", textContent: "Zerodha opens in the browser, not in the Kite app. It asks you to log in if this browser is not logged in yet. Its Place button sends a real order." }) : "",
       ...go(0, "Open the buy order at Zerodha", !old.stop && (!t.closing || have || sent[0])),
       el("h2", { textContent: t.closing ? "2. Sell the other option" : "2. Sell the second option" }),
       tick("filled", "In Kite, my buy order shows COMPLETE", filled, (on) => { filled = on; }),
+      el("p", { className: "sub", textContent: "OPEN means it is still waiting: do not sell yet. If you no longer want it, cancel it in Kite." }),
       ...go(1, "Open the sell order at Zerodha", filled && Boolean(sent[0]) && (!old.stop || Boolean(sent[0]))),
       el("p", { className: "sub", textContent: t.closing ? "Never sell before the buy is complete: you would hold a sold option without protection." : "Never sell before the buy is complete: the loss would have no limit. If the sale does not fill, sell the option you bought again." }),
     ];
