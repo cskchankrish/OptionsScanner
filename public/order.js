@@ -10,7 +10,7 @@
  * Two steps, one order each: Zerodha takes both orders of a basket at once, and in a fast market the sale could fill and the buy not.
  */
 /** The key of the owner's free Publisher app. Zerodha means it to stand in a page; it opens no account. Empty = not set up. */
-export const KITE_KEY = "";
+export const KITE_KEY = "6lvmespzhpdenkzp";
 export const LATE_MIN = 3, TOO_LATE_MIN = 15, MAX_LOTS = 10;
 const NAMES = { ls: "LIKELY SPREAD", fx: "SKEW SPREAD" };
 const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
