@@ -8,7 +8,7 @@ import fs from "node:fs";
 
 for (const k of [
   "UPSTASH_REDIS_REST_URL", "KV_REST_API_URL", "REDIS_REST_URL", "UPSTASH_REDIS_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_TOKEN",
-  "REDIS_REST_TOKEN", "UPSTASH_REDIS_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TURN_ALERT_COPY_CHAT_IDS", "TIMELINE_STORE",
+  "REDIS_REST_TOKEN", "UPSTASH_REDIS_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TURN_ALERT_COPY_CHAT_IDS", "TURN_LIKELY_COPY_CHAT_IDS", "TIMELINE_STORE",
 ]) delete process.env[k];
 const REDIS = "https://fake-redis.invalid";
 process.env.UPSTASH_REDIS_REST_URL = REDIS;
@@ -99,10 +99,12 @@ async function turning(answer, { rise = 70, gap = [] } = {}) {
 const turns = (w) => w.telegram.filter((m) => m.text.includes("TURN TRACKER"));
 
 test("the list: numbers only, no doubles, never the owner again, five at most, empty by default", () => {
-  assert.deepEqual(turnCopyChatIds({}), []);
-  assert.deepEqual(turnCopyChatIds({ TURN_ALERT_COPY_CHAT_IDS: "" }), []);
-  assert.deepEqual(turnCopyChatIds({ TELEGRAM_CHAT_ID: OWNER, TURN_ALERT_COPY_CHAT_IDS: ` ${FRIEND}, ${OWNER};${OTHER} ${FRIEND} @name 12 1e9 -1001234567890 ` }), [FRIEND, OTHER, "-1001234567890"]);
-  assert.equal(turnCopyChatIds({ TURN_ALERT_COPY_CHAT_IDS: Array.from({ length: 9 }, (_, i) => `44444${i}`).join(",") }).length, 5);
+  assert.deepEqual(turnCopyChatIds("CONFIRMED", {}), []);
+  assert.deepEqual(turnCopyChatIds("LIKELY_TURN", { TURN_ALERT_COPY_CHAT_IDS: "" }), []);
+  assert.deepEqual(turnCopyChatIds("CONFIRMED", { TELEGRAM_CHAT_ID: OWNER, TURN_ALERT_COPY_CHAT_IDS: ` ${FRIEND}, ${OWNER};${OTHER} ${FRIEND} @name 12 1e9 -1001234567890 ` }), [FRIEND, OTHER, "-1001234567890"]);
+  assert.equal(turnCopyChatIds("CONFIRMED", { TURN_ALERT_COPY_CHAT_IDS: Array.from({ length: 9 }, (_, i) => `44444${i}`).join(",") }).length, 5);
+  const both = { TURN_ALERT_COPY_CHAT_IDS: FRIEND, TURN_LIKELY_COPY_CHAT_IDS: `${OTHER},${FRIEND}` };
+  assert.deepEqual([turnCopyChatIds("LIKELY_TURN", both), turnCopyChatIds("CONFIRMED", both)], [[FRIEND, OTHER], [FRIEND]]);
 });
 
 test("LIKELY TURN: the owner first, then the same text to the friend, as text without buttons, once", async () => {
@@ -122,7 +124,8 @@ test("LIKELY TURN: the owner first, then the same text to the friend, as text wi
 
 test("CONFIRMED is copied as well; the scanner's own warning in the same refresh goes to the owner alone", async () => {
   const w = await turning(undefined, { rise: 130, gap: [561, 562, 563, 564, 565, 566, 567] });
-  const r = await push(w, { env: { TURN_ALERT_COPY_CHAT_IDS: FRIEND } });
+  const r = await push(w, { env: { TURN_ALERT_COPY_CHAT_IDS: FRIEND, TURN_LIKELY_COPY_CHAT_IDS: OTHER } });
+  assert.ok(w.telegram.every((m) => m.chat_id !== OTHER), "CONFIRMED is not for the LIKELY list");
   assert.equal(r.payload.turnTracker.stage, "CONFIRMED", r.payload.turnTracker.message);
   const forFriend = w.telegram.filter((m) => m.chat_id === FRIEND).map((m) => m.text);
   assert.equal(forFriend.length, 1);

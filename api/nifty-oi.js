@@ -4248,7 +4248,7 @@ async function refreshLiveSnapshotCore({
           });
           // The same text for the people on the private list (src/turnCopies.js), in the background where the
           // platform allows it: the VM trades a turn on the answer to this very push and must not wait for them.
-          const copyTo = turnAlert.sent ? turnCopyChatIds() : [];
+          const copyTo = turnAlert.sent ? turnCopyChatIds(turnTracker.stage) : [];
           if (copyTo.length) {
             const copies = sendTurnCopies({ text: turnAlert.text, ids: copyTo, send: sendTelegramText });
             const waitUntil = await resolveVercelWaitUntil();
