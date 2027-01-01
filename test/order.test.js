@@ -2,10 +2,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { age, kiteName, kiteOrders, label, limit, readTrade } from "../public/order.js";
+import { age, kiteName, kiteOrder, label, limit, readTrade } from "../public/order.js";
 
 const AT = "2027-01-04T09:44:10+05:30";
-const RAW = { n: "ls", w: "o", t: AT, i: "ls270104094425350", e: "2027-01-05", m: 0, q: 65, l: [["B", 24950, "PE", 34.98], ["S", 25350, "PE", 158.69]], k: "publickey123" };
+const RAW = { n: "ls", w: "o", t: AT, i: "ls270104094425350", e: "2027-01-05", m: 0, q: 65, l: [["B", 24950, "PE", 34.98], ["S", 25350, "PE", 158.69]] };
 const hash = (d) => `#o=${Buffer.from(JSON.stringify(d)).toString("base64url")}`;
 const trade = (d = {}) => readTrade(hash({ ...RAW, ...d }));
 
@@ -18,9 +18,9 @@ test("contract names are Zerodha's own, for a week and for a month", () => {
   assert.equal(label(trade(), leg), "NIFTY 05 JAN 25300 CE");
 });
 
-test("the order screen gets both options, the hedge first, with limits", () => {
-  assert.deepEqual(kiteOrders(trade(), 2).map((o) => [o.transaction_type, o.tradingsymbol, o.quantity, o.order_type, o.price, o.product, o.exchange]), [
-    ["BUY", "NIFTY2710524950PE", 130, "LIMIT", 50, "NRML", "NFO"], ["SELL", "NIFTY2710525350PE", 130, "LIMIT", 150.75, "NRML", "NFO"]]);
+test("the order screen gets one order a step, the buy first, with limits", () => {
+  assert.deepEqual([0, 1].map((w) => kiteOrder(trade(), 2, w)).map((o) => [o.transaction_type, o.tradingsymbol, o.quantity, o.order_type, o.price, o.product, o.exchange, o.readonly]), [
+    ["BUY", "NIFTY2710524950PE", 130, "LIMIT", 50, "NRML", "NFO", true], ["SELL", "NIFTY2710525350PE", 130, "LIMIT", 150.75, "NRML", "NFO", true]]);
   const c = trade({ w: "c", l: [["B", 25350, "PE", 100], ["S", 24950, "PE", 12]] });
   assert.deepEqual(c.legs.map((l) => limit(c, l)), [130, 0.05]); // these must fill
   for (const p of [0.05, 3.3, 49.95, 50.05, 158.69, 1234.5]) for (const side of ["B", "S"]) {
@@ -31,9 +31,8 @@ test("the order screen gets both options, the hedge first, with limits", () => {
 });
 
 test("anything odd in the address is no trade at all", () => {
-  assert.equal(trade().key, "publickey123");
-  assert.equal(trade({ k: "<b>" }).key, "");
-  for (const d of [{ n: "Send money" }, { n: "constructor" }, { w: "x" }, { t: "soon" }, { i: "A B" }, { e: "2027-13-05" }, { m: 2 }, { q: 0 }, { q: 65.5 }, { l: [] }, { l: [RAW.l[1], RAW.l[0]] },
+  assert.ok(trade() && trade({ k: "somebodyelseskey" }).key === undefined);
+  for (const d of [{ n: "Send money" }, { n: "constructor" }, { w: "x" }, { t: "soon" }, { i: "A B" }, { e: "2027-13-05" }, { m: 2 }, { q: 0 }, { q: 65.5 }, { q: 500 }, { l: [["B", 25400, "PE", 1], RAW.l[1]] }, { l: [["B", 25300, "CE", 1], ["S", 25350, "CE", 1]] }, { l: [["B", 24000, "PE", 1], RAW.l[1]] }, { w: "c" }, { l: [["B", 24951, "PE", 1], RAW.l[1]] }, { l: [] }, { l: [RAW.l[1], RAW.l[0]] },
     { l: [RAW.l[0], RAW.l[0]] }, { l: [["B", 24950, "CE", 1], RAW.l[1]] }, { l: [["B", "24950", "PE", 1], RAW.l[1]] }, { l: [["B", 24950, "PE", -1], RAW.l[1]] }]) assert.equal(trade(d), null, JSON.stringify(d));
   for (const h of ["", "#", "#o=", "#o=AAAA", "#o=%%%"]) assert.equal(readTrade(h), null);
   assert.ok(readTrade(`${hash(RAW)}&tgWebAppVersion=9`));
@@ -45,8 +44,10 @@ test("a late trade says so, a very late one has no order screen; a closing works
   assert.match(at(4).say, /4 minutes ago/);
   assert.equal(at(14).stop, false);
   assert.ok(at(15).stop && at(24 * 60).stop && at(-5).stop);
-  const c = trade({ w: "c" });
-  assert.deepEqual(at(300, c), { say: "", stop: false });
+  const c = trade({ w: "c", l: [["B", 25350, "PE", 100], ["S", 24950, "PE", 12]] });
+  assert.deepEqual(at(2, c), { say: "", stop: false });
+  assert.match(at(300, c).say, /closed 300 minutes ago/);
+  assert.equal(at(300, c).stop, false);
   assert.ok(at(24 * 60, c).stop);
 });
 
