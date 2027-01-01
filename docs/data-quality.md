@@ -87,7 +87,8 @@ not a trade signal and not sent to the Algo".
 **Copies for other people:** `TURN_ALERT_COPY_CHAT_IDS` (Telegram chat ids separated by commas, five at
 most) sends the same text of these two alerts to more people once the owner's own message is accepted
 (`src/turnCopies.js`). Nothing else ever goes to them, they get no buttons, and a copy that fails is not
-repeated and changes nothing for the owner. Each of them must first press Start in the bot. The ids are
+repeated and changes nothing for the owner. `TURN_LIKELY_COPY_CHAT_IDS` is the same for people who get LIKELY TURN
+only, not CONFIRMED. Each of them must first press Start in the bot. The ids are
 personal data: set them only in the Vercel project (encrypted, then redeploy), never in this repository.
 
 ## EOD verdict card (`src/eodCard.js`)
