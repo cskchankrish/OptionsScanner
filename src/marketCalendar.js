@@ -16,8 +16,10 @@
 export const DEFAULT_MUHURAT_DATES = Object.freeze(["2026-11-08"]);
 // NSE trading holidays on weekdays (10-Nov-2026 Diwali Balipratipada: no NSE bar that day; 24-Nov-2026
 // confirmed by that week's expiry moving to Monday 23-Nov; 25-Dec and 26-Jan are fixed national
-// holidays). Extend with the NSE 2027 list when NSE publishes it.
-export const DEFAULT_MARKET_HOLIDAYS = Object.freeze(["2026-11-10", "2026-11-24", "2026-12-25", "2027-01-26"]);
+// holidays). 2027: the exchange's list as Upstox gave it on
+// 1-Jan-2027; it ended in June, so the second half is still to be added.
+export const DEFAULT_MARKET_HOLIDAYS = Object.freeze(["2026-11-10", "2026-11-24", "2026-12-25",
+  "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14", "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16"]);
 
 import { fnoCloseMinsFor } from "./sessionClock.js";
 

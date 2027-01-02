@@ -7,7 +7,7 @@ import { exportDates } from "../scripts/archive-export.mjs";
 test("weekday exchange holidays are closed; weekends and Muhurat unchanged", () => {
   assert.equal(getSessionKindForDate("2026-11-24"), "CLOSED", "Guru Nanak Jayanti");
   assert.equal(getSessionKindForDate("2026-12-25"), "CLOSED");
-  assert.equal(getSessionKindForDate("2027-01-26"), "CLOSED");
+  for (const d of ["2027-01-26", "2027-03-10", "2027-04-19", "2027-06-16"]) assert.equal(getSessionKindForDate(d), "CLOSED", d);
   assert.equal(getSessionKindForDate("2026-11-23"), "WEEKDAY");
   assert.equal(getSessionKindForDate("2026-11-25"), "WEEKDAY");
   assert.equal(getSessionKindForDate("2026-11-28"), "CLOSED", "Saturday");
